@@ -27,7 +27,22 @@ export function applyFilter(frame: FxFrame, filter: FilterId): void {
   if (filter !== 'none') {
     ctx.filter = FILTER_CSS[filter];
   }
-  ctx.drawImage(video, 0, 0, width, height);
+  const sourceWidth = video.videoWidth || width;
+  const sourceHeight = video.videoHeight || height;
+  const sourceRatio = sourceWidth / sourceHeight;
+  const canvasRatio = width / height;
+  let sx = 0;
+  let sy = 0;
+  let sw = sourceWidth;
+  let sh = sourceHeight;
+  if (sourceRatio > canvasRatio) {
+    sw = sourceHeight * canvasRatio;
+    sx = (sourceWidth - sw) / 2;
+  } else if (sourceRatio < canvasRatio) {
+    sh = sourceWidth / canvasRatio;
+    sy = (sourceHeight - sh) / 2;
+  }
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, width, height);
   ctx.restore();
 
   if (filter === 'vhs') drawVhsOverlay(frame);

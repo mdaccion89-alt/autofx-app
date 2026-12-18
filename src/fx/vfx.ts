@@ -1,4 +1,4 @@
-import { playExplosion, playGunshot, playTelekinesis, playTeleport, type WeaponId } from './sound';
+import { playEnergyBladeHum, playExplosion, playGunshot, playLightningCrack, playShockwave, playSquibImpact, playTelekinesis, playTeleport, type WeaponId } from './sound';
 
 export type VfxId =
   | 'muzzle'
@@ -11,7 +11,13 @@ export type VfxId =
   | 'bulletHole'
   | 'zombieEyes'
   | 'greenVeins'
-  | 'faceWound';
+  | 'faceWound'
+  | 'squibHit'
+  | 'energyBlade'
+  | 'lightning'
+  | 'shockwave'
+  | 'lensFlare'
+  | 'cameraShake';
 
 export interface VfxDef {
   id: VfxId;
@@ -30,6 +36,7 @@ export const VFX_EFFECTS: VfxDef[] = [
   { id: 'aura', label: 'Aura de Energía / Poder', hint: 'Rayos y llamas continuos en el punto', duration: Infinity },
   { id: 'telekinesis', label: 'Telequinesis: Atracción', hint: 'Selecciona el objeto y después su destino · 1.8 s', duration: 1.8 },
   { id: 'blood', label: 'Sangre Cinemática', hint: 'Salpicadura de 40 partículas con manchas persistentes', duration: 1.1 },
+  { id: 'squibHit', label: 'Impacto en Cuerpo (Squib Hit)', hint: 'Impacto con niebla de sangre, herida húmeda y seguimiento del torso', duration: Infinity },
 ];
 
 VFX_EFFECTS.push(
@@ -38,7 +45,17 @@ VFX_EFFECTS.push(
   { id: 'faceWound', label: 'Agujero de Bala en Rostro', hint: 'Herida oscura con sangre que gotea desde el punto facial', duration: Infinity },
 );
 
-const MOTION_TRACKABLE_VFX: VfxId[] = ['muzzle', 'teleport', 'aura', 'telekinesis'];
+const MOTION_TRACKABLE_VFX: VfxId[] = ['muzzle', 'teleport', 'aura', 'telekinesis', 'squibHit'];
+
+VFX_EFFECTS.push(
+  { id: 'energyBlade', label: 'Sable de Luz / Energy Blade', hint: 'Núcleo brillante, estela de movimiento y zumbido de energía', duration: 2.8 },
+  { id: 'lightning', label: 'Rayos / Relámpagos', hint: 'Arcos eléctricos ramificados con crujido de trueno', duration: 0.95 },
+  { id: 'shockwave', label: 'Onda de Choque (Shockwave)', hint: 'Distorsión radial de pantalla con caída de graves', duration: 1.05 },
+  { id: 'lensFlare', label: 'Destello Anamórfico (Lens Flare)', hint: 'Destello cinematográfico sincronizado con impactos fuertes', duration: 0.82 },
+  { id: 'cameraShake', label: 'Temblor de Cámara (Camera Shake)', hint: 'Sacudida de cámara ligada al tiempo del impacto', duration: 0.72 },
+);
+
+MOTION_TRACKABLE_VFX.push('energyBlade');
 
 export function isMotionTrackableVfx(id: VfxId | null): boolean {
   return id !== null && MOTION_TRACKABLE_VFX.includes(id);
@@ -50,6 +67,14 @@ export interface WeaponDef {
   color: string;
   casingCount: number;
 }
+
+export type FiringAngle = 'front' | 'side' | 'back';
+
+export const FIRING_ANGLES: Array<{ id: FiringAngle; label: string }> = [
+  { id: 'front', label: 'De Frente (Front)' },
+  { id: 'side', label: 'De Lado Izq/Der (Side Profile)' },
+  { id: 'back', label: 'De Espalda (Back Silhouette)' },
+];
 
 export const WEAPONS: WeaponDef[] = [
   { id: 'pistol9mm', label: 'Pistola 9mm', color: '#fbbf24', casingCount: 1 },
@@ -109,6 +134,11 @@ export interface VfxMark {
   faceOffsetY?: number;
   /** Weapon selected when this muzzle flash was placed. */
   weapon?: WeaponId;
+  /** Camera perspective used to shape the flash and eject shell casings. */
+  firingAngle?: FiringAngle;
+  /** Fixed launch point so body-hit droplets detach while the wound remains tracked. */
+  burstX?: number;
+  burstY?: number;
   /** Track this mark's anchor against the moving video image. */
   motionTrack?: boolean;
   /** Datos del objeto recortado para el efecto de telequinesis. */
@@ -232,6 +262,18 @@ export function vfxColor(id: VfxId): string {
       return '#22c55e';
     case 'faceWound':
       return '#b91c1c';
+    case 'squibHit':
+      return '#dc2626';
+    case 'energyBlade':
+      return '#67e8f9';
+    case 'lightning':
+      return '#c4b5fd';
+    case 'shockwave':
+      return '#93c5fd';
+    case 'lensFlare':
+      return '#fde68a';
+    case 'cameraShake':
+      return '#f472b6';
   }
 }
 
@@ -265,6 +307,12 @@ export function getVfxBounds(
     zombieEyes: [130, 155],
     greenVeins: [150, 180],
     faceWound: [58, 58],
+    squibHit: [132, 138],
+    energyBlade: [270, 340],
+    lightning: [260, 300],
+    shockwave: [460, 460],
+    lensFlare: [460, 100],
+    cameraShake: [96, 96],
   };
   let bounds: VfxBounds;
   if (faceTarget && isFaceVfx(mark.vfx) && faceTarget.landmarks.length > 0) {
@@ -310,6 +358,10 @@ export interface MotionMatch {
   y: number;
   /** Mean absolute difference per grayscale pixel (0–255). */
   sad: number;
+}
+
+export interface ScaleMotionMatch extends MotionMatch {
+  scale: number;
 }
 
 export interface ChromaKeyConfig {
@@ -489,6 +541,94 @@ export function findMotionMatch(
     : null;
 }
 
+/** SAD block match with a small scale pyramid for patches on a moving body surface. */
+export function findScaleMotionMatch(
+  luma: Uint8Array,
+  width: number,
+  height: number,
+  template: Uint8Array,
+  x: number,
+  y: number,
+  previousScale = 1,
+  searchRadius = 45,
+): ScaleMotionMatch | null {
+  if (template.length !== MOTION_PATCH_SIZE * MOTION_PATCH_SIZE || width < MOTION_PATCH_SIZE || height < MOTION_PATCH_SIZE) {
+    return null;
+  }
+  let templateSum = 0;
+  let templateSquares = 0;
+  for (const value of template) {
+    templateSum += value;
+    templateSquares += value * value;
+  }
+  const templateVariance = templateSquares / template.length - (templateSum / template.length) ** 2;
+  if (templateVariance < 100) return null;
+
+  const originX = Math.round(x);
+  const originY = Math.round(y);
+  const minX = Math.max(0, originX - searchRadius);
+  const maxX = Math.min(width - 1, originX + searchRadius);
+  const minY = Math.max(0, originY - searchRadius);
+  const maxY = Math.min(height - 1, originY + searchRadius);
+  const baseScales = [0.74, 0.84, 0.93, 1, 1.08, 1.2, 1.36, 1.55];
+  const scales = [...new Set(baseScales.map((scale) => Math.max(0.55, Math.min(2, scale * previousScale))))];
+  let bestX = originX;
+  let bestY = originY;
+  let bestScale = previousScale;
+  let bestSad = Number.POSITIVE_INFINITY;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  const scoreAt = (candidateX: number, candidateY: number, scale: number, stride: number): number => {
+    const dx = candidateX - originX;
+    const dy = candidateY - originY;
+    if (dx * dx + dy * dy > searchRadius * searchRadius) return Number.POSITIVE_INFINITY;
+    let sad = 0;
+    let samples = 0;
+    for (let py = 1; py < MOTION_PATCH_SIZE - 1; py += stride) {
+      const sourceY = Math.max(0, Math.min(height - 1, Math.round(candidateY + (py - MOTION_PATCH_HALF + 0.5) * scale)));
+      const sourceRow = sourceY * width;
+      for (let px = 1; px < MOTION_PATCH_SIZE - 1; px += stride) {
+        const sourceX = Math.max(0, Math.min(width - 1, Math.round(candidateX + (px - MOTION_PATCH_HALF + 0.5) * scale)));
+        sad += Math.abs(luma[sourceRow + sourceX] - template[py * MOTION_PATCH_SIZE + px]);
+        samples += 1;
+      }
+    }
+    return sad / Math.max(1, samples);
+  };
+
+  const consider = (candidateX: number, candidateY: number, scale: number, stride: number) => {
+    const sad = scoreAt(candidateX, candidateY, scale, stride);
+    const continuityPenalty = Math.abs(scale - previousScale) * 3.5;
+    const score = sad + continuityPenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      bestSad = sad;
+      bestX = candidateX;
+      bestY = candidateY;
+      bestScale = scale;
+    }
+  };
+
+  for (let candidateY = minY; candidateY <= maxY; candidateY += 3) {
+    for (let candidateX = minX; candidateX <= maxX; candidateX += 3) {
+      for (const scale of scales) consider(candidateX, candidateY, scale, 2);
+    }
+  }
+
+  if (!Number.isFinite(bestSad)) return null;
+  const coarseX = bestX;
+  const coarseY = bestY;
+  const coarseScale = bestScale;
+  for (let candidateY = Math.max(minY, coarseY - 3); candidateY <= Math.min(maxY, coarseY + 3); candidateY += 1) {
+    for (let candidateX = Math.max(minX, coarseX - 3); candidateX <= Math.min(maxX, coarseX + 3); candidateX += 1) {
+      for (let scale = Math.max(0.55, coarseScale - 0.12); scale <= Math.min(2, coarseScale + 0.12); scale += 0.04) {
+        consider(candidateX, candidateY, scale, 1);
+      }
+    }
+  }
+  return { x: bestX, y: bestY, scale: bestScale, sad: bestSad };
+}
+
 /** Plays the synthesized sound associated with a VFX mark, when one is defined. */
 export function playVfxSound(id: VfxId, weapon?: WeaponId): void {
   switch (id) {
@@ -504,6 +644,18 @@ export function playVfxSound(id: VfxId, weapon?: WeaponId): void {
     case 'telekinesis':
       playTelekinesis();
       break;
+    case 'squibHit':
+      playSquibImpact();
+      break;
+    case 'energyBlade':
+      playEnergyBladeHum();
+      break;
+    case 'lightning':
+      playLightningCrack();
+      break;
+    case 'shockwave':
+      playShockwave();
+      break;
     case 'impact':
     case 'aura':
     case 'blood':
@@ -511,6 +663,8 @@ export function playVfxSound(id: VfxId, weapon?: WeaponId): void {
     case 'zombieEyes':
     case 'greenVeins':
     case 'faceWound':
+    case 'lensFlare':
+    case 'cameraShake':
       break;
   }
 }
@@ -581,6 +735,7 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
 
   const fade = 1 - elapsed / flashDuration;
   const weapon = mark.weapon ?? 'pistol9mm';
+  const angle = mark.firingAngle ?? 'side';
   const palette = weapon === 'sciFiLaser'
     ? ['#c7ffff', '#22d3ee', '#7c3aed']
     : weapon === 'sniper'
@@ -596,18 +751,50 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   ctx.translate(mark.x, mark.y);
   ctx.rotate((rnd(mark.id * 3.1) - 0.5) * 0.6);
 
+  const waveProgress = Math.min(1, elapsed / 0.14);
+  const waveAlpha = (1 - waveProgress) * 0.58;
+  if (waveAlpha > 0) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = weapon === 'sciFiLaser'
+      ? `rgba(90,245,255,${waveAlpha})`
+      : `rgba(255,205,132,${waveAlpha})`;
+    ctx.lineWidth = (angle === 'front' ? 2.4 : 1.8) * (1 - waveProgress * 0.55);
+    ctx.beginPath();
+    if (angle === 'front') {
+      const radius = 10 + waveProgress * (weapon === 'shotgun' ? 62 : 46);
+      ctx.ellipse(0, 0, radius, radius * 0.92, 0, 0, Math.PI * 2);
+    } else if (angle === 'side') {
+      const radiusX = 16 + waveProgress * (weapon === 'sniper' ? 94 : 66);
+      const radiusY = 7 + waveProgress * 20;
+      ctx.ellipse(18 + waveProgress * 24, 0, radiusX, radiusY, 0, -Math.PI * 0.45, Math.PI * 0.45);
+      ctx.ellipse(18 + waveProgress * 24, 0, radiusX, radiusY, 0, Math.PI * 0.55, Math.PI * 1.45);
+    } else {
+      const radius = 13 + waveProgress * 38;
+      ctx.ellipse(-4, 0, radius * 0.76, radius * 1.05, 0, 0, Math.PI * 2);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   if (weapon === 'sniper') {
-    const beam = 58 + 20 * fade;
-    const gradient = ctx.createLinearGradient(-beam, 0, beam, 0);
-    gradient.addColorStop(0, 'rgba(255,247,194,0)');
-    gradient.addColorStop(0.48, `rgba(255,255,235,${0.85 * fade})`);
-    gradient.addColorStop(0.5, `rgba(255,255,255,${fade})`);
-    gradient.addColorStop(0.52, `rgba(255,247,194,${0.85 * fade})`);
-    gradient.addColorStop(1, 'rgba(255,247,194,0)');
-    ctx.fillStyle = gradient;
-    ctx.fillRect(-beam, -3 - 2 * fade, beam * 2, 6 + 4 * fade);
+    if (angle === 'side') {
+      const beam = 58 + 20 * fade;
+      const gradient = ctx.createLinearGradient(-beam, 0, beam, 0);
+      gradient.addColorStop(0, 'rgba(255,247,194,0)');
+      gradient.addColorStop(0.48, `rgba(255,255,235,${0.85 * fade})`);
+      gradient.addColorStop(0.5, `rgba(255,255,255,${fade})`);
+      gradient.addColorStop(0.52, `rgba(255,247,194,${0.85 * fade})`);
+      gradient.addColorStop(1, 'rgba(255,247,194,0)');
+      ctx.fillStyle = gradient;
+      ctx.fillRect(-beam * 0.25, -3 - 2 * fade, beam * 1.55, 6 + 4 * fade);
+    } else {
+      const radius = angle === 'front' ? 26 : 21;
+      ctx.fillStyle = `rgba(255,255,232,${0.9 * fade})`;
+      drawBurstStar(ctx, angle === 'front' ? 10 : 6, radius, radius, 8, 7);
+    }
     ctx.fillStyle = `rgba(255,255,255,${fade})`;
-    drawBurstStar(ctx, 4, 19, 19, 4, 4);
+    drawBurstStar(ctx, angle === 'front' ? 8 : 4, 19, angle === 'side' ? 13 : 19, 4, 4);
   } else if (weapon === 'shotgun') {
     const puffRadius = 32 + 15 * fade;
     const cloud = ctx.createRadialGradient(0, 0, 1, 0, 0, puffRadius);
@@ -616,7 +803,10 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
     cloud.addColorStop(1, 'rgba(255,100,20,0)');
     ctx.fillStyle = cloud;
     ctx.beginPath();
-    ctx.ellipse(0, 0, puffRadius * 1.3, puffRadius * 0.84, 0, 0, Math.PI * 2);
+    const puffX = angle === 'side' ? puffRadius * 0.38 : angle === 'back' ? -puffRadius * 0.1 : 0;
+    const puffScaleX = angle === 'front' ? 1 : angle === 'back' ? 0.92 : 1.5;
+    const puffScaleY = angle === 'front' ? 1.18 : angle === 'back' ? 0.8 : 0.72;
+    ctx.ellipse(puffX, 0, puffRadius * puffScaleX, puffRadius * puffScaleY, 0, 0, Math.PI * 2);
     ctx.fill();
     for (let i = 0; i < 7; i += 1) {
       const angle = i * (Math.PI * 2 / 7) + rnd(mark.id + i) * 0.3;
@@ -630,24 +820,32 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
     ctx.strokeStyle = `rgba(34,211,238,${0.95 * fade})`;
     ctx.lineWidth = 5 + 5 * fade;
     ctx.beginPath();
-    ctx.ellipse(0, 0, 30 + 18 * fade, 10 + 8 * fade, 0, 0, Math.PI * 2);
+    const ringX = angle === 'front' ? 0 : angle === 'back' ? -6 : 14;
+    const ringScaleX = angle === 'front' ? 0.8 : angle === 'back' ? 0.68 : 1.6;
+    const ringScaleY = angle === 'front' ? 1.15 : angle === 'back' ? 0.9 : 0.68;
+    ctx.ellipse(ringX, 0, (30 + 18 * fade) * ringScaleX, (10 + 8 * fade) * ringScaleY, 0, 0, Math.PI * 2);
     ctx.stroke();
-    const beam = ctx.createLinearGradient(-64, 0, 64, 0);
+    const beam = ctx.createLinearGradient(angle === 'side' ? -18 : -64, 0, 64, 0);
     beam.addColorStop(0, 'rgba(34,211,238,0)');
     beam.addColorStop(0.5, `rgba(220,255,255,${fade})`);
     beam.addColorStop(1, 'rgba(124,58,237,0)');
     ctx.fillStyle = beam;
-    ctx.fillRect(-64, -4 - 3 * fade, 128, 8 + 6 * fade);
+    if (angle === 'side') ctx.fillRect(-18, -4 - 3 * fade, 112, 8 + 6 * fade);
+    else if (angle === 'front') {
+      ctx.fillStyle = `rgba(205,255,255,${0.64 * fade})`;
+      drawBurstStar(ctx, 8, 38, 38, 12, 11);
+    } else ctx.fillRect(-26, -3 - 2 * fade, 42, 6 + 4 * fade);
     ctx.fillStyle = `rgba(199,255,255,${fade})`;
     drawBurstStar(ctx, 6, 29, 18, 10, 6);
   } else {
     const isRifle = weapon === 'assaultRifle';
-    const points = isRifle ? 12 : 8;
-    const outerX = isRifle ? 62 : 39;
-    const outerY = isRifle ? 43 : 34;
-    const innerX = isRifle ? 24 : 11;
-    const innerY = isRifle ? 18 : 9;
-    ctx.scale(1, isRifle ? 0.78 : 1);
+    const points = angle === 'front' ? (isRifle ? 14 : 10) : isRifle ? 12 : 8;
+    const outerX = angle === 'side' ? (isRifle ? 70 : 45) : (isRifle ? 52 : 34);
+    const outerY = angle === 'front' ? (isRifle ? 57 : 43) : (isRifle ? 32 : 27);
+    const innerX = angle === 'front' ? 15 : isRifle ? 25 : 12;
+    const innerY = angle === 'front' ? 13 : isRifle ? 17 : 9;
+    if (angle === 'back') ctx.globalAlpha = 0.82;
+    ctx.scale(1, isRifle ? (angle === 'front' ? 1 : 0.78) : 1);
     ctx.fillStyle = palette[1];
     drawBurstStar(ctx, points, outerX, outerY, innerX, innerY);
     ctx.fillStyle = palette[0];
@@ -662,7 +860,7 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
     }
   }
 
-  const coreRadius = weapon === 'shotgun' ? 21 : 16;
+  const coreRadius = (weapon === 'shotgun' ? 21 : 16) * (angle === 'front' ? 1.18 : angle === 'back' ? 0.84 : 1);
   const core = ctx.createRadialGradient(0, 0, 0, 0, 0, coreRadius);
   core.addColorStop(0, `rgba(255,255,255,${0.95 * fade})`);
   core.addColorStop(0.55, `${palette[0]}cc`);
@@ -671,23 +869,37 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   ctx.beginPath();
   ctx.arc(0, 0, coreRadius, 0, Math.PI * 2);
   ctx.fill();
+  if (angle === 'back') {
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = 'rgba(17, 18, 19, 0.9)';
+    ctx.beginPath();
+    ctx.ellipse(-2, 0, weapon === 'sniper' ? 11 : 8, weapon === 'shotgun' ? 13 : 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = weapon === 'sciFiLaser' ? `rgba(34,211,238,${0.82 * fade})` : `rgba(255,193,103,${0.68 * fade})`;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.ellipse(-2, 0, weapon === 'sniper' ? 13 : 10, weapon === 'shotgun' ? 15 : 12, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
   ctx.restore();
 
-  if (weapon !== 'sciFiLaser') {
-    ctx.save();
-    ctx.globalCompositeOperation = 'screen';
-    const glow = ctx.createRadialGradient(mark.x, mark.y, 0, mark.x, mark.y, Math.max(width, height) * 0.42);
-    const [r, g, b] = weapon === 'sniper' ? [255, 245, 190] : [255, 150, 45];
-    glow.addColorStop(0, `rgba(${r},${g},${b},${0.28 * fade})`);
-    glow.addColorStop(1, 'rgba(255,150,45,0)');
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, width, height);
-    ctx.restore();
-  }
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  const lightReach = Math.max(width, height) * (angle === 'front' ? 0.5 : angle === 'back' ? 0.32 : 0.4);
+  const lightX = mark.x + (angle === 'side' ? lightReach * 0.1 : angle === 'back' ? -lightReach * 0.025 : 0);
+  const glow = ctx.createRadialGradient(lightX, mark.y, 0, lightX, mark.y, lightReach);
+  const rgb = weapon === 'sciFiLaser' ? [34, 211, 238] : weapon === 'sniper' ? [255, 245, 190] : [255, 150, 45];
+  const intensity = angle === 'front' ? 0.4 : angle === 'back' ? 0.22 : 0.31;
+  glow.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${intensity * fade})`);
+  glow.addColorStop(1, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0)`);
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, width, height);
+  ctx.restore();
 }
 
 function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, height: number): void {
   const weapon = mark.weapon ?? 'pistol9mm';
+  const angle = mark.firingAngle ?? 'side';
   const count = WEAPONS.find((item) => item.id === weapon)?.casingCount ?? 1;
   const gravity = 1050;
   const groundY = height - 3;
@@ -695,10 +907,16 @@ function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed:
   for (let i = 0; i < count; i += 1) {
     const seed = mark.id * 31 + i * 13;
     const direction = i % 2 === 0 ? 1 : -1;
-    const initialX = mark.x + (rnd(seed) - 0.5) * 8;
+    const perspectiveScale = angle === 'back' ? 0.72 : angle === 'front' ? 1.08 : 1;
+    const initialX = mark.x + (rnd(seed) - 0.5) * 8 + (angle === 'front' ? 4 : angle === 'back' ? -3 : 0);
     const initialY = mark.y + (rnd(seed + 1) - 0.5) * 8;
-    const velocityX = direction * (105 + rnd(seed + 2) * 115);
-    const velocityY = -270 - rnd(seed + 3) * 140;
+    const ejectionDirection = angle === 'back' ? -direction : direction;
+    const velocityX = ejectionDirection * (angle === 'side' ? 145 : 82 + rnd(seed + 2) * 60);
+    const velocityY = angle === 'front'
+      ? -95 - rnd(seed + 3) * 65
+      : angle === 'back'
+        ? -205 - rnd(seed + 3) * 75
+        : -270 - rnd(seed + 3) * 140;
     const impactTime = Math.max(0, (-velocityY + Math.sqrt(velocityY * velocityY + 2 * gravity * (groundY - initialY))) / gravity);
     const impactVelocity = velocityY + gravity * impactTime;
     const reboundVelocity = -impactVelocity * 0.34;
@@ -710,7 +928,7 @@ function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed:
     if (elapsed <= impactTime) {
       x = initialX + velocityX * elapsed;
       y = initialY + velocityY * elapsed + 0.5 * gravity * elapsed * elapsed;
-      rotation = elapsed * direction * (18 + rnd(seed + 4) * 12);
+      rotation = elapsed * ejectionDirection * (18 + rnd(seed + 4) * 12);
     } else {
       const afterImpact = elapsed - impactTime;
       const bounceTime = Math.min(afterImpact, reboundDuration);
@@ -721,13 +939,14 @@ function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed:
         const fallingTime = afterImpact - reboundDuration;
         y = groundY + 0.5 * gravity * fallingTime * fallingTime;
       }
-      rotation = impactTime * direction * 22 + afterImpact * direction * (28 + rnd(seed + 4) * 18);
+      rotation = impactTime * ejectionDirection * 22 + afterImpact * ejectionDirection * (28 + rnd(seed + 4) * 18);
     }
 
     if (elapsed > 2.4 || x < -16 || x > ctx.canvas.width + 16 || y < -16 || y > height + 12) continue;
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(rotation);
+    ctx.scale(perspectiveScale, perspectiveScale);
     const length = 12 + rnd(seed + 5) * 3;
     ctx.fillStyle = '#a66e16';
     ctx.beginPath();
@@ -1248,6 +1467,146 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
   ctx.restore();
 }
 
+function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
+  const growth = 1 - Math.exp(-Math.max(0, elapsed) / 0.72);
+  const stainX = 5 + growth * 23;
+  const stainY = 3 + growth * 16;
+  const stainAlpha = 0.58 + growth * 0.32;
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+
+  const diffuse = ctx.createRadialGradient(mark.x, mark.y, 1, mark.x, mark.y, stainX * 1.9);
+  diffuse.addColorStop(0, `rgba(48, 3, 10, ${0.55 * stainAlpha})`);
+  diffuse.addColorStop(0.54, `rgba(113, 4, 20, ${0.38 * stainAlpha})`);
+  diffuse.addColorStop(1, 'rgba(64, 0, 10, 0)');
+  ctx.fillStyle = diffuse;
+  ctx.beginPath();
+  ctx.ellipse(mark.x, mark.y + stainY * 0.18, stainX * 1.9, stainY * 1.65, 0.12, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = `rgba(85, 2, 17, ${stainAlpha})`;
+  ctx.beginPath();
+  for (let point = 0; point < 32; point += 1) {
+    const angle = (point / 32) * Math.PI * 2;
+    const irregular = 0.84 + rnd(mark.id * 23 + point * 5) * 0.29;
+    const x = mark.x + Math.cos(angle) * stainX * irregular;
+    const y = mark.y + Math.sin(angle) * stainY * irregular;
+    if (point === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  const wetCenter = ctx.createRadialGradient(mark.x - stainX * 0.18, mark.y - stainY * 0.16, 0, mark.x, mark.y, stainX * 1.06);
+  wetCenter.addColorStop(0, 'rgba(161, 18, 38, 0.88)');
+  wetCenter.addColorStop(0.42, 'rgba(103, 3, 19, 0.84)');
+  wetCenter.addColorStop(0.76, 'rgba(48, 1, 10, 0.94)');
+  wetCenter.addColorStop(1, 'rgba(30, 1, 5, 0.9)');
+  ctx.fillStyle = wetCenter;
+  ctx.beginPath();
+  ctx.ellipse(mark.x, mark.y, Math.max(3, stainX * 0.82), Math.max(2.5, stainY * 0.8), -0.16, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Torn cloth fibers around the dark entry point.
+  ctx.fillStyle = 'rgba(19, 7, 9, 0.98)';
+  ctx.strokeStyle = 'rgba(207, 139, 124, 0.72)';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  for (let point = 0; point < 20; point += 1) {
+    const angle = (point / 20) * Math.PI * 2;
+    const radius = 5 + rnd(mark.id * 31 + point * 7) * (point % 2 === 0 ? 4.4 : 2.2);
+    const x = mark.x + Math.cos(angle) * radius;
+    const y = mark.y + Math.sin(angle) * radius * 0.72;
+    if (point === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(4, 3, 5, 0.98)';
+  ctx.beginPath();
+  ctx.ellipse(mark.x, mark.y, 3.6, 2.4, -0.12, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(244, 176, 153, 0.72)';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.moveTo(mark.x - 8, mark.y - 2);
+  ctx.lineTo(mark.x - 11, mark.y - 5);
+  ctx.moveTo(mark.x + 6, mark.y + 2);
+  ctx.lineTo(mark.x + 10, mark.y + 4);
+  ctx.moveTo(mark.x + 1, mark.y - 6);
+  ctx.lineTo(mark.x + 3, mark.y - 9);
+  ctx.stroke();
+
+  const burstX = mark.burstX ?? mark.x;
+  const burstY = mark.burstY ?? mark.y;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  // The initial pressure burst is brief; individual droplets keep their ballistic arcs and land as small stains.
+  if (elapsed < 0.26) {
+    const mistFade = 1 - elapsed / 0.26;
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < 64; i += 1) {
+      const seed = mark.id * 191 + i * 29;
+      const angle = (i / 64) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.22;
+      const speed = 260 + rnd(seed + 3) * 760;
+      const distance = speed * elapsed;
+      const x = burstX + Math.cos(angle) * distance;
+      const y = burstY + Math.sin(angle) * distance - 34 * elapsed;
+      const radius = 0.6 + rnd(seed + 7) * 1.7;
+      ctx.fillStyle = `rgba(210, ${18 + Math.round(rnd(seed + 11) * 46)}, ${28 + Math.round(rnd(seed + 13) * 35)}, ${mistFade * 0.68})`;
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.globalCompositeOperation = 'source-over';
+  const gravity = 920;
+  for (let i = 0; i < 46; i += 1) {
+    const seed = mark.id * 313 + i * 37;
+    const angle = (i / 46) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.32;
+    const speed = 180 + rnd(seed + 2) * 620;
+    const velocityX = Math.cos(angle) * speed;
+    const velocityY = Math.sin(angle) * speed - 42;
+    const flightTime = 0.32 + rnd(seed + 5) * 0.82;
+    const travelTime = Math.min(elapsed, flightTime);
+    const x = burstX + velocityX * travelTime;
+    const y = burstY + velocityY * travelTime + 0.5 * gravity * travelTime * travelTime;
+    const size = 1.1 + rnd(seed + 9) * 3.8;
+    if (elapsed < flightTime) {
+      const previousTime = Math.max(0, travelTime - 0.035);
+      ctx.strokeStyle = 'rgba(113, 4, 22, 0.72)';
+      ctx.lineWidth = Math.max(0.8, size * 0.62);
+      ctx.beginPath();
+      ctx.moveTo(burstX + velocityX * previousTime, burstY + velocityY * previousTime + 0.5 * gravity * previousTime * previousTime);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+    }
+    ctx.fillStyle = `rgba(${72 + Math.round(rnd(seed + 13) * 52)}, 2, 15, 0.96)`;
+    ctx.beginPath();
+    ctx.ellipse(x, y, size * 1.3, size * 0.8, angle + Math.PI / 2, 0, Math.PI * 2);
+    ctx.fill();
+    if (elapsed >= flightTime) {
+      ctx.fillStyle = 'rgba(171, 19, 42, 0.54)';
+      ctx.beginPath();
+      ctx.ellipse(x - size * 0.2, y - size * 0.22, size * 0.56, size * 0.26, angle, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  ctx.fillStyle = 'rgba(255, 174, 156, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(mark.x - stainX * 0.22, mark.y - stainY * 0.24, Math.max(1, stainX * 0.22), Math.max(0.8, stainY * 0.1), -0.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  ctx.restore();
+}
+
 function facePoint(
   landmarks: FaceLandmarkPoint[],
   index: number,
@@ -1273,23 +1632,44 @@ function drawZombieEye(
   if (!outer || !inner || !top || !bottom) return;
 
   const eyeWidth = Math.hypot(inner.x - outer.x, inner.y - outer.y);
+  const eyeHeight = Math.max(2, Math.hypot(bottom.x - top.x, bottom.y - top.y));
   const iris = facePoint(landmarks, irisIndex, width, height) ?? {
     x: (outer.x + inner.x) / 2,
     y: (outer.y + inner.y) / 2,
   };
-  const irisRadius = Math.max(2.5, eyeWidth * 0.2);
+  const irisRadius = Math.max(2.5, Math.min(eyeHeight * 0.72, eyeWidth * 0.2));
 
   ctx.save();
   ctx.shadowColor = '#4ade80';
   ctx.shadowBlur = Math.max(8, eyeWidth * 0.6);
-  ctx.fillStyle = 'rgba(207, 255, 208, 0.9)';
+  ctx.fillStyle = 'rgba(232, 255, 232, 0.96)';
   ctx.beginPath();
   ctx.moveTo(outer.x, outer.y);
   ctx.quadraticCurveTo(top.x, top.y, inner.x, inner.y);
   ctx.quadraticCurveTo(bottom.x, bottom.y, outer.x, outer.y);
   ctx.closePath();
   ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(14, 52, 26, 0.88)';
+  ctx.lineWidth = Math.max(0.8, eyeWidth * 0.035);
+  ctx.stroke();
   ctx.clip();
+
+  ctx.strokeStyle = 'rgba(155, 32, 47, 0.56)';
+  ctx.lineWidth = Math.max(0.55, eyeWidth * 0.012);
+  for (const side of [-1, 1]) {
+    const startX = outer.x + (inner.x - outer.x) * 0.08;
+    const startY = outer.y + (inner.y - outer.y) * 0.08;
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.quadraticCurveTo(
+      iris.x + side * eyeWidth * 0.13,
+      iris.y - eyeHeight * 0.18,
+      iris.x + side * eyeWidth * 0.32,
+      iris.y - eyeHeight * 0.08,
+    );
+    ctx.stroke();
+  }
 
   const irisGlow = ctx.createRadialGradient(iris.x, iris.y, 0, iris.x, iris.y, irisRadius * 1.8);
   irisGlow.addColorStop(0, '#f0fff4');
@@ -1300,9 +1680,29 @@ function drawZombieEye(
   ctx.beginPath();
   ctx.arc(iris.x, iris.y, irisRadius * 1.8, 0, Math.PI * 2);
   ctx.fill();
+
+  ctx.strokeStyle = 'rgba(5, 62, 27, 0.92)';
+  ctx.lineWidth = Math.max(0.7, irisRadius * 0.12);
+  ctx.beginPath();
+  ctx.arc(iris.x, iris.y, irisRadius * 0.92, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(190, 255, 87, 0.8)';
+  ctx.lineWidth = Math.max(0.45, irisRadius * 0.055);
+  for (let spoke = 0; spoke < 12; spoke += 1) {
+    const angle = (spoke / 12) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(iris.x + Math.cos(angle) * irisRadius * 0.58, iris.y + Math.sin(angle) * irisRadius * 0.58);
+    ctx.lineTo(iris.x + Math.cos(angle) * irisRadius * 0.86, iris.y + Math.sin(angle) * irisRadius * 0.86);
+    ctx.stroke();
+  }
+
   ctx.fillStyle = '#06110b';
   ctx.beginPath();
   ctx.ellipse(iris.x, iris.y, irisRadius * 0.38, irisRadius * 1.05, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(248, 255, 220, 0.92)';
+  ctx.beginPath();
+  ctx.arc(iris.x - irisRadius * 0.34, iris.y - irisRadius * 0.42, Math.max(0.7, irisRadius * 0.12), 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 }
@@ -1314,7 +1714,6 @@ function drawZombieEyes(
   height: number,
 ): void {
   ctx.save();
-  ctx.globalCompositeOperation = 'screen';
   drawZombieEye(ctx, landmarks, width, height, [33, 133, 159, 145, 468]);
   drawZombieEye(ctx, landmarks, width, height, [362, 263, 386, 374, 473]);
   ctx.restore();
@@ -1347,11 +1746,35 @@ function drawGreenVeins(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   ctx.shadowColor = '#22ff52';
-  ctx.shadowBlur = Math.max(5, faceWidth * 0.055);
-  ctx.strokeStyle = 'rgba(47, 255, 83, 0.8)';
-  ctx.lineWidth = Math.max(1.2, faceWidth * 0.009);
-  ctx.setLineDash([faceWidth * 0.035, faceWidth * 0.018]);
-  ctx.lineDashOffset = -elapsed * faceWidth * 0.08;
+  ctx.shadowBlur = Math.max(7, faceWidth * 0.07);
+
+  const veinPaths = paths
+    .map((path) => path.map((index) => facePoint(landmarks, index, width, height)))
+    .filter((points): points is Array<{ x: number; y: number } | null> => points.length > 1 && points.every((point) => point !== null));
+  const strokeVeins = () => {
+    for (const points of veinPaths) {
+      const first = points[0];
+      const last = points[points.length - 1];
+      if (!first || !last) continue;
+      ctx.beginPath();
+      ctx.moveTo(first.x, first.y);
+      for (let index = 1; index < points.length - 1; index += 1) {
+        const point = points[index];
+        const next = points[index + 1];
+        if (!point || !next) continue;
+        ctx.quadraticCurveTo(point.x, point.y, (point.x + next.x) / 2, (point.y + next.y) / 2);
+      }
+      ctx.lineTo(last.x, last.y);
+      ctx.stroke();
+    }
+  };
+
+  ctx.strokeStyle = 'rgba(2, 70, 23, 0.9)';
+  ctx.lineWidth = Math.max(2.6, faceWidth * 0.02);
+  strokeVeins();
+  ctx.strokeStyle = 'rgba(47, 255, 83, 0.92)';
+  ctx.lineWidth = Math.max(1.15, faceWidth * 0.008);
+  strokeVeins();
 
   for (const path of paths) {
     const points = path.map((index) => facePoint(landmarks, index, width, height));
@@ -1364,7 +1787,6 @@ function drawGreenVeins(
     });
     ctx.stroke();
   }
-  ctx.setLineDash([]);
   ctx.shadowBlur = 0;
   ctx.strokeStyle = 'rgba(180, 255, 140, 0.75)';
   ctx.lineWidth = Math.max(0.65, faceWidth * 0.0035);
@@ -1461,6 +1883,225 @@ function drawFaceVfx(
   drawFaceWound(ctx, point, faceWidth, elapsed, mark.id);
 }
 
+function drawEnergyBlade(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
+  const life = Math.max(0, Math.min(1, elapsed / 0.16, (2.8 - elapsed) / 0.28));
+  if (life <= 0) return;
+  const sway = Math.sin(elapsed * 5.8 + mark.id) * 0.035;
+  ctx.save();
+  ctx.translate(mark.x, mark.y);
+  ctx.rotate(-0.22 + sway);
+  ctx.globalCompositeOperation = 'lighter';
+  for (let trail = 4; trail >= 1; trail -= 1) {
+    ctx.save();
+    ctx.rotate(-trail * 0.038);
+    ctx.globalAlpha = life * (0.035 + (5 - trail) * 0.018);
+    ctx.strokeStyle = trail % 2 ? '#22d3ee' : '#c4b5fd';
+    ctx.lineWidth = 18 - trail * 2;
+    ctx.shadowColor = '#22d3ee';
+    ctx.shadowBlur = 24;
+    ctx.beginPath();
+    ctx.moveTo(8, -8);
+    ctx.lineTo(10, -228);
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.globalAlpha = life;
+  const blade = ctx.createLinearGradient(0, -246, 0, 6);
+  blade.addColorStop(0, '#ffffff');
+  blade.addColorStop(0.28, '#cffafe');
+  blade.addColorStop(0.68, '#67e8f9');
+  blade.addColorStop(1, '#0891b2');
+  ctx.fillStyle = blade;
+  ctx.shadowColor = '#22d3ee';
+  ctx.shadowBlur = 34;
+  ctx.beginPath();
+  ctx.moveTo(1, -8);
+  ctx.lineTo(4, -226);
+  ctx.quadraticCurveTo(8, -250, 12, -226);
+  ctx.lineTo(17, -8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.shadowBlur = 8;
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.fillRect(7, -224, 4, 205);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.shadowBlur = 12;
+  ctx.shadowColor = '#22d3ee';
+  ctx.fillStyle = '#d1d5db';
+  ctx.fillRect(-10, -9, 38, 13);
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(5, 4, 8, 58);
+  ctx.fillStyle = '#94a3b8';
+  for (let grip = 0; grip < 4; grip += 1) ctx.fillRect(4, 9 + grip * 12, 10, 3);
+  ctx.restore();
+}
+
+function drawLightning(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+  const fade = Math.max(0, 1 - elapsed / 0.95);
+  const flicker = 0.42 + 0.58 * Math.abs(Math.sin(elapsed * 83 + mark.id * 2.7));
+  const seed = mark.id * 19 + Math.floor(elapsed * 28);
+  const reach = Math.min(230, height * 0.31);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = fade * flicker;
+  const arms = [
+    [mark.x - reach * 0.2, Math.max(0, mark.y - reach), mark.x, mark.y + 24],
+    [mark.x - reach * 0.42, mark.y - reach * 0.55, mark.x + reach * 0.22, mark.y + reach * 0.12],
+    [mark.x + reach * 0.35, mark.y - reach * 0.72, mark.x - reach * 0.12, mark.y + reach * 0.2],
+  ];
+  for (let arm = 0; arm < arms.length; arm += 1) {
+    const [x0, y0, x1, y1] = arms[arm];
+    ctx.strokeStyle = '#5b21b6';
+    ctx.shadowColor = '#8b5cf6';
+    ctx.shadowBlur = 26;
+    ctx.lineWidth = 13;
+    boltPath(ctx, x0, y0, x1, y1, 12, 20, seed + arm * 11);
+    ctx.strokeStyle = '#a78bfa';
+    ctx.shadowColor = '#c4b5fd';
+    ctx.shadowBlur = 17;
+    ctx.lineWidth = 5;
+    boltPath(ctx, x0, y0, x1, y1, 12, 16, seed + arm * 11);
+    ctx.strokeStyle = '#ffffff';
+    ctx.shadowBlur = 5;
+    ctx.lineWidth = 1.8;
+    boltPath(ctx, x0, y0, x1, y1, 12, 11, seed + arm * 11);
+    for (let branch = 0; branch < 3; branch += 1) {
+      const t = 0.28 + branch * 0.19;
+      const bx = x0 + (x1 - x0) * t;
+      const by = y0 + (y1 - y0) * t;
+      const sign = branch % 2 ? -1 : 1;
+      const ex = Math.max(0, Math.min(width, bx + sign * (30 + rnd(seed + branch) * 45)));
+      const ey = Math.max(0, Math.min(height, by + 20 + rnd(seed + branch + 8) * 56));
+      ctx.lineWidth = 2.2;
+      boltPath(ctx, bx, by, ex, ey, 6, 10, seed + arm * 30 + branch * 7);
+    }
+  }
+  const bloom = ctx.createRadialGradient(mark.x, mark.y, 4, mark.x, mark.y, 120);
+  bloom.addColorStop(0, 'rgba(224,231,255,0.55)');
+  bloom.addColorStop(1, 'rgba(124,58,237,0)');
+  ctx.fillStyle = bloom;
+  ctx.fillRect(mark.x - 120, mark.y - 120, 240, 240);
+  ctx.restore();
+}
+
+function drawShockwave(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+  const progress = Math.max(0, Math.min(1, elapsed / 1.05));
+  const maxRadius = Math.min(width, height) * 0.72;
+  const radius = maxRadius * (1 - (1 - progress) ** 2.5);
+  const left = Math.max(0, Math.floor(mark.x - maxRadius - 8));
+  const top = Math.max(0, Math.floor(mark.y - maxRadius - 8));
+  const right = Math.min(width, Math.ceil(mark.x + maxRadius + 8));
+  const bottom = Math.min(height, Math.ceil(mark.y + maxRadius + 8));
+  const regionWidth = right - left;
+  const regionHeight = bottom - top;
+  if (regionWidth > 0 && regionHeight > 0 && progress < 0.98) {
+    try {
+      const source = ctx.getImageData(left, top, regionWidth, regionHeight);
+      const output = new Uint8ClampedArray(source.data);
+      const bandWidth = Math.max(24, 48 * (1 - progress * 0.55));
+      const outerRadius = radius + bandWidth;
+      const innerRadius = Math.max(0, radius - bandWidth);
+      const copyRingPixel = (px: number, py: number) => {
+        const globalX = left + px;
+        const globalY = top + py;
+        const dx = globalX - mark.x;
+        const dy = globalY - mark.y;
+        const distance = Math.hypot(dx, dy);
+        if (distance < 1) return;
+        const ringDistance = distance - radius;
+        const displacement = 10 * (1 - progress) * Math.sin(ringDistance * 0.16) * Math.exp(-Math.abs(ringDistance) / 22);
+        const sourceRadius = Math.max(0, distance + displacement);
+        const sx = Math.max(0, Math.min(regionWidth - 1, Math.round(mark.x + (dx / distance) * sourceRadius - left)));
+        const sy = Math.max(0, Math.min(regionHeight - 1, Math.round(mark.y + (dy / distance) * sourceRadius - top)));
+        const destinationIndex = (py * regionWidth + px) * 4;
+        const sourceIndex = (sy * regionWidth + sx) * 4;
+        output[destinationIndex] = source.data[sourceIndex];
+        output[destinationIndex + 1] = source.data[sourceIndex + 1];
+        output[destinationIndex + 2] = source.data[sourceIndex + 2];
+      };
+      for (let py = 0; py < regionHeight; py += 1) {
+        const globalY = top + py;
+        const dy = globalY - mark.y;
+        const outerSquared = outerRadius * outerRadius - dy * dy;
+        if (outerSquared <= 0) continue;
+        const outerReach = Math.sqrt(outerSquared);
+        const minGlobalX = Math.max(left, Math.ceil(mark.x - outerReach));
+        const maxGlobalX = Math.min(right - 1, Math.floor(mark.x + outerReach));
+        const pxStart = Math.max(0, minGlobalX - left);
+        const pxEnd = Math.min(regionWidth - 1, maxGlobalX - left);
+        const innerSquared = innerRadius * innerRadius - dy * dy;
+        if (innerSquared > 0) {
+          const innerReach = Math.sqrt(innerSquared);
+          const leftEnd = Math.min(pxEnd, Math.floor(mark.x - innerReach - left));
+          const rightStart = Math.max(pxStart, Math.ceil(mark.x + innerReach - left));
+          for (let px = pxStart; px <= leftEnd; px += 1) copyRingPixel(px, py);
+          for (let px = rightStart; px <= pxEnd; px += 1) copyRingPixel(px, py);
+        } else {
+          for (let px = pxStart; px <= pxEnd; px += 1) copyRingPixel(px, py);
+        }
+      }
+      ctx.putImageData(new ImageData(output, regionWidth, regionHeight), left, top);
+    } catch {
+      // If the canvas is not readable, the animated optical ring below still renders.
+    }
+  }
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = Math.max(0, 0.75 * (1 - progress));
+  ctx.strokeStyle = '#bae6fd';
+  ctx.shadowColor = '#38bdf8';
+  ctx.shadowBlur = 28;
+  ctx.lineWidth = Math.max(2, 12 * (1 - progress));
+  ctx.beginPath();
+  ctx.arc(mark.x, mark.y, radius, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+  ctx.beginPath();
+  ctx.arc(mark.x, mark.y, Math.max(0, radius - 11), 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawLensFlare(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+  const fade = Math.max(0, 1 - elapsed / 0.82);
+  const pulse = 0.82 + 0.18 * Math.sin(elapsed * 35 + mark.id);
+  const streakLength = Math.max(220, width * 0.9);
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = fade * pulse;
+  const streak = ctx.createLinearGradient(Math.max(0, mark.x - streakLength / 2), mark.y, Math.min(width, mark.x + streakLength / 2), mark.y);
+  streak.addColorStop(0, 'rgba(34,211,238,0)');
+  streak.addColorStop(0.3, 'rgba(125,211,252,0.12)');
+  streak.addColorStop(0.48, 'rgba(255,255,255,0.88)');
+  streak.addColorStop(0.52, 'rgba(253,230,138,0.75)');
+  streak.addColorStop(0.72, 'rgba(196,181,253,0.18)');
+  streak.addColorStop(1, 'rgba(34,211,238,0)');
+  ctx.fillStyle = streak;
+  ctx.shadowColor = '#bae6fd';
+  ctx.shadowBlur = 22;
+  ctx.fillRect(Math.max(0, mark.x - streakLength / 2), mark.y - 3, Math.min(width, mark.x + streakLength / 2) - Math.max(0, mark.x - streakLength / 2), 6);
+  const flare = ctx.createRadialGradient(mark.x, mark.y, 1, mark.x, mark.y, 92);
+  flare.addColorStop(0, 'rgba(255,255,255,0.95)');
+  flare.addColorStop(0.12, 'rgba(254,240,180,0.7)');
+  flare.addColorStop(1, 'rgba(125,211,252,0)');
+  ctx.fillStyle = flare;
+  ctx.beginPath();
+  ctx.arc(mark.x, mark.y, 92, 0, Math.PI * 2);
+  ctx.fill();
+  for (const [offset, size, color] of [[-0.28, 26, '#67e8f9'], [0.42, 36, '#c4b5fd'], [0.68, 18, '#fde68a']] as const) {
+    const ghostX = Math.max(0, Math.min(width, mark.x + (mark.x - width / 2) * offset));
+    const ghostY = Math.max(0, Math.min(height, mark.y + (mark.y - height / 2) * offset));
+    ctx.globalAlpha = fade * 0.22;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(ghostX, ghostY, size, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 /* ---------- API del motor ---------- */
 
 export interface VfxFrame {
@@ -1487,7 +2128,12 @@ export function drawVfxMarks(frame: VfxFrame): void {
     ctx.translate(-m.x, -m.y);
     switch (m.vfx) {
       case 'muzzle':
-        if (e <= 2.4) drawMuzzle(ctx, m, e, width, height);
+        if (e <= 2.4) {
+          drawMuzzle(ctx, m, e, width, height);
+          const heavyWeapon = m.weapon === 'assaultRifle' || m.weapon === 'shotgun' || m.weapon === 'sniper';
+          const pairedFlare = marks.some((candidate) => candidate.vfx === 'lensFlare' && Math.abs(candidate.time - m.time) < 0.12 && Math.hypot(candidate.x - m.x, candidate.y - m.y) < 80);
+          if (heavyWeapon && !pairedFlare && e <= 0.82) drawLensFlare(ctx, { ...m, vfx: 'lensFlare' }, e, width, height);
+        }
         break;
       case 'bulletHole':
         drawBulletHole(ctx, m);
@@ -1499,7 +2145,11 @@ export function drawVfxMarks(frame: VfxFrame): void {
         if (e <= 0.6) drawImpact(ctx, m.x, m.y, e, width, height);
         break;
       case 'explosion':
-        if (e <= 1.2) drawExplosion(ctx, m.x, m.y, e, width, height);
+        if (e <= 1.2) {
+          drawExplosion(ctx, m.x, m.y, e, width, height);
+          const pairedFlare = marks.some((candidate) => candidate.vfx === 'lensFlare' && Math.abs(candidate.time - m.time) < 0.12 && Math.hypot(candidate.x - m.x, candidate.y - m.y) < 80);
+          if (!pairedFlare && e <= 0.82) drawLensFlare(ctx, { ...m, vfx: 'lensFlare' }, e, width, height);
+        }
         break;
       case 'aura':
         drawAura(ctx, m.x, m.y, e);
@@ -1509,6 +2159,9 @@ export function drawVfxMarks(frame: VfxFrame): void {
         break;
       case 'blood':
         drawCinematicBlood(ctx, m, e);
+        break;
+      case 'squibHit':
+        drawSquibHit(ctx, m, e);
         break;
       case 'zombieEyes':
       case 'greenVeins':
@@ -1520,6 +2173,20 @@ export function drawVfxMarks(frame: VfxFrame): void {
         }
         break;
       }
+      case 'energyBlade':
+        if (e <= 2.8) drawEnergyBlade(ctx, m, e);
+        break;
+      case 'lightning':
+        if (e <= 0.95) drawLightning(ctx, m, e, width, height);
+        break;
+      case 'shockwave':
+        if (e <= 1.05) drawShockwave(ctx, m, e, width, height);
+        break;
+      case 'lensFlare':
+        if (e <= 0.82) drawLensFlare(ctx, m, e, width, height);
+        break;
+      case 'cameraShake':
+        break;
     }
     ctx.restore();
   }
@@ -1570,16 +2237,27 @@ export function getVfxCamera(marks: VfxMark[], videoTime: number): VfxCamera {
   for (const m of marks) {
     const e = videoTime - m.time;
     if (e < 0) continue;
+    const pairedCameraShake = marks.some((candidate) => candidate.vfx === 'cameraShake' && Math.abs(candidate.time - m.time) < 0.12 && Math.hypot(candidate.x - m.x, candidate.y - m.y) < 80);
     if (m.vfx === 'muzzle' && e < 0.15) {
-      const amp = 6 * (1 - e / 0.15);
+      const amp = pairedCameraShake ? 0 : (m.weapon === 'shotgun' || m.weapon === 'sniper' || m.weapon === 'assaultRifle' ? 12 : 6) * (1 - e / 0.15);
       shakeX += Math.sin(e * 220) * amp;
       shakeY += Math.cos(e * 190) * amp;
     } else if (m.vfx === 'explosion' && e < 0.55) {
-      const amp = 12 * (1 - e / 0.55);
+      const amp = pairedCameraShake ? 0 : 12 * (1 - e / 0.55);
       shakeX += Math.sin(e * 160) * amp;
       shakeY += Math.cos(e * 140) * amp;
     } else if (m.vfx === 'impact' && e < 0.15) {
       zoom *= 1 + 0.09 * (1 - e / 0.15);
+    } else if (m.vfx === 'cameraShake' && e < 0.72) {
+      const decay = 1 - e / 0.72;
+      const amp = 18 * decay * decay;
+      shakeX += (Math.sin(e * 210 + m.id) + Math.sin(e * 83 + m.id * 0.7) * 0.45) * amp;
+      shakeY += (Math.cos(e * 183 + m.id * 0.5) + Math.sin(e * 117 + m.id) * 0.35) * amp;
+      zoom *= 1 + 0.018 * decay;
+    } else if (m.vfx === 'shockwave' && e < 0.22) {
+      const decay = 1 - e / 0.22;
+      shakeX += Math.sin(e * 180 + m.id) * 5 * decay;
+      shakeY += Math.cos(e * 160 + m.id) * 5 * decay;
     }
   }
   return { shakeX, shakeY, zoom };

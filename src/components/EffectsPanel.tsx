@@ -1,18 +1,21 @@
 import { useState } from 'react';
-import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus } from 'lucide-react';
+import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
-import { isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type VfxId, vfxColor } from '../fx/vfx';
+import { FIRING_ANGLES, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type VfxId, vfxColor } from '../fx/vfx';
 import type { WeaponId } from '../fx/sound';
 
 interface EffectsPanelProps {
+  language: 'es' | 'en';
   hasVideo: boolean;
   autoEditBusy: boolean;
   autoEditMessage: string;
   faceTrackingStatus: 'idle' | 'loading' | 'ready' | 'error';
+  faceTrackingError: string | null;
   activeFilter: FilterId;
   activeOverlay: OverlayId;
   activeVfx: VfxId | null;
   activeWeapon: WeaponId;
+  activeFiringAngle: FiringAngle;
   motionTrackEnabled: boolean;
   chromaEnabled: boolean;
   chromaKeyColor: string;
@@ -24,7 +27,9 @@ interface EffectsPanelProps {
   onFilterChange: (id: FilterId) => void;
   onOverlayChange: (id: OverlayId) => void;
   onVfxChange: (id: VfxId | null) => void;
+  onFaceTrackingRetry: () => void;
   onWeaponChange: (id: WeaponId) => void;
+  onFiringAngleChange: (angle: FiringAngle) => void;
   onMotionTrackChange: (enabled: boolean) => void;
   onChromaEnabledChange: (enabled: boolean) => void;
   onChromaPresetChange: (preset: 'green' | 'blue' | 'custom') => void;
@@ -39,14 +44,17 @@ interface EffectsPanelProps {
 type TabId = 'auto' | 'vfx' | 'chroma';
 
 export default function EffectsPanel({
+  language,
   hasVideo,
   autoEditBusy,
   autoEditMessage,
   faceTrackingStatus,
+  faceTrackingError,
   activeFilter,
   activeOverlay,
   activeVfx,
   activeWeapon,
+  activeFiringAngle,
   motionTrackEnabled,
   chromaEnabled,
   chromaKeyColor,
@@ -58,7 +66,9 @@ export default function EffectsPanel({
   onFilterChange,
   onOverlayChange,
   onVfxChange,
+  onFaceTrackingRetry,
   onWeaponChange,
+  onFiringAngleChange,
   onMotionTrackChange,
   onChromaEnabledChange,
   onChromaPresetChange,
@@ -80,6 +90,41 @@ export default function EffectsPanel({
         </h2>
       </div>
 
+      {faceTrackingStatus !== 'idle' && (
+        <div
+          role="status"
+          aria-live="polite"
+          title={faceTrackingError ?? undefined}
+          className={`mx-3 mt-3 flex items-center gap-2 rounded-md border px-3 py-2 text-[11px] ${
+            faceTrackingStatus === 'loading'
+              ? 'border-neon-cyan/30 bg-neon-cyan/10 text-cyan-100'
+              : faceTrackingStatus === 'ready'
+                ? 'border-green-500/30 bg-green-500/10 text-green-200'
+                : 'border-red-500/30 bg-red-950/50 text-red-200'
+          }`}
+        >
+          {faceTrackingStatus === 'loading' ? (
+            <Loader2 className="h-3.5 w-3.5 flex-shrink-0 animate-spin" />
+          ) : faceTrackingStatus === 'ready' ? (
+            <CircleCheck className="h-3.5 w-3.5 flex-shrink-0" />
+          ) : (
+            <CircleAlert className="h-3.5 w-3.5 flex-shrink-0" />
+          )}
+          <span className="min-w-0 flex-1 truncate">
+            {faceTrackingStatus === 'loading'
+              ? 'Inicializando FaceLandmarker…'
+              : faceTrackingStatus === 'ready'
+                ? 'Seguimiento facial listo'
+                : faceTrackingError || 'No se pudo cargar el modelo facial local'}
+          </span>
+          {faceTrackingStatus === 'error' && (
+            <button type="button" onClick={onFaceTrackingRetry} className="flex-shrink-0 font-semibold underline underline-offset-2 hover:text-white">
+              Reintentar
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Pestañas */}
       <div className="flex gap-1 border-b border-night-700 px-2 py-2">
         <button
@@ -90,7 +135,7 @@ export default function EffectsPanel({
               : 'text-gray-400 hover:text-white'
           }`}
         >
-          <Sparkles className="h-3.5 w-3.5" /> Filtros
+          <Sparkles className="h-3.5 w-3.5" /> {language === 'es' ? 'Filtros' : 'Filters'}
         </button>
         <button
           onClick={() => setTab('vfx')}
@@ -110,7 +155,7 @@ export default function EffectsPanel({
               : 'text-gray-400 hover:text-white'
           }`}
         >
-          <Pipette className="h-3.5 w-3.5" /> Chroma
+          <Pipette className="h-3.5 w-3.5" /> {language === 'es' ? 'Chroma' : 'Keying'}
         </button>
       </div>
 
@@ -188,8 +233,8 @@ export default function EffectsPanel({
           <section className="space-y-4">
             <label className="flex cursor-pointer items-center justify-between rounded-lg border border-night-600 bg-night-800/70 px-3 py-3">
               <span>
-                <span className="block text-sm font-medium text-white">Activar Chroma Key</span>
-                <span className="block text-[11px] text-gray-500">Elimina el color seleccionado en tiempo real</span>
+                <span className="block text-sm font-medium text-white">{language === 'es' ? 'Activar Chroma Key' : 'Enable Chroma Key'}</span>
+                <span className="block text-[11px] text-gray-500">{language === 'es' ? 'Elimina el color seleccionado en tiempo real' : 'Removes the selected color in real time'}</span>
               </span>
               <input
                 type="checkbox"
@@ -201,7 +246,7 @@ export default function EffectsPanel({
 
             <div>
               <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-widest text-gray-400" htmlFor="chroma-preset">
-                Color clave
+                {language === 'es' ? 'Color clave' : 'Key color'}
               </label>
               <div className="flex gap-2">
                 <select
@@ -212,7 +257,7 @@ export default function EffectsPanel({
                 >
                   <option value="green">Green Screen</option>
                   <option value="blue">Blue Screen</option>
-                  <option value="custom">Personalizado</option>
+                  <option value="custom">{language === 'es' ? 'Personalizado' : 'Custom'}</option>
                 </select>
                 <span
                   aria-label={`Color seleccionado ${chromaKeyColor}`}
@@ -237,7 +282,7 @@ export default function EffectsPanel({
 
             <label className="block">
               <span className="mb-1 flex items-center justify-between text-xs text-gray-300">
-                <span>Similitud / Tolerancia</span>
+                <span>{language === 'es' ? 'Similitud / Tolerancia' : 'Similarity / Tolerance'}</span>
                 <span className="tabular-nums text-gray-500">{chromaSimilarity}</span>
               </span>
               <input
@@ -252,7 +297,7 @@ export default function EffectsPanel({
 
             <label className="block">
               <span className="mb-1 flex items-center justify-between text-xs text-gray-300">
-                <span>Suavidad del borde</span>
+                <span>{language === 'es' ? 'Suavidad del borde' : 'Edge smoothness'}</span>
                 <span className="tabular-nums text-gray-500">{chromaEdgeSmoothness}</span>
               </span>
               <input
@@ -289,7 +334,7 @@ export default function EffectsPanel({
                   onClick={onChromaBackgroundClear}
                   className="mt-1.5 w-full rounded-md px-3 py-1.5 text-[11px] text-gray-500 hover:text-white"
                 >
-                  Quitar fondo
+                  {language === 'es' ? 'Quitar fondo' : 'Remove background'}
                 </button>
               )}
             </div>
@@ -307,38 +352,51 @@ export default function EffectsPanel({
                     ? 'Haz clic en la pared o el fondo para dejar un agujero fijo con grietas durante el resto del video.'
                     : activeVfx === 'muzzle'
                       ? 'Elige un arma y haz clic en el punto exacto donde debe aparecer el fogonazo.'
+                      : activeVfx === 'squibHit'
+                        ? 'Haz clic en el torso para fijar un impacto con niebla de sangre y seguimiento de posición y escala durante la reproducción.'
                       : isFaceVfx(activeVfx)
                         ? 'Haz clic sobre una cara. El efecto seguirá los puntos faciales en cada fotograma y durante la exportación.'
                   : 'Elige un efecto y haz clic sobre el video (o pulsa la barra espaciadora para el centro) en el segundo exacto donde quieres que ocurra.'}
             </p>
-            {isFaceVfx(activeVfx) && faceTrackingStatus !== 'idle' && (
-              <p className={`mb-3 rounded-md px-3 py-2 text-[11px] ${faceTrackingStatus === 'error' ? 'bg-red-950/50 text-red-300' : 'bg-night-800 text-gray-400'}`}>
-                {faceTrackingStatus === 'loading' ? 'Cargando seguimiento facial…' : faceTrackingStatus === 'ready' ? 'Seguimiento facial listo.' : 'No se pudo cargar el modelo facial.'}
-              </p>
-            )}
             {activeVfx === 'muzzle' && (
-              <label className="mb-3 block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
-                <span className="flex items-center gap-2">
-                  <span
-                    className="h-2 w-2 rounded-full"
-                    style={{ backgroundColor: WEAPONS.find((weapon) => weapon.id === activeWeapon)?.color }}
-                  />
-                  Arma
-                </span>
-                <select
-                  value={activeWeapon}
-                  onChange={(event) => onWeaponChange(event.target.value as WeaponId)}
-                  className="mt-1.5 w-full rounded-md border border-night-600 bg-night-800 px-3 py-2 text-sm font-medium normal-case tracking-normal text-white outline-none focus:border-neon-blue"
-                >
-                  {WEAPONS.map((weapon) => (
-                    <option key={weapon.id} value={weapon.id}>
-                      {weapon.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <div className="mb-3 space-y-3">
+                <label className="block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
+                  <span className="flex items-center gap-2">
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: WEAPONS.find((weapon) => weapon.id === activeWeapon)?.color }}
+                    />
+                    Arma
+                  </span>
+                  <select
+                    value={activeWeapon}
+                    onChange={(event) => onWeaponChange(event.target.value as WeaponId)}
+                    className="mt-1.5 w-full rounded-md border border-night-600 bg-night-800 px-3 py-2 text-sm font-medium normal-case tracking-normal text-white outline-none focus:border-neon-blue"
+                  >
+                    {WEAPONS.map((weapon) => (
+                      <option key={weapon.id} value={weapon.id}>
+                        {weapon.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
+                  Ángulo de disparo
+                  <select
+                    value={activeFiringAngle}
+                    onChange={(event) => onFiringAngleChange(event.target.value as FiringAngle)}
+                    className="mt-1.5 w-full rounded-md border border-night-600 bg-night-800 px-3 py-2 text-sm font-medium normal-case tracking-normal text-white outline-none focus:border-neon-blue"
+                  >
+                    {FIRING_ANGLES.map((angle) => (
+                      <option key={angle.id} value={angle.id}>
+                        {angle.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
             )}
-            {isMotionTrackableVfx(activeVfx) && (
+            {isMotionTrackableVfx(activeVfx) && activeVfx !== 'squibHit' && (
               <label className="mb-3 flex cursor-pointer items-start gap-2.5 rounded-md border border-night-600 bg-night-800/70 px-3 py-2.5 text-xs text-gray-200">
                 <input
                   type="checkbox"
@@ -347,7 +405,7 @@ export default function EffectsPanel({
                   className="mt-0.5 h-3.5 w-3.5 accent-cyan-400"
                 />
                 <span>
-                  <span className="block font-medium">Seguimiento de Movimiento (Motion Track)</span>
+                  <span className="block font-medium">{language === 'es' ? 'Seguimiento de Movimiento (Motion Track)' : 'Motion Tracking'}</span>
                   <span className="mt-0.5 block text-[11px] text-gray-500">
                     Bloquea el efecto al objeto durante reproducción y exportación. Arrastra el punto para ajustarlo.
                   </span>

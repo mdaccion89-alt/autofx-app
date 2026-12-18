@@ -2,6 +2,7 @@ import { Pause, Play } from 'lucide-react';
 import { formatTime } from '../utils/media';
 
 interface PlayerControlsProps {
+  language?: 'es' | 'en';
   isPlaying: boolean;
   currentTime: number;
   duration: number;
@@ -10,6 +11,7 @@ interface PlayerControlsProps {
 }
 
 export default function PlayerControls({
+  language = 'es',
   isPlaying,
   currentTime,
   duration,
@@ -24,7 +26,7 @@ export default function PlayerControls({
         onClick={onTogglePlay}
         disabled={duration === 0}
         className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-neon-purple to-neon-blue text-white shadow-neon-sm transition enabled:hover:scale-105 disabled:opacity-40"
-        aria-label={isPlaying ? 'Pausar' : 'Reproducir'}
+        aria-label={isPlaying ? (language === 'es' ? 'Pausar' : 'Pause') : (language === 'es' ? 'Reproducir' : 'Play')}
       >
         {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="ml-0.5 h-4 w-4" />}
       </button>
@@ -48,7 +50,7 @@ export default function PlayerControls({
           value={Math.min(currentTime, duration || 0)}
           onChange={(e) => onSeek(parseFloat(e.target.value))}
           disabled={duration === 0}
-          aria-label="Progreso del video"
+          aria-label={language === 'es' ? 'Progreso del video' : 'Video progress'}
           className="absolute inset-0 h-full w-full cursor-pointer appearance-none bg-transparent opacity-0 disabled:cursor-not-allowed"
         />
       </div>

@@ -24,8 +24,18 @@ interface ToneOptions {
   delay?: number;
 }
 
+interface GunshotLayers {
+  cracks: NoiseOptions[];
+  snap: NoiseOptions;
+  body: ToneOptions;
+  mechanism: NoiseOptions;
+  mechanismTone: ToneOptions;
+  echoes: NoiseOptions[];
+}
+
 let audioContext: AudioContext | null = null;
 let recordingDestination: MediaStreamAudioDestinationNode | null = null;
+let masterAnalyser: AnalyserNode | null = null;
 
 interface MediaElementAudioRoute {
   source: MediaElementAudioSourceNode;
@@ -77,10 +87,36 @@ function makeNoiseBuffer(context: AudioContext, duration: number): AudioBuffer {
 }
 
 function connectOutput(context: AudioContext, node: AudioNode): void {
-  node.connect(context.destination);
+  const analyser = getMasterAnalyser(context);
+  node.connect(analyser);
   if (recordingDestination?.context === context) {
     node.connect(recordingDestination);
   }
+}
+
+function getMasterAnalyser(context: AudioContext): AnalyserNode {
+  if (!masterAnalyser || masterAnalyser.context !== context) {
+    masterAnalyser = context.createAnalyser();
+    masterAnalyser.fftSize = 256;
+    masterAnalyser.smoothingTimeConstant = 0.72;
+    masterAnalyser.connect(context.destination);
+  }
+  return masterAnalyser;
+}
+
+/** Returns a smoothed 0–100 RMS level for the live shared audio mix. */
+export function getMasterAudioLevel(): number {
+  const context = audioContext;
+  if (!context || context.state !== 'running' || !masterAnalyser) return 0;
+  const samples = new Uint8Array(masterAnalyser.fftSize);
+  masterAnalyser.getByteTimeDomainData(samples);
+  let sum = 0;
+  for (const sample of samples) {
+    const normalized = (sample - 128) / 128;
+    sum += normalized * normalized;
+  }
+  const rms = Math.sqrt(sum / samples.length);
+  return Math.max(0, Math.min(100, rms * 280));
 }
 
 /** Creates a Web Audio destination whose track can be added to a MediaRecorder stream. */
@@ -140,7 +176,7 @@ export function connectMediaElementAudio(element: HTMLMediaElement, volume: numb
     }
     if (!route.active) {
       route.source.connect(route.gain);
-      route.gain.connect(context.destination);
+      route.gain.connect(getMasterAnalyser(context));
       if (recordingDestination?.context === context) route.gain.connect(recordingDestination);
       route.active = true;
     }
@@ -154,7 +190,7 @@ export function connectMediaElementAudio(element: HTMLMediaElement, volume: numb
 export function setMediaElementAudioVolume(element: HTMLMediaElement, volume: number): void {
   const route = mediaElementAudioRoutes.get(element);
   if (!route) return;
-  const value = Math.max(0, Math.min(1, volume));
+  const value = Math.max(0, Math.min(2, volume));
   route.gain.gain.setTargetAtTime(value, route.context.currentTime, 0.015);
 }
 
@@ -241,148 +277,158 @@ function playTone(context: AudioContext, options: ToneOptions): void {
   oscillator.stop(start + options.duration + 0.01);
 }
 
-/** Plays a synthesized shot with a distinct transient and body for each weapon. */
+function playLayeredGunshot(context: AudioContext, layers: GunshotLayers): void {
+  layers.cracks.forEach((layer) => playNoise(context, layer));
+  playNoise(context, layers.snap);
+  playTone(context, layers.body);
+  playNoise(context, layers.mechanism);
+  playTone(context, layers.mechanismTone);
+  layers.echoes.forEach((layer) => playNoise(context, layer));
+}
+
+/** Builds each weapon shot from a broadband crack, supersonic snap, body, mechanism, and outdoor reflections. */
 export function playGunshot(weapon: WeaponId = 'pistol9mm'): void {
   void withAudioContext((context) => {
     switch (weapon) {
       case 'pistol9mm':
-        playNoise(context, {
-          duration: 0.16,
-          peak: 0.34,
-          filter: 'lowpass',
-          startFrequency: 5600,
-          endFrequency: 620,
-          q: 0.85,
-          attack: 0.0015,
-        });
-        playNoise(context, {
-          duration: 0.055,
-          peak: 0.13,
-          filter: 'highpass',
-          startFrequency: 1800,
-          endFrequency: 750,
-          delay: 0.012,
-        });
-        playTone(context, {
-          duration: 0.14,
-          peak: 0.25,
-          type: 'triangle',
-          startFrequency: 126,
-          endFrequency: 48,
+        playLayeredGunshot(context, {
+          cracks: [
+            { duration: 0.105, peak: 0.31, filter: 'lowpass', startFrequency: 6200, endFrequency: 480, q: 0.82, attack: 0.001 },
+            { duration: 0.038, peak: 0.16, filter: 'bandpass', startFrequency: 1850, endFrequency: 760, q: 1.1, delay: 0.006 },
+          ],
+          snap: { duration: 0.014, peak: 0.2, filter: 'highpass', startFrequency: 15000, endFrequency: 4200, q: 0.65, attack: 0.0005, delay: 0.001 },
+          body: { duration: 0.15, peak: 0.24, type: 'triangle', startFrequency: 132, endFrequency: 42, delay: 0.004 },
+          mechanism: { duration: 0.022, peak: 0.075, filter: 'bandpass', startFrequency: 3600, endFrequency: 1750, q: 2.6, attack: 0.001, delay: 0.092 },
+          mechanismTone: { duration: 0.045, peak: 0.045, type: 'triangle', startFrequency: 720, endFrequency: 260, filter: 'highpass', filterFrequency: 420, delay: 0.098 },
+          echoes: [
+            { duration: 0.14, peak: 0.095, filter: 'bandpass', startFrequency: 930, endFrequency: 360, q: 0.7, delay: 0.12 },
+            { duration: 0.2, peak: 0.047, filter: 'lowpass', startFrequency: 480, endFrequency: 170, q: 0.6, delay: 0.27 },
+          ],
         });
         break;
       case 'assaultRifle':
-        playNoise(context, {
-          duration: 0.23,
-          peak: 0.4,
-          filter: 'lowpass',
-          startFrequency: 7200,
-          endFrequency: 380,
-          q: 0.65,
-          attack: 0.001,
-        });
-        playNoise(context, {
-          duration: 0.11,
-          peak: 0.2,
-          filter: 'bandpass',
-          startFrequency: 850,
-          endFrequency: 220,
-          q: 0.9,
-          delay: 0.025,
-        });
-        playTone(context, {
-          duration: 0.2,
-          peak: 0.34,
-          type: 'sawtooth',
-          startFrequency: 92,
-          endFrequency: 34,
-          filter: 'lowpass',
-          filterFrequency: 520,
+        playLayeredGunshot(context, {
+          cracks: [
+            { duration: 0.14, peak: 0.34, filter: 'lowpass', startFrequency: 7800, endFrequency: 320, q: 0.62, attack: 0.0008 },
+            { duration: 0.055, peak: 0.19, filter: 'bandpass', startFrequency: 2750, endFrequency: 680, q: 0.95, delay: 0.005 },
+            { duration: 0.12, peak: 0.15, filter: 'lowpass', startFrequency: 880, endFrequency: 180, q: 0.72, delay: 0.018 },
+          ],
+          snap: { duration: 0.016, peak: 0.23, filter: 'highpass', startFrequency: 16500, endFrequency: 3900, q: 0.55, attack: 0.0004 },
+          body: { duration: 0.22, peak: 0.29, type: 'sawtooth', startFrequency: 98, endFrequency: 31, filter: 'lowpass', filterFrequency: 540, delay: 0.003 },
+          mechanism: { duration: 0.028, peak: 0.08, filter: 'bandpass', startFrequency: 4700, endFrequency: 2100, q: 2.2, attack: 0.001, delay: 0.058 },
+          mechanismTone: { duration: 0.052, peak: 0.052, type: 'square', startFrequency: 890, endFrequency: 310, filter: 'lowpass', filterFrequency: 1500, delay: 0.064 },
+          echoes: [
+            { duration: 0.17, peak: 0.11, filter: 'bandpass', startFrequency: 1250, endFrequency: 360, q: 0.72, delay: 0.105 },
+            { duration: 0.25, peak: 0.067, filter: 'lowpass', startFrequency: 660, endFrequency: 150, q: 0.58, delay: 0.24 },
+            { duration: 0.34, peak: 0.032, filter: 'lowpass', startFrequency: 350, endFrequency: 95, q: 0.55, delay: 0.43 },
+          ],
         });
         break;
       case 'shotgun':
-        playNoise(context, {
-          duration: 0.32,
-          peak: 0.52,
-          filter: 'lowpass',
-          startFrequency: 3900,
-          endFrequency: 95,
-          q: 0.75,
-          attack: 0.001,
-        });
-        playNoise(context, {
-          duration: 0.16,
-          peak: 0.25,
-          filter: 'highpass',
-          startFrequency: 2200,
-          endFrequency: 420,
-          delay: 0.008,
-        });
-        playTone(context, {
-          duration: 0.28,
-          peak: 0.38,
-          type: 'sine',
-          startFrequency: 68,
-          endFrequency: 25,
+        playLayeredGunshot(context, {
+          cracks: [
+            { duration: 0.25, peak: 0.39, filter: 'lowpass', startFrequency: 4600, endFrequency: 90, q: 0.7, attack: 0.001 },
+            { duration: 0.12, peak: 0.22, filter: 'bandpass', startFrequency: 1950, endFrequency: 360, q: 0.78, delay: 0.004 },
+            { duration: 0.075, peak: 0.13, filter: 'highpass', startFrequency: 5400, endFrequency: 1250, q: 0.7, delay: 0.008 },
+          ],
+          snap: { duration: 0.012, peak: 0.15, filter: 'highpass', startFrequency: 12800, endFrequency: 3100, q: 0.6, attack: 0.0005, delay: 0.001 },
+          body: { duration: 0.31, peak: 0.36, type: 'sine', startFrequency: 72, endFrequency: 23, delay: 0.004 },
+          mechanism: { duration: 0.04, peak: 0.09, filter: 'bandpass', startFrequency: 2400, endFrequency: 780, q: 2.4, attack: 0.001, delay: 0.22 },
+          mechanismTone: { duration: 0.07, peak: 0.055, type: 'triangle', startFrequency: 460, endFrequency: 155, filter: 'lowpass', filterFrequency: 1100, delay: 0.235 },
+          echoes: [
+            { duration: 0.23, peak: 0.13, filter: 'lowpass', startFrequency: 1000, endFrequency: 170, q: 0.72, delay: 0.15 },
+            { duration: 0.34, peak: 0.078, filter: 'lowpass', startFrequency: 680, endFrequency: 100, q: 0.62, delay: 0.36 },
+            { duration: 0.48, peak: 0.038, filter: 'lowpass', startFrequency: 390, endFrequency: 70, q: 0.58, delay: 0.61 },
+          ],
         });
         break;
       case 'sniper':
-        playNoise(context, {
-          duration: 0.34,
-          peak: 0.48,
-          filter: 'highpass',
-          startFrequency: 9800,
-          endFrequency: 680,
-          q: 0.55,
-          attack: 0.0008,
-        });
-        playNoise(context, {
-          duration: 0.3,
-          peak: 0.22,
-          filter: 'lowpass',
-          startFrequency: 1200,
-          endFrequency: 120,
-          q: 0.7,
-          delay: 0.025,
-        });
-        playTone(context, {
-          duration: 0.24,
-          peak: 0.3,
-          type: 'triangle',
-          startFrequency: 58,
-          endFrequency: 22,
-          delay: 0.012,
+        playLayeredGunshot(context, {
+          cracks: [
+            { duration: 0.17, peak: 0.38, filter: 'highpass', startFrequency: 10500, endFrequency: 540, q: 0.58, attack: 0.0005 },
+            { duration: 0.1, peak: 0.22, filter: 'bandpass', startFrequency: 3200, endFrequency: 480, q: 0.66, delay: 0.006 },
+            { duration: 0.24, peak: 0.16, filter: 'lowpass', startFrequency: 1450, endFrequency: 90, q: 0.62, delay: 0.014 },
+          ],
+          snap: { duration: 0.021, peak: 0.27, filter: 'highpass', startFrequency: 18000, endFrequency: 4700, q: 0.5, attack: 0.0003 },
+          body: { duration: 0.26, peak: 0.28, type: 'triangle', startFrequency: 61, endFrequency: 19, delay: 0.002 },
+          mechanism: { duration: 0.052, peak: 0.073, filter: 'bandpass', startFrequency: 3300, endFrequency: 1120, q: 2.1, attack: 0.001, delay: 0.31 },
+          mechanismTone: { duration: 0.08, peak: 0.046, type: 'triangle', startFrequency: 540, endFrequency: 180, filter: 'lowpass', filterFrequency: 1250, delay: 0.322 },
+          echoes: [
+            { duration: 0.2, peak: 0.12, filter: 'bandpass', startFrequency: 1500, endFrequency: 340, q: 0.62, delay: 0.16 },
+            { duration: 0.31, peak: 0.082, filter: 'lowpass', startFrequency: 820, endFrequency: 130, q: 0.58, delay: 0.39 },
+            { duration: 0.42, peak: 0.052, filter: 'lowpass', startFrequency: 520, endFrequency: 70, q: 0.54, delay: 0.66 },
+          ],
         });
         break;
       case 'sciFiLaser':
-        playNoise(context, {
-          duration: 0.2,
-          peak: 0.16,
-          filter: 'bandpass',
-          startFrequency: 2600,
-          endFrequency: 350,
-          q: 1.8,
-          attack: 0.004,
-        });
-        playTone(context, {
-          duration: 0.27,
-          peak: 0.2,
-          type: 'sawtooth',
-          startFrequency: 1480,
-          endFrequency: 145,
-          filter: 'lowpass',
-          filterFrequency: 2800,
-        });
-        playTone(context, {
-          duration: 0.16,
-          peak: 0.12,
-          type: 'sine',
-          startFrequency: 520,
-          endFrequency: 92,
-          delay: 0.025,
+        playLayeredGunshot(context, {
+          cracks: [
+            { duration: 0.085, peak: 0.19, filter: 'bandpass', startFrequency: 3600, endFrequency: 340, q: 1.6, attack: 0.002 },
+            { duration: 0.04, peak: 0.11, filter: 'highpass', startFrequency: 6900, endFrequency: 1900, q: 1.1, delay: 0.008 },
+          ],
+          snap: { duration: 0.01, peak: 0.13, filter: 'highpass', startFrequency: 14200, endFrequency: 5200, q: 0.9, attack: 0.0006 },
+          body: { duration: 0.25, peak: 0.22, type: 'sawtooth', startFrequency: 1680, endFrequency: 126, filter: 'lowpass', filterFrequency: 3100, delay: 0.002 },
+          mechanism: { duration: 0.032, peak: 0.065, filter: 'bandpass', startFrequency: 5150, endFrequency: 2400, q: 3, attack: 0.001, delay: 0.16 },
+          mechanismTone: { duration: 0.12, peak: 0.055, type: 'sine', startFrequency: 1040, endFrequency: 380, filter: 'lowpass', filterFrequency: 2100, delay: 0.17 },
+          echoes: [
+            { duration: 0.21, peak: 0.08, filter: 'bandpass', startFrequency: 1850, endFrequency: 380, q: 1.25, delay: 0.13 },
+            { duration: 0.31, peak: 0.046, filter: 'lowpass', startFrequency: 920, endFrequency: 150, q: 0.7, delay: 0.32 },
+          ],
         });
         break;
     }
+  });
+}
+
+/** Short layered wet impact: low body thump, compressed splat, and a tearing fabric transient. */
+export function playSquibImpact(): void {
+  void withAudioContext((context) => {
+    playNoise(context, {
+      duration: 0.11,
+      peak: 0.3,
+      filter: 'lowpass',
+      startFrequency: 820,
+      endFrequency: 76,
+      q: 0.82,
+      attack: 0.001,
+    });
+    playNoise(context, {
+      duration: 0.075,
+      peak: 0.21,
+      filter: 'bandpass',
+      startFrequency: 1950,
+      endFrequency: 270,
+      q: 1.15,
+      attack: 0.0015,
+      delay: 0.003,
+    });
+    playNoise(context, {
+      duration: 0.045,
+      peak: 0.12,
+      filter: 'highpass',
+      startFrequency: 6800,
+      endFrequency: 1250,
+      q: 0.75,
+      attack: 0.001,
+      delay: 0.005,
+    });
+    playTone(context, {
+      duration: 0.17,
+      peak: 0.32,
+      type: 'sine',
+      startFrequency: 86,
+      endFrequency: 31,
+      delay: 0.002,
+    });
+    playNoise(context, {
+      duration: 0.13,
+      peak: 0.075,
+      filter: 'bandpass',
+      startFrequency: 1250,
+      endFrequency: 310,
+      q: 0.95,
+      delay: 0.018,
+    });
   });
 }
 
@@ -404,6 +450,137 @@ export function playExplosion(): void {
       type: 'sine',
       startFrequency: 78,
       endFrequency: 27,
+    });
+  });
+}
+
+/** A short sustained, layered electrical hum for the glowing blade preset. */
+export function playEnergyBladeHum(): void {
+  void withAudioContext((context) => {
+    playTone(context, {
+      duration: 2.55,
+      peak: 0.12,
+      type: 'sawtooth',
+      startFrequency: 92,
+      endFrequency: 98,
+      filter: 'lowpass',
+      filterFrequency: 520,
+    });
+    playTone(context, {
+      duration: 2.38,
+      peak: 0.065,
+      type: 'sine',
+      startFrequency: 184,
+      endFrequency: 196,
+      filter: 'bandpass',
+      filterFrequency: 780,
+      delay: 0.035,
+    });
+    playNoise(context, {
+      duration: 2.2,
+      peak: 0.025,
+      filter: 'bandpass',
+      startFrequency: 1250,
+      endFrequency: 2100,
+      q: 2.8,
+      attack: 0.08,
+      delay: 0.06,
+    });
+  });
+}
+
+/** Bright electrical snap followed by a low, spacious thunder tail. */
+export function playLightningCrack(): void {
+  void withAudioContext((context) => {
+    playNoise(context, {
+      duration: 0.075,
+      peak: 0.32,
+      filter: 'highpass',
+      startFrequency: 12500,
+      endFrequency: 2200,
+      q: 0.65,
+      attack: 0.0004,
+    });
+    playNoise(context, {
+      duration: 0.16,
+      peak: 0.24,
+      filter: 'bandpass',
+      startFrequency: 4200,
+      endFrequency: 420,
+      q: 0.9,
+      attack: 0.001,
+      delay: 0.006,
+    });
+    playTone(context, {
+      duration: 0.55,
+      peak: 0.2,
+      type: 'sine',
+      startFrequency: 68,
+      endFrequency: 29,
+      delay: 0.018,
+    });
+    playNoise(context, {
+      duration: 0.72,
+      peak: 0.12,
+      filter: 'lowpass',
+      startFrequency: 980,
+      endFrequency: 85,
+      q: 0.7,
+      attack: 0.025,
+      delay: 0.08,
+    });
+    playNoise(context, {
+      duration: 0.95,
+      peak: 0.055,
+      filter: 'lowpass',
+      startFrequency: 520,
+      endFrequency: 65,
+      q: 0.6,
+      attack: 0.04,
+      delay: 0.52,
+    });
+  });
+}
+
+/** Cinematic pressure-wave transient with a deep descending bass drop. */
+export function playShockwave(): void {
+  void withAudioContext((context) => {
+    playNoise(context, {
+      duration: 0.28,
+      peak: 0.19,
+      filter: 'lowpass',
+      startFrequency: 2400,
+      endFrequency: 170,
+      q: 0.75,
+      attack: 0.002,
+    });
+    playTone(context, {
+      duration: 0.88,
+      peak: 0.37,
+      type: 'sine',
+      startFrequency: 74,
+      endFrequency: 23,
+      delay: 0.012,
+    });
+    playTone(context, {
+      duration: 0.46,
+      peak: 0.12,
+      type: 'triangle',
+      startFrequency: 148,
+      endFrequency: 36,
+      filter: 'lowpass',
+      filterFrequency: 340,
+      delay: 0.028,
+    });
+    playNoise(context, {
+      duration: 0.52,
+      peak: 0.07,
+      filter: 'bandpass',
+      startFrequency: 720,
+      endFrequency: 95,
+      q: 0.62,
+      attack: 0.008,
+      delay: 0.045,
     });
   });
 }

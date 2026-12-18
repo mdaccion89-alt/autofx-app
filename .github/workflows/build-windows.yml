@@ -1,4 +1,4 @@
-name: Build Windows desktop app
+name: Build and release Windows desktop app
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -25,15 +25,37 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Set CI release version
+        id: version
+        shell: bash
+        run: |
+          version="1.1.${GITHUB_RUN_NUMBER}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Build Windows executables
         run: npm run build:windows
         env:
           AUTOFX_RELEASE_DIR: ${{ runner.temp }}/autofx-release
 
-      - name: Upload Windows executables
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: AutoFX v${{ steps.version.outputs.version }}
+          body: AutoFX Windows desktop build for version ${{ steps.version.outputs.version }}.
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/autofx-release/*.exe
+            ${{ runner.temp }}/autofx-release/latest.yml
+            ${{ runner.temp }}/autofx-release/*.blockmap
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AutoFX-Windows
-          path: ${{ runner.temp }}/autofx-release/*.exe
+          name: AutoFX-Windows-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/autofx-release/*
           if-no-files-found: error
           retention-days: 30

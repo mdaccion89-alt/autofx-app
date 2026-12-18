@@ -1,7 +1,7 @@
 {
   "name": "autofx-desktop",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "AutoFX desktop video effects editor",
   "author": "AutoFX",
   "type": "module",
@@ -21,6 +21,12 @@
     "productName": "AutoFX",
     "directories": {
       "output": "release"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "mdaccion89-alt",
+      "repo": "autofx-app",
+      "releaseType": "release"
     },
     "files": [
       "dist/**/*",
@@ -42,6 +48,7 @@
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.5.0",
     "@supabase/supabase-js": "^2.57.4",
+    "electron-updater": "^6.6.2",
     "lucide-react": "^0.446.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
