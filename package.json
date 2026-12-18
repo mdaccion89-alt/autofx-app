@@ -10,7 +10,7 @@
     "dev": "vite",
     "dev:desktop": "concurrently -k \"vite --host 127.0.0.1 --port 5173 --strictPort\" \"wait-on http://127.0.0.1:5173 && electron .\"",
     "build": "vite build",
-    "build:windows": "npm run build && electron-builder --win nsis portable --x64",
+    "build:windows": "npm run build && node scripts/build-windows.mjs",
     "desktop": "electron .",
     "lint": "eslint .",
     "preview": "vite preview",
@@ -27,7 +27,6 @@
       "electron/**/*",
       "package.json"
     ],
-    "artifactName": "${productName}-${version}-${arch}-${target}.${ext}",
     "win": {
       "target": [
         "nsis",
