@@ -140,6 +140,110 @@ interface TimedPeak {
   strength: number;
 }
 
+interface ProjectAsset {
+  name: string;
+  type: string;
+  lastModified: number;
+  dataUrl: string;
+}
+
+type SavedTelekinesis = Omit<NonNullable<VfxMark['telekinesis']>, 'sprite'> & { spriteDataUrl: string };
+type SavedVfxMark = Omit<VfxMark, 'telekinesis'> & { telekinesis?: SavedTelekinesis };
+
+interface AutoFxProject {
+  format: 'autofx-project';
+  version: 1;
+  video: ProjectAsset & { duration: number };
+  state: {
+    currentTime: number;
+    activeFilter: FilterId;
+    activeOverlay: OverlayId;
+    shakeIntensity: number;
+    activeVfx: VfxId | null;
+    activeWeapon: WeaponId;
+    motionTrackEnabled: boolean;
+    chromaEnabled: boolean;
+    chromaKeyColor: string;
+    chromaPreset: 'green' | 'blue' | 'custom';
+    chromaSimilarity: number;
+    chromaEdgeSmoothness: number;
+    chromaBackgroundName: string;
+    chromaBackground?: ProjectAsset;
+    chromaEyedropperActive: boolean;
+    exportResolution: ExportResolution;
+    vfxMarks: SavedVfxMark[];
+    segments: VideoSegment[];
+    selectedSegmentId: number | null;
+    selectedVfxMarkId: number | null;
+    audioTrack: TimelineAudioTrack | null;
+    audio?: ProjectAsset;
+    motionTrackers: Array<[number, { template: number[]; x: number; y: number; lastVideoTime: number }]>;
+    trackedPositions: Array<[number, { x: number; y: number }]>;
+    faceTrackers: Array<[number, { faceX: number; faceY: number; landmarkIndex: number }]>;
+    pendingTelekinesis?: Omit<VfxTelekinesisSource, 'sprite' | 'motionTemplate'> & {
+      spriteDataUrl: string;
+      motionTemplate?: number[];
+    };
+  };
+}
+
+interface PendingProjectRestore {
+  project: AutoFxProject;
+  video: File;
+  audio: File | null;
+  chromaBackground: File | null;
+}
+
+function fileToProjectAsset(file: File): Promise<ProjectAsset> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error(`Could not read ${file.name}`));
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        reject(new Error(`Could not encode ${file.name}`));
+        return;
+      }
+      resolve({ name: file.name, type: file.type, lastModified: file.lastModified, dataUrl: reader.result });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function projectAssetToFile(asset: ProjectAsset): Promise<File> {
+  const blob = await fetch(asset.dataUrl).then((response) => {
+    if (!response.ok) throw new Error(`Could not restore ${asset.name}`);
+    return response.blob();
+  });
+  return new File([blob], asset.name, {
+    type: asset.type || blob.type,
+    lastModified: asset.lastModified || Date.now(),
+  });
+}
+
+async function dataUrlToCanvas(dataUrl: string): Promise<HTMLCanvasElement> {
+  const image = new Image();
+  image.src = dataUrl;
+  await image.decode();
+  const canvas = document.createElement('canvas');
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('Could not restore an effect image');
+  context.drawImage(image, 0, 0);
+  return canvas;
+}
+
+function isAutoFxProject(value: unknown): value is AutoFxProject {
+  if (!value || typeof value !== 'object') return false;
+  const project = value as Partial<AutoFxProject>;
+  const video = project.video;
+  const state = project.state;
+  return project.format === 'autofx-project' && project.version === 1 &&
+    !!video && typeof video.name === 'string' && typeof video.type === 'string' && typeof video.dataUrl === 'string' && video.dataUrl.startsWith('data:') && Number.isFinite(video.duration) &&
+    !!state && Array.isArray(state.segments) && Array.isArray(state.vfxMarks) && Array.isArray(state.motionTrackers) &&
+    Array.isArray(state.trackedPositions) && Array.isArray(state.faceTrackers);
+}
+
 function measureFrameMotion(previous: ImageData | null, current: ImageData): { energy: number; x: number; y: number } {
   if (!previous || previous.width !== current.width || previous.height !== current.height) {
     return { energy: 0, x: current.width / 2, y: current.height / 2 };
@@ -311,7 +415,13 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
   const sourceFileRef = useRef<File | null>(null);
+  const videoUrlRef = useRef<string | null>(null);
+  const audioFileRef = useRef<File | null>(null);
+  const chromaBackgroundFileRef = useRef<File | null>(null);
+  const pendingProjectRestoreRef = useRef<PendingProjectRestore | null>(null);
+  const restoreProjectRef = useRef<((video: HTMLVideoElement, pending: PendingProjectRestore) => Promise<void>) | null>(null);
   const layersRef = useRef(createFxLayers(1280, 720));
   const chromaForegroundCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const chromaBackgroundMediaRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
@@ -343,6 +453,9 @@ export default function App() {
   const [activeOverlay, setActiveOverlay] = useState<OverlayId>('none');
   const [shakeIntensity, setShakeIntensity] = useState(MAX_SHAKE_PX);
   const [isExporting, setIsExporting] = useState(false);
+  const [isOpeningProject, setIsOpeningProject] = useState(false);
+  const [isSavingProject, setIsSavingProject] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
   const [isAutoEditing, setIsAutoEditing] = useState(false);
   const [autoEditMessage, setAutoEditMessage] = useState('');
   const [faceTrackingStatus, setFaceTrackingStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -415,6 +528,7 @@ export default function App() {
   const soundedMarkIdsRef = useRef(new Set<number>());
 
   useEffect(() => () => {
+    if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     const media = chromaBackgroundMediaRef.current;
     if (media && 'pause' in media) {
       media.pause();
@@ -756,11 +870,16 @@ export default function App() {
     const onLoaded = () => {
       setDuration(video.duration || 0);
       setCurrentTime(0);
+      connectMediaElementAudio(video, 1);
+      const pendingRestore = pendingProjectRestoreRef.current;
+      if (pendingRestore) {
+        void restoreProjectRef.current?.(video, pendingRestore);
+        return;
+      }
       const end = video.duration || 0;
       const initialSegment = { id: ++segmentIdCounter.current, start: 0, end };
       setSegments(end > 0 ? [initialSegment] : []);
       setSelectedSegmentId(end > 0 ? initialSegment.id : null);
-      connectMediaElementAudio(video, 1);
     };
     const onTime = () => setCurrentTime(video.currentTime);
     const onPlay = () => {
@@ -773,27 +892,39 @@ export default function App() {
       if (audio && !audio.paused) audio.pause();
     };
     const onEnded = () => setIsPlaying(false);
+    const onError = () => {
+      if (!pendingProjectRestoreRef.current) return;
+      pendingProjectRestoreRef.current = null;
+      setIsOpeningProject(false);
+      setProjectError('No se pudo cargar el video incluido en el proyecto.');
+    };
 
     video.addEventListener('loadedmetadata', onLoaded);
     video.addEventListener('timeupdate', onTime);
     video.addEventListener('play', onPlay);
     video.addEventListener('pause', onPause);
     video.addEventListener('ended', onEnded);
+    video.addEventListener('error', onError);
     return () => {
       video.removeEventListener('loadedmetadata', onLoaded);
       video.removeEventListener('timeupdate', onTime);
       video.removeEventListener('play', onPlay);
       video.removeEventListener('pause', onPause);
       video.removeEventListener('ended', onEnded);
+      video.removeEventListener('error', onError);
     };
   }, [hasVideo]);
 
   /* ---------- Subida de archivo ---------- */
-  const handleFile = useCallback((file: File) => {
+  const handleFile = useCallback((file: File, projectRestore: PendingProjectRestore | null = null) => {
     setExportError(null);
     setAutoEditMessage('');
+    setProjectError(null);
+    pendingProjectRestoreRef.current = projectRestore;
     sourceFileRef.current = file;
     const url = URL.createObjectURL(file);
+    const previousVideoUrl = videoUrlRef.current;
+    videoUrlRef.current = url;
     setVideoName(file.name);
     setHasVideo(true);
     setActiveFilter('none');
@@ -815,9 +946,11 @@ export default function App() {
     requestAnimationFrame(() => {
       const video = videoRef.current;
       if (video) {
+        video.pause();
         video.src = url;
         video.load();
       }
+      if (previousVideoUrl) URL.revokeObjectURL(previousVideoUrl);
     });
   }, []);
 
@@ -915,6 +1048,7 @@ export default function App() {
       previous.load();
     }
     if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+    audioFileRef.current = file;
     const url = URL.createObjectURL(file);
     audioUrlRef.current = url;
     const audio = document.createElement('audio');
@@ -940,6 +1074,7 @@ export default function App() {
       audio.load();
     }
     audioElementRef.current = null;
+    audioFileRef.current = null;
     if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     audioUrlRef.current = null;
     setAudioTrack(null);
@@ -1460,6 +1595,7 @@ export default function App() {
     if (chromaBackgroundUrlRef.current) URL.revokeObjectURL(chromaBackgroundUrlRef.current);
 
     const url = URL.createObjectURL(file);
+    chromaBackgroundFileRef.current = file;
     chromaBackgroundUrlRef.current = url;
     setChromaBackgroundName(file.name);
     if (file.type.startsWith('video/')) {
@@ -1490,9 +1626,198 @@ export default function App() {
       media.load();
     }
     chromaBackgroundMediaRef.current = null;
+    chromaBackgroundFileRef.current = null;
     if (chromaBackgroundUrlRef.current) URL.revokeObjectURL(chromaBackgroundUrlRef.current);
     chromaBackgroundUrlRef.current = null;
     setChromaBackgroundName('');
+  };
+
+  restoreProjectRef.current = async (video, pending) => {
+    if (pendingProjectRestoreRef.current !== pending) return;
+    try {
+      const { project, audio, chromaBackground } = pending;
+      const state = project.state;
+      const restoredMarks: VfxMark[] = await Promise.all(state.vfxMarks.map(async (mark) => {
+        if (!mark.telekinesis) return mark;
+        const { spriteDataUrl, ...telekinesis } = mark.telekinesis;
+        return { ...mark, telekinesis: { ...telekinesis, sprite: await dataUrlToCanvas(spriteDataUrl) } };
+      }));
+      let restoredPendingTelekinesis: VfxTelekinesisSource | null = null;
+      if (state.pendingTelekinesis) {
+        const { spriteDataUrl, motionTemplate, ...source } = state.pendingTelekinesis;
+        restoredPendingTelekinesis = {
+          ...source,
+          sprite: await dataUrlToCanvas(spriteDataUrl),
+          ...(motionTemplate ? { motionTemplate: Uint8Array.from(motionTemplate) } : {}),
+        };
+      }
+
+      const restoredSegments = state.segments
+        .filter((segment) => Number.isFinite(segment.id) && Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.end > segment.start)
+        .map((segment) => ({ ...segment }))
+        .sort((a, b) => a.start - b.start);
+      const restoredTimeLimit = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : project.video.duration;
+      const requestedTime = Math.max(0, Math.min(restoredTimeLimit, state.currentTime || 0));
+      const restoredTime = restoredSegments.length > 0 && !restoredSegments.some((segment) => requestedTime >= segment.start && requestedTime < segment.end)
+        ? restoredSegments.find((segment) => segment.start >= requestedTime)?.start ?? restoredSegments[0]?.start ?? 0
+        : requestedTime;
+
+      pendingProjectRestoreRef.current = null;
+      setVideoName(project.video.name);
+      setDuration(restoredTimeLimit);
+      setCurrentTime(restoredTime);
+      video.pause();
+      video.currentTime = restoredTime;
+      setIsPlaying(false);
+      setActiveFilter(state.activeFilter);
+      setActiveOverlay(state.activeOverlay);
+      setShakeIntensity(state.shakeIntensity);
+      setActiveVfx(state.activeVfx);
+      setActiveWeapon(state.activeWeapon);
+      setMotionTrackEnabled(state.motionTrackEnabled);
+      setChromaEnabled(state.chromaEnabled);
+      setChromaKeyColor(state.chromaKeyColor);
+      setChromaPreset(state.chromaPreset);
+      setChromaSimilarity(state.chromaSimilarity);
+      setChromaEdgeSmoothness(state.chromaEdgeSmoothness);
+      setChromaEyedropperActive(false);
+      setExportResolution(state.exportResolution);
+      setVfxMarks(restoredMarks);
+      setSegments(restoredSegments);
+      setSelectedSegmentId(restoredSegments.some((segment) => segment.id === state.selectedSegmentId) ? state.selectedSegmentId : restoredSegments[0]?.id ?? null);
+      setSelectedVfxMarkId(restoredMarks.some((mark) => mark.id === state.selectedVfxMarkId) ? state.selectedVfxMarkId : null);
+      setPendingTelekinesis(restoredPendingTelekinesis);
+      segmentIdCounter.current = Math.max(0, ...restoredSegments.map((segment) => segment.id));
+      vfxIdCounter.current = Math.max(0, ...restoredMarks.map((mark) => mark.id));
+      motionTrackersRef.current = new Map<number, MotionTrackerState>(state.motionTrackers.map(([id, tracker]) => [id, {
+        ...tracker,
+        template: Uint8Array.from(tracker.template),
+      }] as [number, MotionTrackerState]));
+      trackedPositionsRef.current = new Map(state.trackedPositions);
+      faceTrackersRef.current = new Map(state.faceTrackers);
+      latestFaceTargetsRef.current.clear();
+      faceLandmarksRef.current = [];
+      lastFaceDetectionTimeRef.current = null;
+      latestTrackingFrameRef.current = null;
+      latestPreKeyFrameRef.current = null;
+      recalibrateTrackersRef.current = false;
+      soundedMarkIdsRef.current.clear();
+      lastSoundTimeRef.current = restoredTime;
+
+      if (audio) {
+        handleAudioSelect(audio);
+        setAudioTrack(state.audioTrack ? { ...state.audioTrack } : null);
+        if (audioElementRef.current) setMediaElementAudioVolume(audioElementRef.current, (state.audioTrack?.volume ?? 80) / 100);
+      } else {
+        setAudioTrack(null);
+      }
+      if (chromaBackground) handleChromaBackgroundSelect(chromaBackground);
+      else setChromaBackgroundName(state.chromaBackgroundName);
+      setIsOpeningProject(false);
+      setProjectError(null);
+    } catch (error) {
+      pendingProjectRestoreRef.current = null;
+      setIsOpeningProject(false);
+      setProjectError(error instanceof Error ? `No se pudo abrir el proyecto: ${error.message}` : 'No se pudo abrir el proyecto.');
+    }
+  };
+
+  const handleSaveProject = async () => {
+    const videoFile = sourceFileRef.current;
+    if (!videoFile) return;
+    setIsSavingProject(true);
+    setProjectError(null);
+    try {
+      const [videoAsset, audioAsset, backgroundAsset] = await Promise.all([
+        fileToProjectAsset(videoFile),
+        audioFileRef.current ? fileToProjectAsset(audioFileRef.current) : Promise.resolve(undefined),
+        chromaBackgroundFileRef.current ? fileToProjectAsset(chromaBackgroundFileRef.current) : Promise.resolve(undefined),
+      ]);
+      const savedMarks: SavedVfxMark[] = vfxMarks.map((mark): SavedVfxMark => {
+        if (!mark.telekinesis) return mark;
+        const { sprite, ...telekinesis } = mark.telekinesis;
+        return { ...mark, telekinesis: { ...telekinesis, spriteDataUrl: sprite.toDataURL('image/png') } };
+      });
+      const pendingSource = pendingTelekinesis ? {
+        x: pendingTelekinesis.x,
+        y: pendingTelekinesis.y,
+        radius: pendingTelekinesis.radius,
+        time: pendingTelekinesis.time,
+        spriteDataUrl: pendingTelekinesis.sprite.toDataURL('image/png'),
+        ...(pendingTelekinesis.motionTemplate ? { motionTemplate: Array.from(pendingTelekinesis.motionTemplate) } : {}),
+      } : undefined;
+      const project: AutoFxProject = {
+        format: 'autofx-project',
+        version: 1,
+        video: { ...videoAsset, duration },
+        state: {
+          currentTime,
+          activeFilter,
+          activeOverlay,
+          shakeIntensity,
+          activeVfx,
+          activeWeapon,
+          motionTrackEnabled,
+          chromaEnabled,
+          chromaKeyColor,
+          chromaPreset,
+          chromaSimilarity,
+          chromaEdgeSmoothness,
+          chromaBackgroundName,
+          ...(backgroundAsset ? { chromaBackground: backgroundAsset } : {}),
+          chromaEyedropperActive,
+          exportResolution,
+          vfxMarks: savedMarks,
+          segments,
+          selectedSegmentId,
+          selectedVfxMarkId,
+          audioTrack: audioTrack ? { ...audioTrack } : null,
+          ...(audioAsset ? { audio: audioAsset } : {}),
+          motionTrackers: Array.from(motionTrackersRef.current, ([id, tracker]): AutoFxProject['state']['motionTrackers'][number] => [id, {
+            ...tracker,
+            template: Array.from(tracker.template),
+          }]),
+          trackedPositions: Array.from(trackedPositionsRef.current),
+          faceTrackers: Array.from(faceTrackersRef.current),
+          ...(pendingSource ? { pendingTelekinesis: pendingSource } : {}),
+        },
+      };
+      const projectBlob = new Blob([JSON.stringify(project)], { type: 'application/json' });
+      const projectUrl = URL.createObjectURL(projectBlob);
+      const download = document.createElement('a');
+      const baseName = videoName.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '_') || 'project';
+      download.href = projectUrl;
+      download.download = `${baseName}.autofx.json`;
+      document.body.appendChild(download);
+      download.click();
+      download.remove();
+      window.setTimeout(() => URL.revokeObjectURL(projectUrl), 1000);
+    } catch (error) {
+      setProjectError(error instanceof Error ? `No se pudo guardar el proyecto: ${error.message}` : 'No se pudo guardar el proyecto.');
+    } finally {
+      setIsSavingProject(false);
+    }
+  };
+
+  const handleOpenProjectFile = async (file: File) => {
+    setIsOpeningProject(true);
+    setProjectError(null);
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      if (!isAutoFxProject(parsed)) throw new Error('El archivo no es un proyecto AutoFX compatible.');
+      const [video, audio, chromaBackground] = await Promise.all([
+        projectAssetToFile(parsed.video),
+        parsed.state.audio ? projectAssetToFile(parsed.state.audio) : Promise.resolve(null),
+        parsed.state.chromaBackground ? projectAssetToFile(parsed.state.chromaBackground) : Promise.resolve(null),
+      ]);
+      removeAudioTrack();
+      handleChromaBackgroundClear();
+      const pending: PendingProjectRestore = { project: parsed, video, audio, chromaBackground };
+      handleFile(video, pending);
+    } catch (error) {
+      setIsOpeningProject(false);
+      setProjectError(error instanceof Error ? `No se pudo abrir el proyecto: ${error.message}` : 'No se pudo abrir el proyecto.');
+    }
   };
 
   const handleCanvasColorSample = (clientX: number, clientY: number) => {
@@ -1625,6 +1950,10 @@ export default function App() {
     <div className="flex h-full flex-col bg-night-950 font-body">
       <Header
         onUploadClick={() => fileInputRef.current?.click()}
+        onSaveProject={() => void handleSaveProject()}
+        onOpenProject={() => projectFileInputRef.current?.click()}
+        isProjectBusy={isExporting || isOpeningProject || isSavingProject}
+        canSaveProject={hasVideo && duration > 0}
         onExportClick={handleExport}
         hasVideo={hasVideo && segments.length > 0}
         isExporting={isExporting}
@@ -1639,6 +1968,22 @@ export default function App() {
         className="hidden"
         onChange={onFileInputChange}
       />
+      <input
+        ref={projectFileInputRef}
+        type="file"
+        accept=".autofx.json,application/json"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file) void handleOpenProjectFile(file);
+          event.target.value = '';
+        }}
+      />
+      {projectError && (
+        <p role="alert" className="border-b border-red-500/30 bg-red-950/50 px-4 py-2 text-center text-xs text-red-300">
+          {projectError}
+        </p>
+      )}
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <EffectsPanel
