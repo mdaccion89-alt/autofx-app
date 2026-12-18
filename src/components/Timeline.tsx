@@ -29,12 +29,15 @@ interface TimelineProps {
   selectedVfxMarkId: number | null;
   segments: VideoSegment[];
   selectedSegmentId: number | null;
+  manualMode: boolean;
   editDuration: number;
   editCurrentTime: number;
   onSplit: () => void;
   onDeleteSegment: () => void;
   onSelectSegment: (id: number) => void;
   onTrimSegment: (id: number, edge: 'start' | 'end', time: number) => void;
+  onMoveSegment: (id: number, start: number) => void;
+  onMoveVfxMark: (id: number, time: number) => void;
   audioTrack: TimelineAudioTrack | null;
   onAudioSelect: (file: File) => void;
   onAudioRemove: () => void;
@@ -46,6 +49,13 @@ interface TrimDrag {
   id: number;
   edge: 'start' | 'end';
   pointerId: number;
+}
+
+interface TimelineDrag {
+  kind: 'segment' | 'audio' | 'vfx';
+  id: number;
+  pointerId: number;
+  grabOffset: number;
 }
 
 function effectLabel(id: FilterId | OverlayId): string {
@@ -65,12 +75,15 @@ export default function Timeline({
   selectedVfxMarkId,
   segments,
   selectedSegmentId,
+  manualMode,
   editDuration,
   editCurrentTime,
   onSplit,
   onDeleteSegment,
   onSelectSegment,
   onTrimSegment,
+  onMoveSegment,
+  onMoveVfxMark,
   audioTrack,
   onAudioSelect,
   onAudioRemove,
@@ -78,12 +91,16 @@ export default function Timeline({
   onAudioOffsetChange,
 }: TimelineProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const vfxLaneRef = useRef<HTMLDivElement | null>(null);
+  const audioLaneRef = useRef<HTMLDivElement | null>(null);
   const trimDragRef = useRef<TrimDrag | null>(null);
+  const timelineDragRef = useRef<TimelineDrag | null>(null);
   const progress = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const editProgress = editDuration > 0 ? Math.min(100, (editCurrentTime / editDuration) * 100) : 0;
   const canSplit = segments.some((segment) => currentTime > segment.start + 0.04 && currentTime < segment.end - 0.04);
 
   const beginTrim = (event: React.PointerEvent<HTMLButtonElement>, segmentId: number, edge: 'start' | 'end') => {
+    if (!manualMode) return;
     event.preventDefault();
     event.stopPropagation();
     trimDragRef.current = { id: segmentId, edge, pointerId: event.pointerId };
@@ -94,7 +111,7 @@ export default function Timeline({
   const moveTrim = (event: React.PointerEvent<HTMLButtonElement>) => {
     const drag = trimDragRef.current;
     const lane = trackRef.current;
-    if (!drag || drag.pointerId !== event.pointerId || !lane || duration <= 0) return;
+    if (!manualMode || !drag || drag.pointerId !== event.pointerId || !lane || duration <= 0) return;
     const rect = lane.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
     onTrimSegment(drag.id, drag.edge, ratio * duration);
@@ -102,6 +119,38 @@ export default function Timeline({
 
   const finishTrim = (event: React.PointerEvent<HTMLButtonElement>) => {
     if (trimDragRef.current?.pointerId === event.pointerId) trimDragRef.current = null;
+  };
+
+  const beginTimelineDrag = (event: React.PointerEvent<HTMLElement>, kind: TimelineDrag['kind'], id: number, start: number) => {
+    const interactiveTarget = (event.target as HTMLElement).closest(kind === 'segment' ? 'button, input, label' : 'input, label');
+    if (!manualMode || event.button !== 0 || interactiveTarget) return;
+    const lane = kind === 'audio' ? audioLaneRef.current : kind === 'vfx' ? vfxLaneRef.current : trackRef.current;
+    const laneDuration = kind === 'audio' ? editDuration : duration;
+    if (!lane || laneDuration <= 0) return;
+    const rect = lane.getBoundingClientRect();
+    const pointerTime = Math.max(0, Math.min(laneDuration, ((event.clientX - rect.left) / rect.width) * laneDuration));
+    timelineDragRef.current = { kind, id, pointerId: event.pointerId, grabOffset: pointerTime - start };
+    if (kind === 'segment') onSelectSegment(id);
+    if (kind === 'vfx') onSelectVfxMark(id);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const moveTimelineDrag = (event: React.PointerEvent<HTMLElement>) => {
+    const drag = timelineDragRef.current;
+    if (!manualMode || !drag || drag.pointerId !== event.pointerId) return;
+    const lane = drag.kind === 'audio' ? audioLaneRef.current : drag.kind === 'vfx' ? vfxLaneRef.current : trackRef.current;
+    const laneDuration = drag.kind === 'audio' ? editDuration : duration;
+    if (!lane || laneDuration <= 0) return;
+    const rect = lane.getBoundingClientRect();
+    const pointerTime = Math.max(0, Math.min(laneDuration, ((event.clientX - rect.left) / rect.width) * laneDuration));
+    const nextStart = Math.max(0, Math.min(laneDuration, pointerTime - drag.grabOffset));
+    if (drag.kind === 'segment') onMoveSegment(drag.id, nextStart);
+    else if (drag.kind === 'vfx') onMoveVfxMark(drag.id, nextStart);
+    else onAudioOffsetChange(nextStart);
+  };
+
+  const finishTimelineDrag = (event: React.PointerEvent<HTMLElement>) => {
+    if (timelineDragRef.current?.pointerId === event.pointerId) timelineDragRef.current = null;
   };
 
   return (
@@ -156,7 +205,11 @@ export default function Timeline({
                 <div
                   key={segment.id}
                   onClick={() => onSelectSegment(segment.id)}
-                  className={`absolute inset-y-0 overflow-hidden border-r border-night-950 bg-gradient-to-r from-night-700 via-night-600 to-night-700 ${selected ? 'ring-2 ring-inset ring-neon-cyan' : 'hover:brightness-125'}`}
+                  onPointerDown={(event) => beginTimelineDrag(event, 'segment', segment.id, segment.start)}
+                  onPointerMove={moveTimelineDrag}
+                  onPointerUp={finishTimelineDrag}
+                  onPointerCancel={finishTimelineDrag}
+                  className={`absolute inset-y-0 touch-none overflow-hidden border-r border-night-950 bg-gradient-to-r from-night-700 via-night-600 to-night-700 ${manualMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'} ${selected ? 'ring-2 ring-inset ring-neon-cyan' : 'hover:brightness-125'}`}
                   style={{ left: `${left}%`, width: `${width}%`, minWidth: '12px' }}
                   title={`Clip ${index + 1}: ${segment.start.toFixed(2)}s – ${segment.end.toFixed(2)}s. Arrastra los bordes para recortar.`}
                 >
@@ -208,7 +261,7 @@ export default function Timeline({
           )}
         </div>
 
-        <div className="relative h-8 overflow-hidden rounded-md border border-night-600 bg-night-850">
+        <div ref={vfxLaneRef} className="relative h-8 overflow-hidden rounded-md border border-night-600 bg-night-850">
           <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-medium text-gray-500">VFX</span>
           {duration > 0 && vfxMarks.map((mark) => {
             const left = `${Math.min(100, (mark.time / duration) * 100)}%`;
@@ -218,7 +271,11 @@ export default function Timeline({
                 key={mark.id}
                 title={`${vfxLabel(mark.vfx)} @ ${mark.time.toFixed(2)}s — clic para seleccionar, Supr para borrar`}
                 onClick={() => onSelectVfxMark(mark.id)}
-                className={`absolute top-1 h-6 w-3 -translate-x-1/2 rounded-sm transition ${selected ? 'ring-2 ring-white' : 'hover:scale-y-110'}`}
+                onPointerDown={(event) => beginTimelineDrag(event, 'vfx', mark.id, mark.time)}
+                onPointerMove={moveTimelineDrag}
+                onPointerUp={finishTimelineDrag}
+                onPointerCancel={finishTimelineDrag}
+                className={`absolute top-1 h-6 w-3 touch-none -translate-x-1/2 rounded-sm transition ${manualMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'} ${selected ? 'ring-2 ring-white' : 'hover:scale-y-110'}`}
                 style={{ left, backgroundColor: vfxColor(mark.vfx) }}
               />
             );
@@ -256,9 +313,13 @@ export default function Timeline({
                 </button>
               </div>
               <div className="flex items-center gap-2">
-                <div className="relative h-7 min-w-0 flex-1 overflow-hidden rounded border border-night-700 bg-night-900">
+                <div ref={audioLaneRef} className="relative h-7 min-w-0 flex-1 overflow-hidden rounded border border-night-700 bg-night-900">
                   <div
-                    className="absolute inset-y-0 rounded bg-gradient-to-r from-cyan-700/70 to-neon-blue/50 px-2 text-[10px] leading-7 text-cyan-50"
+                    onPointerDown={(event) => beginTimelineDrag(event, 'audio', 0, audioTrack.startOffset)}
+                    onPointerMove={moveTimelineDrag}
+                    onPointerUp={finishTimelineDrag}
+                    onPointerCancel={finishTimelineDrag}
+                    className={`absolute inset-y-0 touch-none rounded bg-gradient-to-r from-cyan-700/70 to-neon-blue/50 px-2 text-[10px] leading-7 text-cyan-50 ${manualMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
                     style={{
                       left: `${editDuration > 0 ? Math.min(100, (audioTrack.startOffset / editDuration) * 100) : 0}%`,
                       width: `${editDuration > 0 ? Math.max(1, Math.min(100, (Math.min(audioTrack.duration, Math.max(0, editDuration - audioTrack.startOffset)) / editDuration) * 100)) : 100}%`,

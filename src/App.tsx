@@ -16,6 +16,8 @@ import {
   drawVfxMarks,
   findTrackedFace,
   findMotionMatch,
+  getVfxBounds,
+  getVfxScale,
   getVfxCamera,
   isFaceVfx,
   isMotionTrackableVfx,
@@ -65,10 +67,15 @@ interface MotionTrackerState {
 interface DraggingMark {
   id: number;
   pointerId: number;
+  mode: 'move' | 'resize';
   pointerStartX: number;
   pointerStartY: number;
   markStartX: number;
   markStartY: number;
+  markStartScale: number;
+  pointerStartDistance: number;
+  faceOffsetStartX: number;
+  faceOffsetStartY: number;
 }
 
 function getEditElapsed(sourceTime: number, segments: VideoSegment[]): number {
@@ -314,6 +321,7 @@ export default function App() {
   const faceLandmarksRef = useRef<FaceLandmarkPoint[][]>([]);
   const lastFaceDetectionTimeRef = useRef<number | null>(null);
   const faceTrackersRef = useRef(new Map<number, { faceX: number; faceY: number; landmarkIndex: number }>());
+  const latestFaceTargetsRef = useRef(new Map<number, FaceVfxTarget>());
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const rafRef = useRef<number>(0);
@@ -700,6 +708,7 @@ export default function App() {
         tracker.faceY = face.centerY;
         faceTargets.set(mark.id, { landmarks: face.landmarks, landmarkIndex: tracker.landmarkIndex });
       }
+      latestFaceTargetsRef.current = faceTargets;
 
       drawVfxMarks({
         ctx,
@@ -879,6 +888,22 @@ export default function App() {
       ? { ...segment, start: Math.max(previousEnd, Math.min(segment.end - minimumLength, time)) }
       : { ...segment, end: Math.min(nextStart, Math.max(segment.start + minimumLength, time)) };
     setSegments((items) => items.map((item) => item.id === id ? updated : item));
+  };
+
+  const moveSegment = (id: number, requestedStart: number) => {
+    const segment = segmentsRef.current.find((item) => item.id === id);
+    if (!segment) return;
+    const start = Math.max(0, Math.min(duration, requestedStart));
+    const delta = start - segment.start;
+    if (Math.abs(delta) < 0.0001) return;
+    setSegments((previous) => previous
+      .map((item) => item.id === id ? { ...item, start: item.start + delta, end: item.end + delta } : item)
+      .sort((a, b) => a.start - b.start));
+  };
+
+  const moveVfxMark = (id: number, time: number) => {
+    const nextTime = Math.max(0, Math.min(duration, time));
+    setVfxMarks((previous) => previous.map((mark) => mark.id === id ? { ...mark, time: nextTime } : mark));
   };
 
   const handleAudioSelect = (file: File) => {
@@ -1276,41 +1301,65 @@ export default function App() {
     };
   };
 
-  const findMarkAtPoint = (x: number, y: number): VfxMark | null => {
+  const findMarkAtPoint = (x: number, y: number): { mark: VfxMark; mode: 'move' | 'resize' } | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    let nearest: VfxMark | null = null;
-    let nearestDistance = 22 * 22;
+    const selected = marksRef.current.find((mark) => mark.id === selectedVfxMarkIdRef.current);
+    const toScreenX = (canvasX: number) => (canvasX / canvas.width) * rect.width;
+    const toScreenY = (canvasY: number) => (canvasY / canvas.height) * rect.height;
+    if (selected) {
+      const position = trackedPositionsRef.current.get(selected.id) ?? selected;
+      const positioned = { ...selected, x: position.x, y: position.y };
+      const bounds = getVfxBounds(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(selected.id));
+      const handleRadius = 14;
+      const corners: Array<[number, number]> = [
+        [bounds.left, bounds.top],
+        [bounds.right, bounds.top],
+        [bounds.left, bounds.bottom],
+        [bounds.right, bounds.bottom],
+      ];
+      if (corners.some(([cornerX, cornerY]) => {
+        const dx = toScreenX(cornerX - x);
+        const dy = toScreenY(cornerY - y);
+        return dx * dx + dy * dy <= handleRadius * handleRadius;
+      })) return { mark: selected, mode: 'resize' };
+    }
+
     for (let i = marksRef.current.length - 1; i >= 0; i -= 1) {
       const mark = marksRef.current[i];
       const position = trackedPositionsRef.current.get(mark.id) ?? mark;
-      const dx = ((position.x - x) / canvas.width) * rect.width;
-      const dy = ((position.y - y) / canvas.height) * rect.height;
-      const distance = dx * dx + dy * dy;
-      if (distance <= nearestDistance) {
-        nearest = mark;
-        nearestDistance = distance;
-      }
+      const positioned = { ...mark, x: position.x, y: position.y };
+      const bounds = getVfxBounds(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(mark.id));
+      const insideBounds = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
+      const dx = toScreenX(position.x - x);
+      const dy = toScreenY(position.y - y);
+      if (insideBounds || dx * dx + dy * dy <= 22 * 22) return { mark, mode: 'move' };
     }
-    return nearest;
+    return null;
   };
 
   const beginMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (chromaEyedropperActiveRef.current) return;
+    if (chromaEyedropperActiveRef.current || isAutoEditing || isExporting || event.button !== 0) return;
     const point = canvasPoint(event.clientX, event.clientY);
     if (!point) return;
-    const mark = findMarkAtPoint(point.x, point.y);
-    if (!mark) return;
+    const hit = findMarkAtPoint(point.x, point.y);
+    if (!hit) return;
+    const { mark, mode } = hit;
 
     const position = trackedPositionsRef.current.get(mark.id) ?? mark;
     draggingMarkRef.current = {
       id: mark.id,
       pointerId: event.pointerId,
+      mode,
       pointerStartX: point.x,
       pointerStartY: point.y,
       markStartX: position.x,
       markStartY: position.y,
+      markStartScale: getVfxScale(mark),
+      pointerStartDistance: Math.max(1, Math.hypot(point.x - position.x, point.y - position.y)),
+      faceOffsetStartX: mark.faceOffsetX ?? 0,
+      faceOffsetStartY: mark.faceOffsetY ?? 0,
     };
     suppressCanvasClickRef.current = true;
     setSelectedVfxMarkId(mark.id);
@@ -1325,8 +1374,15 @@ export default function App() {
     if (!point) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
+    if (drag.mode === 'resize') {
+      const scale = Math.max(0.2, Math.min(4, drag.markStartScale * (Math.hypot(point.x - drag.markStartX, point.y - drag.markStartY) / drag.pointerStartDistance)));
+      setVfxMarks((previous) => previous.map((mark) => mark.id === drag.id ? { ...mark, scale } : mark));
+      return;
+    }
     const x = Math.max(0, Math.min(canvas.width, drag.markStartX + point.x - drag.pointerStartX));
     const y = Math.max(0, Math.min(canvas.height, drag.markStartY + point.y - drag.pointerStartY));
+    const deltaX = x - drag.markStartX;
+    const deltaY = y - drag.markStartY;
     trackedPositionsRef.current.set(drag.id, { x, y });
     const tracker = motionTrackersRef.current.get(drag.id);
     if (tracker) {
@@ -1341,6 +1397,9 @@ export default function App() {
         ...mark,
         x,
         y,
+        ...(isFaceVfx(mark.vfx)
+          ? { faceOffsetX: drag.faceOffsetStartX + deltaX, faceOffsetY: drag.faceOffsetStartY + deltaY }
+          : {}),
         ...(mark.telekinesis
           ? {
               telekinesis: {
@@ -1359,7 +1418,7 @@ export default function App() {
     if (!drag || drag.pointerId !== event.pointerId) return;
     updateMarkDrag(event);
     const point = canvasPoint(event.clientX, event.clientY);
-    const tracker = motionTrackersRef.current.get(drag.id);
+    const tracker = drag.mode === 'move' ? motionTrackersRef.current.get(drag.id) : null;
     const frame = latestTrackingFrameRef.current?.image;
     if (tracker && point && frame) {
       const canvas = canvasRef.current;
@@ -1654,6 +1713,7 @@ export default function App() {
                   handleCanvasColorSample(e.clientX, e.clientY);
                   return;
                 }
+                if (isAutoEditing || isExporting) return;
                 if (activeVfx) addVfxMark(e.clientX, e.clientY);
               }}
               className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
@@ -1694,12 +1754,15 @@ export default function App() {
             selectedVfxMarkId={selectedVfxMarkId}
             segments={segments}
             selectedSegmentId={selectedSegmentId}
+            manualMode={!isAutoEditing && !isExporting}
             editDuration={editDuration}
             editCurrentTime={editCurrentTime}
             onSplit={splitAtPlayhead}
             onDeleteSegment={deleteSelectedSegment}
             onSelectSegment={setSelectedSegmentId}
             onTrimSegment={trimSegment}
+            onMoveSegment={moveSegment}
+            onMoveVfxMark={moveVfxMark}
             audioTrack={audioTrack}
             onAudioSelect={handleAudioSelect}
             onAudioRemove={removeAudioTrack}

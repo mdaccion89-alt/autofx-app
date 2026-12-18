@@ -102,6 +102,11 @@ export interface VfxMark {
   y: number;
   /** Segundo del video donde se activa. */
   time: number;
+  /** Uniform manual scale, constrained to 0.2x–4x. */
+  scale?: number;
+  /** Manual screen-space offset for face effects while their landmarks keep tracking. */
+  faceOffsetX?: number;
+  faceOffsetY?: number;
   /** Weapon selected when this muzzle flash was placed. */
   weapon?: WeaponId;
   /** Track this mark's anchor against the moving video image. */
@@ -228,6 +233,76 @@ export function vfxColor(id: VfxId): string {
     case 'faceWound':
       return '#b91c1c';
   }
+}
+
+export interface VfxBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export function getVfxScale(mark: VfxMark): number {
+  return Math.max(0.2, Math.min(4, mark.scale ?? 1));
+}
+
+/** Returns the on-canvas transform bounds used by the selection frame and resize handles. */
+export function getVfxBounds(
+  mark: VfxMark,
+  width: number,
+  height: number,
+  faceTarget?: FaceVfxTarget,
+): VfxBounds {
+  const fallbackSize: Record<VfxId, [number, number]> = {
+    muzzle: mark.weapon === 'sniper' || mark.weapon === 'sciFiLaser' ? [150, 76] : mark.weapon === 'assaultRifle' ? [142, 110] : [94, 88],
+    teleport: [210, 210],
+    impact: [130, 130],
+    explosion: [230, 230],
+    aura: [190, 190],
+    telekinesis: [Math.max(100, (mark.telekinesis?.radius ?? 52) * 2.5), Math.max(100, (mark.telekinesis?.radius ?? 52) * 2.5)],
+    blood: [150, 150],
+    bulletHole: [76, 76],
+    zombieEyes: [130, 155],
+    greenVeins: [150, 180],
+    faceWound: [58, 58],
+  };
+  let bounds: VfxBounds;
+  if (faceTarget && isFaceVfx(mark.vfx) && faceTarget.landmarks.length > 0) {
+    const points = mark.vfx === 'faceWound' && faceTarget.landmarks[faceTarget.landmarkIndex]
+      ? [faceTarget.landmarks[faceTarget.landmarkIndex]]
+      : faceTarget.landmarks;
+    const padding = mark.vfx === 'faceWound' ? 30 : 12;
+    bounds = {
+      left: Math.min(...points.map((point) => point.x * width)) - padding,
+      top: Math.min(...points.map((point) => point.y * height)) - padding,
+      right: Math.max(...points.map((point) => point.x * width)) + padding,
+      bottom: Math.max(...points.map((point) => point.y * height)) + padding,
+    };
+  } else if (mark.vfx === 'telekinesis' && mark.telekinesis) {
+    const radius = mark.telekinesis.radius;
+    bounds = {
+      left: Math.min(mark.x, mark.telekinesis.targetX) - radius,
+      top: Math.min(mark.y, mark.telekinesis.targetY) - radius,
+      right: Math.max(mark.x, mark.telekinesis.targetX) + radius,
+      bottom: Math.max(mark.y, mark.telekinesis.targetY) + radius,
+    };
+  } else {
+    const [boxWidth, boxHeight] = fallbackSize[mark.vfx];
+    bounds = {
+      left: mark.x - boxWidth / 2,
+      top: mark.y - boxHeight / 2,
+      right: mark.x + boxWidth / 2,
+      bottom: mark.y + boxHeight / 2,
+    };
+  }
+
+  const scale = getVfxScale(mark);
+  return {
+    left: mark.x + (bounds.left - mark.x) * scale + (mark.faceOffsetX ?? 0) * scale,
+    top: mark.y + (bounds.top - mark.y) * scale + (mark.faceOffsetY ?? 0) * scale,
+    right: mark.x + (bounds.right - mark.x) * scale + (mark.faceOffsetX ?? 0) * scale,
+    bottom: mark.y + (bounds.bottom - mark.y) * scale + (mark.faceOffsetY ?? 0) * scale,
+  };
 }
 
 export interface MotionMatch {
@@ -1406,6 +1481,10 @@ export function drawVfxMarks(frame: VfxFrame): void {
   for (const m of marks) {
     const e = videoTime - m.time;
     if (e < 0) continue;
+    ctx.save();
+    ctx.translate(m.x, m.y);
+    ctx.scale(getVfxScale(m), getVfxScale(m));
+    ctx.translate(-m.x, -m.y);
     switch (m.vfx) {
       case 'muzzle':
         if (e <= 2.4) drawMuzzle(ctx, m, e, width, height);
@@ -1435,10 +1514,14 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'greenVeins':
       case 'faceWound': {
         const target = faceTargets?.get(m.id);
-        if (target) drawFaceVfx(ctx, m, e, width, height, target);
+        if (target) {
+          ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
+          drawFaceVfx(ctx, m, e, width, height, target);
+        }
         break;
       }
     }
+    ctx.restore();
   }
 
   if (pendingTelekinesis && videoTime >= pendingTelekinesis.time) {
@@ -1448,20 +1531,26 @@ export function drawVfxMarks(frame: VfxFrame): void {
   if (showSelection && selectedMarkId !== null && selectedMarkId !== undefined) {
     const selected = marks.find((mark) => mark.id === selectedMarkId);
     if (selected) {
+      const bounds = getVfxBounds(selected, width, height, faceTargets?.get(selected.id));
+      const handleSize = Math.max(12, Math.min(width, height) * 0.025);
       ctx.save();
       ctx.strokeStyle = '#67e8f9';
-      ctx.fillStyle = 'rgba(8, 145, 178, 0.2)';
-      ctx.lineWidth = 2;
+      ctx.fillStyle = '#ecfeff';
+      ctx.lineWidth = Math.max(1, Math.min(width, height) * 0.0025);
+      ctx.setLineDash([8, 5]);
       ctx.beginPath();
-      ctx.arc(selected.x, selected.y, 13, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.rect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
       ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(selected.x - 18, selected.y);
-      ctx.lineTo(selected.x + 18, selected.y);
-      ctx.moveTo(selected.x, selected.y - 18);
-      ctx.lineTo(selected.x, selected.y + 18);
-      ctx.stroke();
+      ctx.setLineDash([]);
+      for (const [x, y] of [
+        [bounds.left, bounds.top],
+        [bounds.right, bounds.top],
+        [bounds.left, bounds.bottom],
+        [bounds.right, bounds.bottom],
+      ]) {
+        ctx.fillRect(x - handleSize / 2, y - handleSize / 2, handleSize, handleSize);
+        ctx.strokeRect(x - handleSize / 2, y - handleSize / 2, handleSize, handleSize);
+      }
       ctx.restore();
     }
   }
