@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
-import Header, { type ExportResolution } from './components/Header';
+import { Download, FolderOpen, Loader2, X } from 'lucide-react';
+import Header from './components/Header';
 import EffectsPanel from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
 import Timeline, { type TimelineAudioTrack, type VideoSegment } from './components/Timeline';
@@ -42,12 +43,56 @@ import type { WeaponId } from './fx/sound';
 import { extensionFor, pickVideoMimeType } from './utils/media';
 
 const MAX_SHAKE_PX = 9;
+type ExportResolution = '720p' | '1080p' | '4k';
 
-const EXPORT_FORMATS: Record<ExportResolution, { width: number; height: number; bitrate: number }> = {
-  '720p': { width: 1280, height: 720, bitrate: 8_000_000 },
-  '1080p': { width: 1920, height: 1080, bitrate: 14_000_000 },
-  '4k': { width: 3840, height: 2160, bitrate: 32_000_000 },
+const EXPORT_FORMATS: Record<ExportResolution, { width: number; height: number }> = {
+  '720p': { width: 1280, height: 720 },
+  '1080p': { width: 1920, height: 1080 },
+  '4k': { width: 3840, height: 2160 },
 };
+
+type ExportFrameRate = 24 | 30 | 60;
+type ExportQuality = 'good' | 'better' | 'best';
+
+const EXPORT_QUALITY_BITRATES: Record<ExportQuality, number> = {
+  good: 12_000_000,
+  better: 30_000_000,
+  best: 60_000_000,
+};
+
+interface ExportWritableStream {
+  write: (chunk: Blob) => Promise<void>;
+  close: () => Promise<void>;
+  abort?: (reason?: unknown) => Promise<void>;
+}
+
+interface ExportFileHandle {
+  name: string;
+  createWritable: () => Promise<ExportWritableStream>;
+}
+
+interface SavePickerOptions {
+  suggestedName?: string;
+  types?: Array<{ description: string; accept: Record<string, string[]> }>;
+  excludeAcceptAllOption?: boolean;
+}
+
+type WindowWithSavePicker = Window & {
+  showSaveFilePicker?: (options?: SavePickerOptions) => Promise<ExportFileHandle>;
+};
+
+function formatEstimatedSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+  return bytes >= 1_000_000_000
+    ? `${(bytes / 1_000_000_000).toFixed(2)} GB`
+    : `${(bytes / 1_000_000).toFixed(0)} MB`;
+}
+
+function safeExportFileName(name: string, mime: string): string {
+  const extension = extensionFor(mime);
+  const baseName = name.trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\.(mp4|webm)$/i, '') || 'autofx-export';
+  return `${baseName}.${extension}`;
+}
 
 interface ExportState {
   recorder: MediaRecorder;
@@ -55,6 +100,11 @@ interface ExportState {
   stream: MediaStream;
   audioDestination: MediaStreamAudioDestinationNode | null;
   canvas: HTMLCanvasElement;
+  writer: ExportWritableStream | null;
+  writeChain: Promise<void>;
+  writeError: unknown | null;
+  mime: string;
+  fileName: string;
 }
 
 interface MotionTrackerState {
@@ -171,6 +221,9 @@ interface AutoFxProject {
     chromaBackground?: ProjectAsset;
     chromaEyedropperActive: boolean;
     exportResolution: ExportResolution;
+    exportFrameRate?: ExportFrameRate;
+    exportQuality?: ExportQuality;
+    exportFileName?: string;
     vfxMarks: SavedVfxMark[];
     segments: VideoSegment[];
     selectedSegmentId: number | null;
@@ -434,15 +487,10 @@ export default function App() {
   const latestFaceTargetsRef = useRef(new Map<number, FaceVfxTarget>());
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const exportFileHandleRef = useRef<ExportFileHandle | null>(null);
   const rafRef = useRef<number>(0);
   const startTimeRef = useRef<number>(0);
-  const exportStateRef = useRef<{
-    recorder: MediaRecorder;
-    chunks: Blob[];
-    stream: MediaStream;
-    audioDestination: MediaStreamAudioDestinationNode | null;
-    canvas: HTMLCanvasElement;
-  } | null>(null);
+  const exportStateRef = useRef<ExportState | null>(null);
 
   const [hasVideo, setHasVideo] = useState(false);
   const [videoName, setVideoName] = useState('');
@@ -453,6 +501,11 @@ export default function App() {
   const [activeOverlay, setActiveOverlay] = useState<OverlayId>('none');
   const [shakeIntensity, setShakeIntensity] = useState(MAX_SHAKE_PX);
   const [isExporting, setIsExporting] = useState(false);
+  const [isExportSettingsOpen, setIsExportSettingsOpen] = useState(false);
+  const [exportFrameRate, setExportFrameRate] = useState<ExportFrameRate>(30);
+  const [exportQuality, setExportQuality] = useState<ExportQuality>('better');
+  const [exportFileName, setExportFileName] = useState('autofx-export');
+  const [exportDestinationName, setExportDestinationName] = useState('Descargas del navegador');
   const [isOpeningProject, setIsOpeningProject] = useState(false);
   const [isSavingProject, setIsSavingProject] = useState(false);
   const [projectError, setProjectError] = useState<string | null>(null);
@@ -1682,6 +1735,9 @@ export default function App() {
       setChromaEdgeSmoothness(state.chromaEdgeSmoothness);
       setChromaEyedropperActive(false);
       setExportResolution(state.exportResolution);
+      setExportFrameRate(state.exportFrameRate ?? 30);
+      setExportQuality(state.exportQuality ?? 'better');
+      setExportFileName(state.exportFileName ?? project.video.name.replace(/\.[^.]+$/, ''));
       setVfxMarks(restoredMarks);
       setSegments(restoredSegments);
       setSelectedSegmentId(restoredSegments.some((segment) => segment.id === state.selectedSegmentId) ? state.selectedSegmentId : restoredSegments[0]?.id ?? null);
@@ -1767,6 +1823,9 @@ export default function App() {
           ...(backgroundAsset ? { chromaBackground: backgroundAsset } : {}),
           chromaEyedropperActive,
           exportResolution,
+          exportFrameRate,
+          exportQuality,
+          exportFileName,
           vfxMarks: savedMarks,
           segments,
           selectedSegmentId,
@@ -1842,7 +1901,39 @@ export default function App() {
   };
 
   /* ---------- Exportación con MediaRecorder ---------- */
-  const handleExport = useCallback(() => {
+  const chooseExportDestination = async () => {
+    const pickerWindow = window as WindowWithSavePicker;
+    if (!pickerWindow.showSaveFilePicker) {
+      exportFileHandleRef.current = null;
+      setExportDestinationName('Descargas del navegador');
+      return;
+    }
+    const mime = pickVideoMimeType() ?? 'video/webm';
+    const extension = extensionFor(mime);
+    const suggestedName = safeExportFileName(exportFileName, mime);
+    try {
+      const handle = await pickerWindow.showSaveFilePicker({
+        suggestedName,
+        types: [{ description: 'Video export', accept: { [mime.split(';')[0]]: [`.${extension}`] } }],
+        excludeAcceptAllOption: true,
+      });
+      exportFileHandleRef.current = handle;
+      setExportFileName(handle.name.replace(/\.[^.]+$/, ''));
+      setExportDestinationName(handle.name);
+      setExportError(null);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'SecurityError')) {
+        exportFileHandleRef.current = null;
+        setExportDestinationName('Descargas del navegador');
+        setExportError(null);
+        return;
+      }
+      setExportError(error instanceof Error ? error.message : 'No se pudo elegir el destino.');
+    }
+  };
+
+  const handleExport = async () => {
     const canvas = canvasRef.current;
     const video = videoRef.current;
     const currentSegments = segmentsRef.current;
@@ -1857,47 +1948,91 @@ export default function App() {
 
     let stream: MediaStream | null = null;
     let audioDestination: MediaStreamAudioDestinationNode | null = null;
+    let writer: ExportWritableStream | null = null;
 
     try {
       const dimensions = EXPORT_FORMATS[exportResolution];
+      const fileName = safeExportFileName(exportFileName, mime);
       const exportCanvas = document.createElement('canvas');
       exportCanvas.width = dimensions.width;
       exportCanvas.height = dimensions.height;
       drawExportFrame(canvas, exportCanvas);
       audioDestination = createSoundRecordingDestination();
-      const captureStream = exportCanvas.captureStream(30);
+      if (exportFileHandleRef.current) writer = await exportFileHandleRef.current.createWritable();
+      const captureStream = exportCanvas.captureStream(exportFrameRate);
       stream = captureStream;
       audioDestination?.stream.getAudioTracks().forEach((track) => captureStream.addTrack(track));
       const recorder = new MediaRecorder(captureStream, {
         mimeType: mime,
-        videoBitsPerSecond: dimensions.bitrate,
+        videoBitsPerSecond: EXPORT_QUALITY_BITRATES[exportQuality],
         audioBitsPerSecond: 256_000,
       });
       const chunks: Blob[] = [];
-      exportStateRef.current = { recorder, chunks, stream: captureStream, audioDestination, canvas: exportCanvas };
+      const exportState: ExportState = {
+        recorder,
+        chunks,
+        stream: captureStream,
+        audioDestination,
+        canvas: exportCanvas,
+        writer,
+        writeChain: Promise.resolve(),
+        writeError: null,
+        mime,
+        fileName,
+      };
+      exportStateRef.current = exportState;
 
       recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunks.push(e.data);
+        if (e.data.size <= 0 || exportState.writeError) return;
+        if (exportState.writer) {
+          exportState.writeChain = exportState.writeChain
+            .then(() => exportState.writer!.write(e.data))
+            .catch((error: unknown) => {
+              exportState.writeError = error;
+              setExportError('No se pudo escribir el video en el archivo seleccionado.');
+              if (recorder.state === 'recording') recorder.stop();
+            });
+        } else {
+          chunks.push(e.data);
+        }
       };
       recorder.onstop = () => {
-        const blob = new Blob(chunks, { type: mime });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `autofx-export-${exportResolution}.${extensionFor(mime)}`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
-        exportStateRef.current = null;
-        setIsExporting(false);
-        captureStream.getTracks().forEach((t) => t.stop());
-        releaseSoundRecordingDestination(audioDestination);
+        void (async () => {
+          try {
+            await exportState.writeChain;
+            if (exportState.writeError) throw exportState.writeError;
+            if (exportState.writer) {
+              await exportState.writer.close();
+            } else {
+              const blob = new Blob(exportState.chunks, { type: exportState.mime });
+              const url = URL.createObjectURL(blob);
+              const download = document.createElement('a');
+              download.href = url;
+              download.download = exportState.fileName;
+              document.body.appendChild(download);
+              download.click();
+              download.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 4000);
+            }
+            setExportError(null);
+          } catch (error) {
+            if (exportState.writer?.abort) await exportState.writer.abort(error).catch(() => {});
+            setExportError(error instanceof Error ? `La exportación no se pudo guardar: ${error.message}` : 'La exportación no se pudo guardar.');
+          } finally {
+            exportStateRef.current = null;
+            exportFileHandleRef.current = null;
+            setExportDestinationName('Descargas del navegador');
+            setIsExporting(false);
+            setIsExportSettingsOpen(false);
+            captureStream.getTracks().forEach((track) => track.stop());
+            releaseSoundRecordingDestination(audioDestination);
+          }
+        })();
       };
       recorder.onerror = () => {
         setExportError('Ocurrió un error durante la grabación.');
-        exportStateRef.current = null;
-        setIsExporting(false);
-        captureStream.getTracks().forEach((t) => t.stop());
-        releaseSoundRecordingDestination(audioDestination);
+        exportState.writeError = new Error('MediaRecorder error');
+        if (recorder.state === 'recording') recorder.stop();
       };
 
       soundedMarkIdsRef.current.clear();
@@ -1913,7 +2048,7 @@ export default function App() {
         trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
       }
       video.currentTime = firstStart;
-      recorder.start(250);
+      recorder.start(1000);
       setIsExporting(true);
       void resumeSoundAudioContext();
       video.play().catch(() => {
@@ -1938,13 +2073,20 @@ export default function App() {
     } catch {
       setExportError('No se pudo iniciar la exportación en este navegador.');
       setIsExporting(false);
+      if (writer?.abort) await writer.abort().catch(() => {});
+      exportStateRef.current = null;
+      setIsExportSettingsOpen(false);
+      exportFileHandleRef.current = null;
+      setExportDestinationName('Descargas del navegador');
       stream?.getTracks().forEach((track) => track.stop());
       releaseSoundRecordingDestination(audioDestination);
     }
-  }, [exportResolution, isExporting]);
+  };
 
   const editDuration = segments.reduce((total, segment) => total + segment.end - segment.start, 0);
   const editCurrentTime = getEditElapsed(currentTime, segments);
+  const estimatedExportBytes = ((EXPORT_QUALITY_BITRATES[exportQuality] + 256_000) * editDuration) / 8;
+  const hasSaveFilePicker = typeof window !== 'undefined' && typeof (window as WindowWithSavePicker).showSaveFilePicker === 'function';
 
   return (
     <div className="flex h-full flex-col bg-night-950 font-body">
@@ -1954,11 +2096,12 @@ export default function App() {
         onOpenProject={() => projectFileInputRef.current?.click()}
         isProjectBusy={isExporting || isOpeningProject || isSavingProject}
         canSaveProject={hasVideo && duration > 0}
-        onExportClick={handleExport}
+        onExportClick={() => {
+          setExportError(null);
+          setIsExportSettingsOpen(true);
+        }}
         hasVideo={hasVideo && segments.length > 0}
         isExporting={isExporting}
-        exportResolution={exportResolution}
-        onExportResolutionChange={setExportResolution}
       />
 
       <input
@@ -2116,6 +2259,156 @@ export default function App() {
           />
         </main>
       </div>
+      {isExportSettingsOpen && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !isExporting) setIsExportSettingsOpen(false);
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="export-settings-title"
+            className="w-full max-w-2xl overflow-hidden rounded-2xl border border-night-600 bg-night-900 shadow-2xl shadow-black/60"
+          >
+            <div className="flex items-start justify-between border-b border-night-700 px-6 py-5">
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-[0.24em] text-neon-cyan">AutoFX · Render</p>
+                <h2 id="export-settings-title" className="mt-1 text-xl font-semibold text-white">Export Settings</h2>
+                <p className="mt-1 text-xs text-gray-400">Configura la calidad y el destino de tu video final.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => { if (!isExporting) setIsExportSettingsOpen(false); }}
+                disabled={isExporting}
+                aria-label="Cerrar configuración de exportación"
+                className="rounded-lg p-2 text-gray-400 transition hover:bg-night-800 hover:text-white disabled:opacity-40"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid gap-5 px-6 py-5 sm:grid-cols-2">
+              <label className="space-y-2 sm:col-span-2">
+                <span className="text-xs font-medium text-gray-300">File Name</span>
+                <input
+                  value={exportFileName}
+                  onChange={(event) => {
+                    setExportFileName(event.target.value);
+                    exportFileHandleRef.current = null;
+                    setExportDestinationName('Descargas del navegador');
+                  }}
+                  disabled={isExporting}
+                  aria-label="Nombre del archivo exportado"
+                  className="w-full rounded-lg border border-night-600 bg-night-950 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-gray-600 focus:border-neon-cyan disabled:opacity-50"
+                  placeholder="autofx-export"
+                />
+              </label>
+
+              <div className="space-y-2 sm:col-span-2">
+                <span className="text-xs font-medium text-gray-300">Destination</span>
+                <div className="flex items-center gap-3 rounded-lg border border-night-700 bg-night-850 p-3">
+                  <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-neon-blue/10 text-neon-cyan">
+                    <FolderOpen className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-white">{exportDestinationName}</p>
+                    <p className="mt-0.5 text-[11px] text-gray-500">
+                      {exportFileHandleRef.current
+                        ? 'El video se transmite directamente a este archivo.'
+                        : hasSaveFilePicker
+                          ? 'Elige un archivo para transmitir el video al disco, o usa la descarga del navegador.'
+                          : 'Se descargará desde el navegador al terminar.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void chooseExportDestination()}
+                    disabled={isExporting}
+                    className="flex-shrink-0 rounded-md border border-night-600 px-3 py-2 text-xs font-medium text-gray-200 transition hover:border-neon-cyan/60 hover:text-white disabled:opacity-40"
+                  >
+                    Examinar
+                  </button>
+                </div>
+              </div>
+
+              <label className="space-y-2">
+                <span className="text-xs font-medium text-gray-300">Resolution</span>
+                <select
+                  value={exportResolution}
+                  onChange={(event) => setExportResolution(event.target.value as ExportResolution)}
+                  disabled={isExporting}
+                  className="w-full rounded-lg border border-night-600 bg-night-950 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan disabled:opacity-50"
+                >
+                  <option value="720p">720p · HD</option>
+                  <option value="1080p">1080p · Full HD</option>
+                  <option value="4k">4K · Ultra HD (3840 × 2160)</option>
+                </select>
+              </label>
+
+              <label className="space-y-2">
+                <span className="text-xs font-medium text-gray-300">Frame Rate</span>
+                <select
+                  value={exportFrameRate}
+                  onChange={(event) => setExportFrameRate(Number(event.target.value) as ExportFrameRate)}
+                  disabled={isExporting}
+                  className="w-full rounded-lg border border-night-600 bg-night-950 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan disabled:opacity-50"
+                >
+                  <option value={24}>24 fps · Cinematic</option>
+                  <option value={30}>30 fps · Standard</option>
+                  <option value={60}>60 fps · Smooth</option>
+                </select>
+              </label>
+
+              <label className="space-y-2 sm:col-span-2">
+                <span className="text-xs font-medium text-gray-300">Quality / Bitrate</span>
+                <select
+                  value={exportQuality}
+                  onChange={(event) => setExportQuality(event.target.value as ExportQuality)}
+                  disabled={isExporting}
+                  className="w-full rounded-lg border border-night-600 bg-night-950 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan disabled:opacity-50"
+                >
+                  <option value="good">Good · 12 Mbps</option>
+                  <option value="better">Better · 30 Mbps</option>
+                  <option value="best">Best · 60 Mbps</option>
+                </select>
+              </label>
+
+              <div className="flex items-center justify-between rounded-xl border border-neon-cyan/20 bg-neon-cyan/5 px-4 py-3 sm:col-span-2">
+                <div>
+                  <p className="text-xs font-medium text-gray-200">Estimated file size</p>
+                  <p className="mt-1 text-[11px] text-gray-500">Basado en {editDuration.toFixed(1)} s a {EXPORT_QUALITY_BITRATES[exportQuality] / 1_000_000} Mbps + audio.</p>
+                </div>
+                <p className="font-mono text-lg font-semibold text-neon-cyan">{formatEstimatedSize(estimatedExportBytes)}</p>
+              </div>
+            </div>
+
+            {exportError && <p role="alert" className="mx-6 mb-4 rounded-lg border border-red-500/30 bg-red-950/50 px-3 py-2 text-xs text-red-300">{exportError}</p>}
+            {isExporting && <p className="mx-6 mb-4 flex items-center gap-2 text-xs text-neon-cyan"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Exportando en tiempo real. Puedes seguir el progreso en la reproducción.</p>}
+
+            <div className="flex justify-end gap-3 border-t border-night-700 bg-night-950/50 px-6 py-4">
+              <button
+                type="button"
+                onClick={() => setIsExportSettingsOpen(false)}
+                disabled={isExporting}
+                className="rounded-lg border border-night-600 px-4 py-2.5 text-sm font-medium text-gray-300 transition hover:text-white disabled:opacity-40"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleExport()}
+                disabled={!hasVideo || segments.length === 0 || isExporting}
+                className="flex items-center gap-2 rounded-lg bg-gradient-to-r from-neon-purple to-neon-blue px-5 py-2.5 text-sm font-semibold text-white shadow-neon-sm transition enabled:hover:shadow-neon disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {isExporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                {isExporting ? 'Exportando…' : 'Exportar Video'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }
