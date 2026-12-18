@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 import Header, { type ExportResolution } from './components/Header';
 import EffectsPanel from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
@@ -10,14 +11,19 @@ import {
   captureMotionTemplate,
   captureTelekinesisPatch,
   applyChromaKey,
+  createFaceVfxAnchor,
   createMotionLuma,
   drawVfxMarks,
+  findTrackedFace,
   findMotionMatch,
   getVfxCamera,
+  isFaceVfx,
   isMotionTrackableVfx,
   playVfxSound,
   sampleChromaColor,
   type ChromaKeyConfig,
+  type FaceLandmarkPoint,
+  type FaceVfxTarget,
   type VfxId,
   type VfxMark,
   type VfxTelekinesisSource,
@@ -114,14 +120,200 @@ function drawCoverBackground(
   ctx.drawImage(media, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight);
 }
 
+interface MotionAnalysisFrame {
+  time: number;
+  energy: number;
+  x: number;
+  y: number;
+  faces: FaceLandmarkPoint[][];
+}
+
+interface TimedPeak {
+  time: number;
+  strength: number;
+}
+
+function measureFrameMotion(previous: ImageData | null, current: ImageData): { energy: number; x: number; y: number } {
+  if (!previous || previous.width !== current.width || previous.height !== current.height) {
+    return { energy: 0, x: current.width / 2, y: current.height / 2 };
+  }
+
+  let totalDifference = 0;
+  let weightedX = 0;
+  let weightedY = 0;
+  let weightTotal = 0;
+  let sampleCount = 0;
+  for (let y = 1; y < current.height; y += 2) {
+    for (let x = 1; x < current.width; x += 2) {
+      const index = (y * current.width + x) * 4;
+      const before = (previous.data[index] * 77 + previous.data[index + 1] * 150 + previous.data[index + 2] * 29) >> 8;
+      const after = (current.data[index] * 77 + current.data[index + 1] * 150 + current.data[index + 2] * 29) >> 8;
+      const difference = Math.abs(after - before);
+      const weight = Math.max(0, difference - 18);
+      totalDifference += difference;
+      weightTotal += weight;
+      weightedX += x * weight;
+      weightedY += y * weight;
+      sampleCount += 1;
+    }
+  }
+
+  return {
+    energy: sampleCount > 0 ? totalDifference / sampleCount / 255 : 0,
+    x: weightTotal > 0 ? weightedX / weightTotal : current.width / 2,
+    y: weightTotal > 0 ? weightedY / weightTotal : current.height / 2,
+  };
+}
+
+function pickTimedPeaks(values: TimedPeak[], threshold: number, minimumSpacing: number, limit: number): TimedPeak[] {
+  const selected: TimedPeak[] = [];
+  for (const candidate of [...values].filter((peak) => peak.strength >= threshold).sort((a, b) => b.strength - a.strength)) {
+    if (selected.every((peak) => Math.abs(peak.time - candidate.time) >= minimumSpacing)) selected.push(candidate);
+    if (selected.length >= limit) break;
+  }
+  return selected.sort((a, b) => a.time - b.time);
+}
+
+async function analyzeAudioPeaks(file: File, videoUrl: string, duration: number): Promise<TimedPeak[]> {
+  if (typeof window === 'undefined' || typeof window.AudioContext === 'undefined') return [];
+  const context = new window.AudioContext();
+  try {
+    const buffer = await context.decodeAudioData(await file.arrayBuffer());
+    const windowSize = Math.max(512, Math.floor(buffer.sampleRate * 0.08));
+    const energies: TimedPeak[] = [];
+    let energySum = 0;
+    let sampleCount = 0;
+    for (let start = 0; start < buffer.length; start += windowSize) {
+      const end = Math.min(buffer.length, start + windowSize);
+      let sumSquares = 0;
+      let count = 0;
+      for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
+        const samples = buffer.getChannelData(channel);
+        for (let index = start; index < end; index += 1) {
+          sumSquares += samples[index] * samples[index];
+          count += 1;
+        }
+      }
+      const rms = count > 0 ? Math.sqrt(sumSquares / count) : 0;
+      energies.push({ time: start / buffer.sampleRate, strength: rms });
+      energySum += rms;
+      sampleCount += 1;
+    }
+
+    const average = sampleCount > 0 ? energySum / sampleCount : 0;
+    const threshold = Math.max(0.08, average * 2.1);
+    const localPeaks = energies.filter((peak, index) =>
+      peak.strength >= threshold &&
+      peak.strength >= (energies[index - 1]?.strength ?? 0) &&
+      peak.strength >= (energies[index + 1]?.strength ?? 0));
+    const peaks = pickTimedPeaks(localPeaks, threshold, 0.42, 8);
+    return peaks.length > 0 ? peaks : pickTimedPeaks(energies, 0.045, 0.65, 3);
+  } catch {
+    // Some video containers cannot be decoded as buffers, so analyze their live audio track below.
+  } finally {
+    void context.close();
+  }
+  return analyzeMediaElementAudioPeaks(videoUrl, duration);
+}
+
+function waitForVideoMetadata(video: HTMLVideoElement): Promise<void> {
+  if (video.readyState >= 1) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timeout = window.setTimeout(() => reject(new Error('Video metadata timed out.')), 10000);
+    video.addEventListener('loadedmetadata', () => {
+      window.clearTimeout(timeout);
+      resolve();
+    }, { once: true });
+    video.addEventListener('error', () => {
+      window.clearTimeout(timeout);
+      reject(new Error('Video metadata could not be loaded.'));
+    }, { once: true });
+  });
+}
+
+function seekVideoTo(video: HTMLVideoElement, time: number): Promise<void> {
+  if (video.readyState >= 2 && Math.abs(video.currentTime - time) < 0.003) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timeout = window.setTimeout(() => reject(new Error('Video frame seek timed out.')), 5000);
+    video.addEventListener('seeked', () => {
+      window.clearTimeout(timeout);
+      resolve();
+    }, { once: true });
+    video.currentTime = time;
+  });
+}
+
+async function analyzeMediaElementAudioPeaks(videoUrl: string, duration: number): Promise<TimedPeak[]> {
+  if (typeof window === 'undefined' || typeof window.AudioContext === 'undefined' || !videoUrl) return [];
+  const context = new window.AudioContext();
+  const video = document.createElement('video');
+  let source: MediaElementAudioSourceNode | null = null;
+  try {
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
+    const silence = context.createGain();
+    silence.gain.value = 0;
+    video.preload = 'auto';
+    video.muted = false;
+    video.volume = 1;
+    video.playbackRate = 4;
+    video.playsInline = true;
+    video.crossOrigin = 'anonymous';
+    video.src = videoUrl;
+    video.load();
+    source = context.createMediaElementSource(video);
+    source.connect(analyser);
+    analyser.connect(silence);
+    silence.connect(context.destination);
+    await waitForVideoMetadata(video);
+    await context.resume();
+    await video.play();
+
+    const samples = new Float32Array(analyser.fftSize);
+    const windowPeaks = new Map<number, number>();
+    while (!video.ended && video.currentTime < duration) {
+      analyser.getFloatTimeDomainData(samples);
+      let sumSquares = 0;
+      for (const value of samples) sumSquares += value * value;
+      const rms = Math.sqrt(sumSquares / samples.length);
+      const bucketIndex = Math.floor(video.currentTime / 0.08);
+      windowPeaks.set(bucketIndex, Math.max(windowPeaks.get(bucketIndex) ?? 0, rms));
+      await new Promise((resolve) => window.setTimeout(resolve, 30));
+    }
+
+    const energies = [...windowPeaks.entries()].map(([window, strength]) => ({ time: window * 0.08, strength }));
+    const average = energies.reduce((sum, peak) => sum + peak.strength, 0) / Math.max(1, energies.length);
+    const threshold = Math.max(0.055, average * 2.1);
+    const localPeaks = energies.filter((peak, index) =>
+      peak.strength >= threshold &&
+      peak.strength >= (energies[index - 1]?.strength ?? 0) &&
+      peak.strength >= (energies[index + 1]?.strength ?? 0));
+    return pickTimedPeaks(localPeaks, threshold, 0.42, 8);
+  } catch {
+    return [];
+  } finally {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    source?.disconnect();
+    void context.close();
+  }
+}
+
 export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const sourceFileRef = useRef<File | null>(null);
   const layersRef = useRef(createFxLayers(1280, 720));
   const chromaForegroundCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const chromaBackgroundMediaRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
   const chromaBackgroundUrlRef = useRef<string | null>(null);
+  const faceLandmarkerRef = useRef<FaceLandmarker | null>(null);
+  const faceLandmarkerPromiseRef = useRef<Promise<FaceLandmarker> | null>(null);
+  const faceLandmarksRef = useRef<FaceLandmarkPoint[][]>([]);
+  const lastFaceDetectionTimeRef = useRef<number | null>(null);
+  const faceTrackersRef = useRef(new Map<number, { faceX: number; faceY: number; landmarkIndex: number }>());
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const rafRef = useRef<number>(0);
@@ -143,6 +335,9 @@ export default function App() {
   const [activeOverlay, setActiveOverlay] = useState<OverlayId>('none');
   const [shakeIntensity, setShakeIntensity] = useState(MAX_SHAKE_PX);
   const [isExporting, setIsExporting] = useState(false);
+  const [isAutoEditing, setIsAutoEditing] = useState(false);
+  const [autoEditMessage, setAutoEditMessage] = useState('');
+  const [faceTrackingStatus, setFaceTrackingStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [exportResolution, setExportResolution] = useState<ExportResolution>('1080p');
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeVfx, setActiveVfx] = useState<VfxId | null>(null);
@@ -167,6 +362,8 @@ export default function App() {
   segmentsRef.current = segments;
   const audioTrackRef = useRef(audioTrack);
   audioTrackRef.current = audioTrack;
+  const activeVfxRef = useRef(activeVfx);
+  activeVfxRef.current = activeVfx;
 
   // Estado en refs para el loop de animación sin reiniciarlo
   const filterRef = useRef(activeFilter);
@@ -225,6 +422,46 @@ export default function App() {
       audio.load();
     }
     if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+    faceLandmarkerRef.current?.close();
+  }, []);
+
+  const ensureFaceLandmarker = useCallback(async (): Promise<FaceLandmarker> => {
+    if (faceLandmarkerRef.current) return faceLandmarkerRef.current;
+    if (faceLandmarkerPromiseRef.current) return faceLandmarkerPromiseRef.current;
+
+    setFaceTrackingStatus('loading');
+    const loading = (async () => {
+      const wasmRoot = new URL('./mediapipe/wasm/', window.location.href).href;
+      const modelUrl = new URL('./models/face_landmarker.task', window.location.href).href;
+      const vision = await FilesetResolver.forVisionTasks(wasmRoot);
+      const options = {
+        baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' as const },
+        runningMode: 'VIDEO' as const,
+        numFaces: 4,
+        minFaceDetectionConfidence: 0.45,
+        minFacePresenceConfidence: 0.45,
+        minTrackingConfidence: 0.45,
+      };
+      try {
+        return await FaceLandmarker.createFromOptions(vision, options);
+      } catch {
+        return FaceLandmarker.createFromOptions(vision, {
+          ...options,
+          baseOptions: { ...options.baseOptions, delegate: 'CPU' },
+        });
+      }
+    })();
+    faceLandmarkerPromiseRef.current = loading;
+    try {
+      const landmarker = await loading;
+      faceLandmarkerRef.current = landmarker;
+      setFaceTrackingStatus('ready');
+      return landmarker;
+    } catch (error) {
+      faceLandmarkerPromiseRef.current = null;
+      setFaceTrackingStatus('error');
+      throw error;
+    }
   }, []);
 
   /* ---------- Render loop sobre canvas ---------- */
@@ -264,6 +501,21 @@ export default function App() {
         }
       }
       const editTime = getEditElapsed(time, activeSegments);
+      const faceDetectionNeeded = isFaceVfx(activeVfxRef.current) || marksRef.current.some((mark) => isFaceVfx(mark.vfx) && time >= mark.time);
+      if (
+        faceDetectionNeeded &&
+        faceLandmarkerRef.current &&
+        (lastFaceDetectionTimeRef.current === null || Math.abs(time - lastFaceDetectionTimeRef.current) > 0.0001)
+      ) {
+        try {
+          const result = faceLandmarkerRef.current.detectForVideo(video, performance.now());
+          faceLandmarksRef.current = result.faceLandmarks.map((face) => face.map((point) => ({ x: point.x, y: point.y, z: point.z })));
+          lastFaceDetectionTimeRef.current = time;
+        } catch {
+          faceLandmarksRef.current = [];
+          lastFaceDetectionTimeRef.current = time;
+        }
+      }
       const currentAudioTrack = audioTrackRef.current;
       const audioElement = audioElementRef.current;
       if (audioElement && currentAudioTrack) {
@@ -421,6 +673,34 @@ export default function App() {
       }
 
       // Marcas VFX se dibujan sin la transformación de cámara, en coordenadas del video
+      const faceTargets = new Map<number, FaceVfxTarget>();
+      for (const mark of frameMarks) {
+        if (!isFaceVfx(mark.vfx) || time < mark.time || faceLandmarksRef.current.length === 0) continue;
+        const anchor = mark.faceAnchor ?? createFaceVfxAnchor(faceLandmarksRef.current, mark.x, mark.y, w, h);
+        let tracker = faceTrackersRef.current.get(mark.id);
+        if (!tracker) {
+          tracker = { faceX: anchor.faceX, faceY: anchor.faceY, landmarkIndex: anchor.landmarkIndex };
+          faceTrackersRef.current.set(mark.id, tracker);
+        }
+        const face = findTrackedFace(faceLandmarksRef.current, tracker.faceX, tracker.faceY, w, h);
+        if (!face) continue;
+        if (tracker.landmarkIndex < 0) {
+          let nearestDistance = Number.POSITIVE_INFINITY;
+          face.landmarks.forEach((point, index) => {
+            const dx = (point.x - anchor.clickX) * w;
+            const dy = (point.y - anchor.clickY) * h;
+            const distance = dx * dx + dy * dy;
+            if (distance < nearestDistance) {
+              nearestDistance = distance;
+              tracker!.landmarkIndex = index;
+            }
+          });
+        }
+        tracker.faceX = face.centerX;
+        tracker.faceY = face.centerY;
+        faceTargets.set(mark.id, { landmarks: face.landmarks, landmarkIndex: tracker.landmarkIndex });
+      }
+
       drawVfxMarks({
         ctx,
         width: w,
@@ -445,6 +725,7 @@ export default function App() {
               : {}),
           };
         }),
+        faceTargets,
         videoTime: time,
         pendingTelekinesis: pendingTelekinesisRef.current,
         selectedMarkId: selectedVfxMarkIdRef.current,
@@ -501,6 +782,8 @@ export default function App() {
   /* ---------- Subida de archivo ---------- */
   const handleFile = useCallback((file: File) => {
     setExportError(null);
+    setAutoEditMessage('');
+    sourceFileRef.current = file;
     const url = URL.createObjectURL(file);
     setVideoName(file.name);
     setHasVideo(true);
@@ -513,6 +796,9 @@ export default function App() {
     setPendingTelekinesis(null);
     motionTrackersRef.current.clear();
     trackedPositionsRef.current.clear();
+    faceTrackersRef.current.clear();
+    faceLandmarksRef.current = [];
+    lastFaceDetectionTimeRef.current = null;
     latestTrackingFrameRef.current = null;
     latestPreKeyFrameRef.current = null;
     recalibrateTrackersRef.current = false;
@@ -645,6 +931,204 @@ export default function App() {
     setAudioTrack((track) => track ? { ...track, startOffset: Math.max(0, Math.min(maxOffset, startOffset)) } : track);
   };
 
+  const handleAutoEdit = useCallback(async () => {
+    const sourceVideo = videoRef.current;
+    const sourceFile = sourceFileRef.current;
+    const currentCanvas = canvasRef.current;
+    const sourceDuration = duration;
+    if (!sourceVideo || !sourceVideo.src || !sourceFile || !currentCanvas || sourceDuration <= 0 || isAutoEditing) return;
+
+    setIsAutoEditing(true);
+    setAutoEditMessage('Preparando el análisis facial y de audio…');
+    const audioPeaksPromise = analyzeAudioPeaks(sourceFile, sourceVideo.currentSrc || sourceVideo.src, sourceDuration);
+    let scanner: HTMLVideoElement | null = null;
+    try {
+      let landmarker: FaceLandmarker | null = null;
+      try {
+        landmarker = await ensureFaceLandmarker();
+      } catch {
+        setAutoEditMessage('Análisis facial no disponible; analizando acción y audio…');
+      }
+
+      scanner = document.createElement('video');
+      scanner.preload = 'auto';
+      scanner.muted = true;
+      scanner.playsInline = true;
+      scanner.crossOrigin = 'anonymous';
+      scanner.src = sourceVideo.currentSrc || sourceVideo.src;
+      scanner.load();
+      await waitForVideoMetadata(scanner);
+      if (scanner.readyState < 2) {
+        await new Promise<void>((resolve, reject) => {
+          const timeout = window.setTimeout(() => reject(new Error('Video frame timed out.')), 10000);
+          scanner!.addEventListener('loadeddata', () => {
+            window.clearTimeout(timeout);
+            resolve();
+          }, { once: true });
+          scanner!.addEventListener('error', () => {
+            window.clearTimeout(timeout);
+            reject(new Error('Video frame could not be loaded.'));
+          }, { once: true });
+        });
+      }
+
+      const scanWidth = 192;
+      const scanHeight = Math.max(72, Math.round(scanWidth * (scanner.videoHeight / Math.max(1, scanner.videoWidth))));
+      const scanCanvas = document.createElement('canvas');
+      scanCanvas.width = scanWidth;
+      scanCanvas.height = scanHeight;
+      const scanContext = scanCanvas.getContext('2d', { willReadFrequently: true });
+      if (!scanContext) throw new Error('Could not create analysis canvas.');
+
+      const includedSegments = segmentsRef.current.length > 0
+        ? segmentsRef.current
+        : [{ id: 0, start: 0, end: sourceDuration }];
+      const includedDuration = includedSegments.reduce((sum, segment) => sum + segment.end - segment.start, 0);
+      const sampleInterval = Math.max(0.35, includedDuration / 150);
+      const scanTimes: number[] = [];
+      for (const segment of includedSegments) {
+        for (let time = segment.start; time < segment.end; time += sampleInterval) scanTimes.push(time);
+        if (segment.end > segment.start && (scanTimes.length === 0 || scanTimes[scanTimes.length - 1] < segment.end - 0.04)) {
+          scanTimes.push(Math.max(segment.start, segment.end - 0.04));
+        }
+      }
+
+      const samples: MotionAnalysisFrame[] = [];
+      let previousFrame: ImageData | null = null;
+      for (let index = 0; index < scanTimes.length; index += 1) {
+        const time = scanTimes[index];
+        if (samples.length > 0 && time - samples[samples.length - 1].time > sampleInterval * 1.75) previousFrame = null;
+        await seekVideoTo(scanner, Math.min(Math.max(0, sourceDuration - 0.02), time));
+        scanContext.drawImage(scanner, 0, 0, scanWidth, scanHeight);
+        const frame = scanContext.getImageData(0, 0, scanWidth, scanHeight);
+        const motion = measureFrameMotion(previousFrame, frame);
+        previousFrame = frame;
+        const faceResult = landmarker?.detectForVideo(scanner, performance.now());
+        const faces = faceResult?.faceLandmarks.map((face) => face.map((point) => ({ x: point.x, y: point.y, z: point.z }))) ?? [];
+        samples.push({ time, energy: motion.energy, x: motion.x, y: motion.y, faces });
+        if (index % 5 === 0 || index === scanTimes.length - 1) {
+          setAutoEditMessage(`Analizando movimiento y rostros: ${index + 1}/${scanTimes.length} fotogramas`);
+          await new Promise((resolve) => window.setTimeout(resolve, 0));
+        }
+      }
+
+      const audioPeaks = (await audioPeaksPromise).filter((peak) =>
+        includedSegments.some((segment) => peak.time >= segment.start && peak.time < segment.end));
+      const averageMotion = samples.reduce((sum, sample) => sum + sample.energy, 0) / Math.max(1, samples.length);
+      const motionThreshold = Math.max(0.018, averageMotion * 1.45);
+      const motionPeaks = pickTimedPeaks(
+        samples.map((sample) => ({ time: sample.time, strength: sample.energy })),
+        motionThreshold,
+        0.6,
+        7,
+      );
+      const actionEvents: TimedPeak[] = [];
+      for (const peak of audioPeaks) {
+        const nearbyMotion = samples.reduce<MotionAnalysisFrame | null>((nearest, sample) =>
+          !nearest || Math.abs(sample.time - peak.time) < Math.abs(nearest.time - peak.time) ? sample : nearest, null);
+        actionEvents.push({ time: peak.time, strength: peak.strength + (nearbyMotion?.energy ?? 0) * 1.8 });
+      }
+      for (const peak of motionPeaks) {
+        if (actionEvents.some((event) => Math.abs(event.time - peak.time) < 0.42)) continue;
+        actionEvents.push({ time: peak.time, strength: peak.strength * 2 });
+      }
+      const selectedEvents = pickTimedPeaks(actionEvents, 0, 0.72, 6);
+      const generatedMarks: VfxMark[] = [];
+      const addAutomaticMark = (vfx: VfxId, time: number, x: number, y: number, faceAnchor?: VfxMark['faceAnchor']) => {
+        const mark: VfxMark = {
+          id: ++vfxIdCounter.current,
+          vfx,
+          x: Math.max(0, Math.min(currentCanvas.width, x)),
+          y: Math.max(0, Math.min(currentCanvas.height, y)),
+          time,
+          ...(vfx === 'muzzle' ? { weapon: 'assaultRifle' as const } : {}),
+          ...(faceAnchor ? { faceAnchor } : {}),
+        };
+        generatedMarks.push(mark);
+        if (faceAnchor) {
+          faceTrackersRef.current.set(mark.id, {
+            faceX: faceAnchor.faceX,
+            faceY: faceAnchor.faceY,
+            landmarkIndex: faceAnchor.landmarkIndex,
+          });
+        }
+      };
+
+      let muzzleCount = 0;
+      let bloodCount = 0;
+      let bulletHoleCount = 0;
+      for (const [index, event] of selectedEvents.entries()) {
+        const sample = samples.reduce((nearest, candidate) =>
+          Math.abs(candidate.time - event.time) < Math.abs(nearest.time - event.time) ? candidate : nearest, samples[0]);
+        if (!sample) continue;
+        const x = sample.x * currentCanvas.width / scanWidth;
+        const y = sample.y * currentCanvas.height / scanHeight;
+        addAutomaticMark('muzzle', event.time, x, y);
+        muzzleCount += 1;
+        if (sample.energy >= motionThreshold || index === 0) {
+          addAutomaticMark('blood', event.time, x, y);
+          bloodCount += 1;
+        }
+        if (bulletHoleCount < 3 && (index === 0 || index % 2 === 1)) {
+          addAutomaticMark('bulletHole', event.time, x + (index % 2 ? 28 : -28), y - 16);
+          bulletHoleCount += 1;
+        }
+      }
+
+      const faceSample = [...samples]
+        .filter((sample) => sample.faces.length > 0)
+        .sort((a, b) => (b.energy + (audioPeaks.some((peak) => Math.abs(peak.time - b.time) < 0.25) ? 0.2 : 0)) -
+          (a.energy + (audioPeaks.some((peak) => Math.abs(peak.time - a.time) < 0.25) ? 0.2 : 0)))[0];
+      let faceEffectCount = 0;
+      if (faceSample) {
+        const anchor = createFaceVfxAnchor(faceSample.faces, scanWidth / 2, scanHeight / 2, scanWidth, scanHeight);
+        const faceX = anchor.faceX * currentCanvas.width;
+        const faceY = anchor.faceY * currentCanvas.height;
+        const faceAnchor = { ...anchor, landmarkIndex: -1 };
+        addAutomaticMark('zombieEyes', faceSample.time, faceX, faceY, faceAnchor);
+        addAutomaticMark('greenVeins', faceSample.time, faceX, faceY, faceAnchor);
+        faceEffectCount += 2;
+
+        const violentSample = [...samples]
+          .filter((sample) => sample.faces.length > 0)
+          .sort((a, b) => b.energy - a.energy)[0];
+        if (violentSample) {
+          const woundAnchor = createFaceVfxAnchor(violentSample.faces, violentSample.x, violentSample.y, scanWidth, scanHeight);
+          addAutomaticMark(
+            'faceWound',
+            violentSample.time,
+            violentSample.x * currentCanvas.width / scanWidth,
+            violentSample.y * currentCanvas.height / scanHeight,
+            woundAnchor,
+          );
+          faceEffectCount += 1;
+        }
+      }
+
+      if (generatedMarks.length === 0) {
+        setAutoEditMessage('No se encontraron picos de acción o audio para marcar.');
+        return;
+      }
+      if (sourceFileRef.current !== sourceFile) return;
+      setVfxMarks((previous) => [...previous, ...generatedMarks]);
+      setSelectedVfxMarkId(null);
+      soundedMarkIdsRef.current.clear();
+      lastSoundTimeRef.current = null;
+      setAutoEditMessage(
+        `Listo: ${muzzleCount} fogonazos, ${bloodCount} salpicaduras, ${bulletHoleCount} impactos y ${faceEffectCount} efectos faciales${faceEffectCount === 0 ? ' (no se detectaron rostros)' : ''}.`,
+      );
+    } catch {
+      setAutoEditMessage('No se pudo analizar el video. Prueba con otro archivo o vuelve a intentarlo.');
+    } finally {
+      if (scanner) {
+        scanner.pause();
+        scanner.removeAttribute('src');
+        scanner.load();
+      }
+      setIsAutoEditing(false);
+    }
+  }, [duration, ensureFaceLandmarker, isAutoEditing]);
+
   /* ---------- Marcas VFX ---------- */
   const addVfxMark = useCallback(
     (x: number, y: number) => {
@@ -692,6 +1176,9 @@ export default function App() {
 
       const telekinesisSource = activeVfx === 'telekinesis' ? pendingTelekinesis : null;
       const markMotionTemplate = telekinesisSource?.motionTemplate ?? motionTemplate;
+      const faceAnchor = isFaceVfx(activeVfx)
+        ? createFaceVfxAnchor(faceLandmarksRef.current, normalizedX, normalizedY, canvas.width, canvas.height)
+        : undefined;
       const mark: VfxMark = {
         id: ++vfxIdCounter.current,
         vfx: activeVfx,
@@ -700,6 +1187,7 @@ export default function App() {
         time: video.currentTime,
         ...(activeVfx === 'muzzle' ? { weapon: activeWeapon } : {}),
         ...(markMotionTemplate ? { motionTrack: true } : {}),
+        ...(faceAnchor ? { faceAnchor } : {}),
         ...(telekinesisSource
           ? {
               telekinesis: {
@@ -713,6 +1201,13 @@ export default function App() {
       };
       setVfxMarks((prev) => [...prev, mark]);
       setSelectedVfxMarkId(mark.id);
+      if (faceAnchor) {
+        faceTrackersRef.current.set(mark.id, {
+          faceX: faceAnchor.faceX,
+          faceY: faceAnchor.faceY,
+          landmarkIndex: faceAnchor.landmarkIndex,
+        });
+      }
       if (markMotionTemplate) {
         motionTrackersRef.current.set(mark.id, {
           template: markMotionTemplate,
@@ -753,6 +1248,7 @@ export default function App() {
         setVfxMarks((prev) => prev.filter((m) => m.id !== selectedVfxMarkId));
         motionTrackersRef.current.delete(selectedVfxMarkId);
         trackedPositionsRef.current.delete(selectedVfxMarkId);
+        faceTrackersRef.current.delete(selectedVfxMarkId);
         setSelectedVfxMarkId(null);
       }
     };
@@ -766,6 +1262,7 @@ export default function App() {
     setPendingTelekinesis(null);
     motionTrackersRef.current.clear();
     trackedPositionsRef.current.clear();
+    faceTrackersRef.current.clear();
   };
 
   const canvasPoint = (clientX: number, clientY: number): { x: number; y: number } | null => {
@@ -1086,6 +1583,10 @@ export default function App() {
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <EffectsPanel
+          hasVideo={hasVideo && !!duration}
+          autoEditBusy={isAutoEditing}
+          autoEditMessage={autoEditMessage}
+          faceTrackingStatus={faceTrackingStatus}
           activeFilter={activeFilter}
           activeOverlay={activeOverlay}
           activeVfx={activeVfx}
@@ -1127,7 +1628,9 @@ export default function App() {
             setActiveVfx(id);
             setSelectedVfxMarkId(null);
             setPendingTelekinesis(null);
+            if (isFaceVfx(id)) void ensureFaceLandmarker().catch(() => {});
           }}
+          onAutoEdit={() => void handleAutoEdit()}
         />
 
         <main className="flex min-h-0 flex-1 flex-col">

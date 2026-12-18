@@ -1,10 +1,14 @@
 import { useState } from 'react';
 import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
-import { isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type VfxId, vfxColor } from '../fx/vfx';
+import { isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type VfxId, vfxColor } from '../fx/vfx';
 import type { WeaponId } from '../fx/sound';
 
 interface EffectsPanelProps {
+  hasVideo: boolean;
+  autoEditBusy: boolean;
+  autoEditMessage: string;
+  faceTrackingStatus: 'idle' | 'loading' | 'ready' | 'error';
   activeFilter: FilterId;
   activeOverlay: OverlayId;
   activeVfx: VfxId | null;
@@ -29,11 +33,16 @@ interface EffectsPanelProps {
   onChromaEyedropperClick: () => void;
   onChromaBackgroundSelect: (file: File) => void;
   onChromaBackgroundClear: () => void;
+  onAutoEdit: () => void;
 }
 
 type TabId = 'auto' | 'vfx' | 'chroma';
 
 export default function EffectsPanel({
+  hasVideo,
+  autoEditBusy,
+  autoEditMessage,
+  faceTrackingStatus,
   activeFilter,
   activeOverlay,
   activeVfx,
@@ -58,6 +67,7 @@ export default function EffectsPanel({
   onChromaEyedropperClick,
   onChromaBackgroundSelect,
   onChromaBackgroundClear,
+  onAutoEdit,
 }: EffectsPanelProps) {
   const [tab, setTab] = useState<TabId>('auto');
 
@@ -107,6 +117,21 @@ export default function EffectsPanel({
       <div className="flex-1 space-y-6 overflow-y-auto p-4">
         {tab === 'auto' && (
           <>
+            <section className="rounded-lg border border-neon-violet/40 bg-gradient-to-br from-neon-purple/15 to-neon-blue/10 p-3">
+              <button
+                type="button"
+                onClick={onAutoEdit}
+                disabled={!hasVideo || autoEditBusy}
+                className="flex w-full items-center justify-center gap-2 rounded-md bg-gradient-to-r from-neon-purple to-neon-blue px-3 py-2.5 text-sm font-semibold text-white shadow-neon-sm transition enabled:hover:shadow-neon disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Wand2 className={`h-4 w-4 ${autoEditBusy ? 'animate-pulse' : ''}`} />
+                {autoEditBusy ? 'Analizando video…' : 'Editor Automático'}
+              </button>
+              <p className="mt-2 text-[11px] leading-relaxed text-gray-400">
+                Detecta picos de acción, disparos y rostros para sincronizar efectos automáticamente.
+              </p>
+              {autoEditMessage && <p role="status" className="mt-2 text-[11px] text-cyan-200">{autoEditMessage}</p>}
+            </section>
             <section>
               <h3 className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-neon-cyan">
                 <Film className="h-3.5 w-3.5" /> Filtros rápidos
@@ -282,8 +307,15 @@ export default function EffectsPanel({
                     ? 'Haz clic en la pared o el fondo para dejar un agujero fijo con grietas durante el resto del video.'
                     : activeVfx === 'muzzle'
                       ? 'Elige un arma y haz clic en el punto exacto donde debe aparecer el fogonazo.'
+                      : isFaceVfx(activeVfx)
+                        ? 'Haz clic sobre una cara. El efecto seguirá los puntos faciales en cada fotograma y durante la exportación.'
                   : 'Elige un efecto y haz clic sobre el video (o pulsa la barra espaciadora para el centro) en el segundo exacto donde quieres que ocurra.'}
             </p>
+            {isFaceVfx(activeVfx) && faceTrackingStatus !== 'idle' && (
+              <p className={`mb-3 rounded-md px-3 py-2 text-[11px] ${faceTrackingStatus === 'error' ? 'bg-red-950/50 text-red-300' : 'bg-night-800 text-gray-400'}`}>
+                {faceTrackingStatus === 'loading' ? 'Cargando seguimiento facial…' : faceTrackingStatus === 'ready' ? 'Seguimiento facial listo.' : 'No se pudo cargar el modelo facial.'}
+              </p>
+            )}
             {activeVfx === 'muzzle' && (
               <label className="mb-3 block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
                 <span className="flex items-center gap-2">

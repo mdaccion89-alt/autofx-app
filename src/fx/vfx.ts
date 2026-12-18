@@ -8,7 +8,10 @@ export type VfxId =
   | 'aura'
   | 'telekinesis'
   | 'blood'
-  | 'bulletHole';
+  | 'bulletHole'
+  | 'zombieEyes'
+  | 'greenVeins'
+  | 'faceWound';
 
 export interface VfxDef {
   id: VfxId;
@@ -28,6 +31,12 @@ export const VFX_EFFECTS: VfxDef[] = [
   { id: 'telekinesis', label: 'Telequinesis: Atracción', hint: 'Selecciona el objeto y después su destino · 1.8 s', duration: 1.8 },
   { id: 'blood', label: 'Sangre Cinemática', hint: 'Salpicadura de 40 partículas con manchas persistentes', duration: 1.1 },
 ];
+
+VFX_EFFECTS.push(
+  { id: 'zombieEyes', label: 'Ojos de Zombie', hint: 'Iris y esclerótica verde brillante, pegados a ambos ojos', duration: Infinity },
+  { id: 'greenVeins', label: 'Venas Verdes', hint: 'Red tóxica pulsante que sigue la forma y giro del rostro', duration: Infinity },
+  { id: 'faceWound', label: 'Agujero de Bala en Rostro', hint: 'Herida oscura con sangre que gotea desde el punto facial', duration: Infinity },
+);
 
 const MOTION_TRACKABLE_VFX: VfxId[] = ['muzzle', 'teleport', 'aura', 'telekinesis'];
 
@@ -66,6 +75,25 @@ export interface VfxTelekinesis {
   sprite: HTMLCanvasElement;
 }
 
+export interface FaceLandmarkPoint {
+  x: number;
+  y: number;
+  z?: number;
+}
+
+export interface FaceVfxAnchor {
+  faceX: number;
+  faceY: number;
+  clickX: number;
+  clickY: number;
+  landmarkIndex: number;
+}
+
+export interface FaceVfxTarget {
+  landmarks: FaceLandmarkPoint[];
+  landmarkIndex: number;
+}
+
 export interface VfxMark {
   id: number;
   vfx: VfxId;
@@ -80,6 +108,95 @@ export interface VfxMark {
   motionTrack?: boolean;
   /** Datos del objeto recortado para el efecto de telequinesis. */
   telekinesis?: VfxTelekinesis;
+  /** Face mesh identity and nearest clicked landmark, in normalized coordinates. */
+  faceAnchor?: FaceVfxAnchor;
+}
+
+export function isFaceVfx(id: VfxId | null): boolean {
+  return id === 'zombieEyes' || id === 'greenVeins' || id === 'faceWound';
+}
+
+function getFaceBoundsCenter(landmarks: FaceLandmarkPoint[]): { x: number; y: number } | null {
+  if (landmarks.length === 0) return null;
+  let minX = 1;
+  let minY = 1;
+  let maxX = 0;
+  let maxY = 0;
+  for (const point of landmarks) {
+    minX = Math.min(minX, point.x);
+    minY = Math.min(minY, point.y);
+    maxX = Math.max(maxX, point.x);
+    maxY = Math.max(maxY, point.y);
+  }
+  return { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
+}
+
+/** Creates a face identity and nearest landmark for a clicked point on the video canvas. */
+export function createFaceVfxAnchor(
+  faces: FaceLandmarkPoint[][],
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): FaceVfxAnchor {
+  const clickX = x / Math.max(1, width);
+  const clickY = y / Math.max(1, height);
+  let nearestFace: FaceLandmarkPoint[] | null = null;
+  let nearestCenter = { x: clickX, y: clickY };
+  let nearestDistance = Number.POSITIVE_INFINITY;
+
+  for (const face of faces) {
+    const center = getFaceBoundsCenter(face);
+    if (!center) continue;
+    const dx = (center.x - clickX) * width;
+    const dy = (center.y - clickY) * height;
+    const distance = dx * dx + dy * dy;
+    if (distance < nearestDistance) {
+      nearestFace = face;
+      nearestCenter = center;
+      nearestDistance = distance;
+    }
+  }
+
+  let landmarkIndex = -1;
+  if (nearestFace) {
+    let closestDistance = Number.POSITIVE_INFINITY;
+    nearestFace.forEach((point, index) => {
+      const dx = (point.x - clickX) * width;
+      const dy = (point.y - clickY) * height;
+      const distance = dx * dx + dy * dy;
+      if (distance < closestDistance) {
+        closestDistance = distance;
+        landmarkIndex = index;
+      }
+    });
+  }
+
+  return { faceX: nearestCenter.x, faceY: nearestCenter.y, clickX, clickY, landmarkIndex };
+}
+
+/** Picks the current face mesh nearest to a tracker's last normalized face center. */
+export function findTrackedFace(
+  faces: FaceLandmarkPoint[][],
+  targetX: number,
+  targetY: number,
+  width: number,
+  height: number,
+): { landmarks: FaceLandmarkPoint[]; centerX: number; centerY: number } | null {
+  let best: { landmarks: FaceLandmarkPoint[]; centerX: number; centerY: number } | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const landmarks of faces) {
+    const center = getFaceBoundsCenter(landmarks);
+    if (!center) continue;
+    const dx = (center.x - targetX) * width;
+    const dy = (center.y - targetY) * height;
+    const distance = dx * dx + dy * dy;
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = { landmarks, centerX: center.x, centerY: center.y };
+    }
+  }
+  return best;
 }
 
 export function vfxLabel(id: VfxId): string {
@@ -104,6 +221,12 @@ export function vfxColor(id: VfxId): string {
       return '#991b1b';
     case 'bulletHole':
       return '#4b5563';
+    case 'zombieEyes':
+      return '#86efac';
+    case 'greenVeins':
+      return '#22c55e';
+    case 'faceWound':
+      return '#b91c1c';
   }
 }
 
@@ -310,6 +433,9 @@ export function playVfxSound(id: VfxId, weapon?: WeaponId): void {
     case 'aura':
     case 'blood':
     case 'bulletHole':
+    case 'zombieEyes':
+    case 'greenVeins':
+    case 'faceWound':
       break;
   }
 }
@@ -1047,6 +1173,219 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
   ctx.restore();
 }
 
+function facePoint(
+  landmarks: FaceLandmarkPoint[],
+  index: number,
+  width: number,
+  height: number,
+): { x: number; y: number } | null {
+  const point = landmarks[index];
+  return point ? { x: point.x * width, y: point.y * height } : null;
+}
+
+function drawZombieEye(
+  ctx: CanvasRenderingContext2D,
+  landmarks: FaceLandmarkPoint[],
+  width: number,
+  height: number,
+  indices: [number, number, number, number, number],
+): void {
+  const [outerIndex, innerIndex, topIndex, bottomIndex, irisIndex] = indices;
+  const outer = facePoint(landmarks, outerIndex, width, height);
+  const inner = facePoint(landmarks, innerIndex, width, height);
+  const top = facePoint(landmarks, topIndex, width, height);
+  const bottom = facePoint(landmarks, bottomIndex, width, height);
+  if (!outer || !inner || !top || !bottom) return;
+
+  const eyeWidth = Math.hypot(inner.x - outer.x, inner.y - outer.y);
+  const iris = facePoint(landmarks, irisIndex, width, height) ?? {
+    x: (outer.x + inner.x) / 2,
+    y: (outer.y + inner.y) / 2,
+  };
+  const irisRadius = Math.max(2.5, eyeWidth * 0.2);
+
+  ctx.save();
+  ctx.shadowColor = '#4ade80';
+  ctx.shadowBlur = Math.max(8, eyeWidth * 0.6);
+  ctx.fillStyle = 'rgba(207, 255, 208, 0.9)';
+  ctx.beginPath();
+  ctx.moveTo(outer.x, outer.y);
+  ctx.quadraticCurveTo(top.x, top.y, inner.x, inner.y);
+  ctx.quadraticCurveTo(bottom.x, bottom.y, outer.x, outer.y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.clip();
+
+  const irisGlow = ctx.createRadialGradient(iris.x, iris.y, 0, iris.x, iris.y, irisRadius * 1.8);
+  irisGlow.addColorStop(0, '#f0fff4');
+  irisGlow.addColorStop(0.22, '#bef264');
+  irisGlow.addColorStop(0.7, '#22c55e');
+  irisGlow.addColorStop(1, 'rgba(20, 83, 45, 0.15)');
+  ctx.fillStyle = irisGlow;
+  ctx.beginPath();
+  ctx.arc(iris.x, iris.y, irisRadius * 1.8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#06110b';
+  ctx.beginPath();
+  ctx.ellipse(iris.x, iris.y, irisRadius * 0.38, irisRadius * 1.05, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawZombieEyes(
+  ctx: CanvasRenderingContext2D,
+  landmarks: FaceLandmarkPoint[],
+  width: number,
+  height: number,
+): void {
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  drawZombieEye(ctx, landmarks, width, height, [33, 133, 159, 145, 468]);
+  drawZombieEye(ctx, landmarks, width, height, [362, 263, 386, 374, 473]);
+  ctx.restore();
+}
+
+function drawGreenVeins(
+  ctx: CanvasRenderingContext2D,
+  landmarks: FaceLandmarkPoint[],
+  width: number,
+  height: number,
+  elapsed: number,
+  id: number,
+): void {
+  const paths = [
+    [10, 109, 67, 103, 54, 21],
+    [10, 338, 297, 332, 284, 251],
+    [50, 101, 118, 205, 187, 123],
+    [280, 330, 347, 425, 411, 352],
+    [109, 108, 69, 104, 68],
+    [338, 337, 299, 333, 298],
+    [50, 117, 111, 116],
+    [280, 346, 340, 345],
+  ];
+  const pulse = 0.58 + (Math.sin(elapsed * 4.1 + id) + 1) * 0.2;
+  const faceWidth = Math.max(50, (Math.max(...landmarks.map((point) => point.x)) - Math.min(...landmarks.map((point) => point.x))) * width);
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = pulse;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.shadowColor = '#22ff52';
+  ctx.shadowBlur = Math.max(5, faceWidth * 0.055);
+  ctx.strokeStyle = 'rgba(47, 255, 83, 0.8)';
+  ctx.lineWidth = Math.max(1.2, faceWidth * 0.009);
+  ctx.setLineDash([faceWidth * 0.035, faceWidth * 0.018]);
+  ctx.lineDashOffset = -elapsed * faceWidth * 0.08;
+
+  for (const path of paths) {
+    const points = path.map((index) => facePoint(landmarks, index, width, height));
+    if (points.some((point) => point === null)) continue;
+    ctx.beginPath();
+    points.forEach((point, index) => {
+      if (!point) return;
+      if (index === 0) ctx.moveTo(point.x, point.y);
+      else ctx.lineTo(point.x, point.y);
+    });
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(180, 255, 140, 0.75)';
+  ctx.lineWidth = Math.max(0.65, faceWidth * 0.0035);
+  for (const [start, end] of [[67, 103], [297, 332], [118, 205], [347, 425]]) {
+    const from = facePoint(landmarks, start, width, height);
+    const to = facePoint(landmarks, end, width, height);
+    if (!from || !to) continue;
+    const branchX = from.x + (to.x - from.x) * 0.48;
+    const branchY = from.y + (to.y - from.y) * 0.48;
+    const sign = start < 200 ? -1 : 1;
+    ctx.beginPath();
+    ctx.moveTo(branchX, branchY);
+    ctx.lineTo(branchX + sign * faceWidth * 0.07, branchY + faceWidth * 0.045);
+    ctx.lineTo(branchX + sign * faceWidth * 0.12, branchY + faceWidth * 0.035);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawFaceWound(
+  ctx: CanvasRenderingContext2D,
+  point: { x: number; y: number },
+  faceWidth: number,
+  elapsed: number,
+  id: number,
+): void {
+  const radius = Math.max(3, Math.min(11, faceWidth * 0.035));
+  const throb = 0.92 + Math.sin(elapsed * 3 + id) * 0.08;
+  ctx.save();
+  ctx.translate(point.x, point.y);
+  ctx.scale(throb, 1 / throb);
+
+  const bruising = ctx.createRadialGradient(0, 0, radius * 0.35, 0, 0, radius * 2.7);
+  bruising.addColorStop(0, 'rgba(8, 3, 6, 0.98)');
+  bruising.addColorStop(0.42, 'rgba(63, 9, 20, 0.85)');
+  bruising.addColorStop(0.72, 'rgba(122, 15, 31, 0.5)');
+  bruising.addColorStop(1, 'rgba(75, 8, 20, 0)');
+  ctx.fillStyle = bruising;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, radius * 2.7, radius * 2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#120509';
+  ctx.strokeStyle = 'rgba(177, 42, 54, 0.9)';
+  ctx.lineWidth = Math.max(1, radius * 0.2);
+  ctx.beginPath();
+  ctx.ellipse(0, 0, radius * 0.9, radius * 0.7, -0.18, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(2, 2, 4, 0.95)';
+  ctx.beginPath();
+  ctx.ellipse(-radius * 0.12, -radius * 0.08, radius * 0.55, radius * 0.42, -0.18, 0, Math.PI * 2);
+  ctx.fill();
+
+  for (let drip = 0; drip < 3; drip += 1) {
+    const offset = (drip - 1) * radius * 0.38;
+    const length = radius * (1.5 + (Math.sin(elapsed * 1.7 + id + drip * 2.1) + 1) * 0.75);
+    ctx.strokeStyle = `rgba(128, 8, 28, ${0.78 - drip * 0.12})`;
+    ctx.lineWidth = Math.max(1, radius * (0.14 - drip * 0.025));
+    ctx.beginPath();
+    ctx.moveTo(offset, radius * 0.52);
+    ctx.bezierCurveTo(offset - radius * 0.16, radius + length * 0.35, offset + radius * 0.18, radius + length * 0.65, offset, radius + length);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(148, 11, 31, 0.85)';
+    ctx.beginPath();
+    ctx.arc(offset, radius + length, Math.max(1, radius * 0.12), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawFaceVfx(
+  ctx: CanvasRenderingContext2D,
+  mark: VfxMark,
+  elapsed: number,
+  width: number,
+  height: number,
+  target: FaceVfxTarget,
+): void {
+  const landmarks = target.landmarks;
+  if (landmarks.length === 0) return;
+  if (mark.vfx === 'zombieEyes') {
+    drawZombieEyes(ctx, landmarks, width, height);
+    return;
+  }
+  if (mark.vfx === 'greenVeins') {
+    drawGreenVeins(ctx, landmarks, width, height, elapsed, mark.id);
+    return;
+  }
+
+  const point = facePoint(landmarks, target.landmarkIndex, width, height);
+  if (!point) return;
+  const faceWidth = (Math.max(...landmarks.map((item) => item.x)) - Math.min(...landmarks.map((item) => item.x))) * width;
+  drawFaceWound(ctx, point, faceWidth, elapsed, mark.id);
+}
+
 /* ---------- API del motor ---------- */
 
 export interface VfxFrame {
@@ -1054,6 +1393,7 @@ export interface VfxFrame {
   width: number;
   height: number;
   marks: VfxMark[];
+  faceTargets?: ReadonlyMap<number, FaceVfxTarget>;
   videoTime: number;
   pendingTelekinesis?: VfxTelekinesisSource | null;
   selectedMarkId?: number | null;
@@ -1062,7 +1402,7 @@ export interface VfxFrame {
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection } = frame;
+  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets } = frame;
   for (const m of marks) {
     const e = videoTime - m.time;
     if (e < 0) continue;
@@ -1091,6 +1431,13 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'blood':
         drawCinematicBlood(ctx, m, e);
         break;
+      case 'zombieEyes':
+      case 'greenVeins':
+      case 'faceWound': {
+        const target = faceTargets?.get(m.id);
+        if (target) drawFaceVfx(ctx, m, e, width, height, target);
+        break;
+      }
     }
   }
 
