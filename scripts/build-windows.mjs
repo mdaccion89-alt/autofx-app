@@ -14,6 +14,7 @@ const result = spawnSync(
     "nsis",
     "portable",
     "--x64",
+    "--publish=never",
     `--config.directories.output=${releaseDir}`,
   ],
   { stdio: "inherit" },
