@@ -1,4 +1,4 @@
-import { playExplosion, playGunshot, playTelekinesis, playTeleport } from './sound';
+import { playExplosion, playGunshot, playTelekinesis, playTeleport, type WeaponId } from './sound';
 
 export type VfxId =
   | 'muzzle'
@@ -7,7 +7,8 @@ export type VfxId =
   | 'explosion'
   | 'aura'
   | 'telekinesis'
-  | 'blood';
+  | 'blood'
+  | 'bulletHole';
 
 export interface VfxDef {
   id: VfxId;
@@ -18,7 +19,8 @@ export interface VfxDef {
 }
 
 export const VFX_EFFECTS: VfxDef[] = [
-  { id: 'muzzle', label: 'Fogonazo de Disparo', hint: 'Destello, casquillos y luz cálida · 0.15 s', duration: 0.15 },
+  { id: 'muzzle', label: 'Fogonazo de Disparo', hint: 'Destello de arma, casquillos y sonido sintetizado', duration: 2.4 },
+  { id: 'bulletHole', label: 'Agujero de Bala / Bullet Hole', hint: 'Crater oscuro con grietas que permanece en el fondo', duration: Infinity },
   { id: 'teleport', label: 'Teletransportación Sci-Fi', hint: 'Vórtice, rayos y onda expansiva · 1 s', duration: 1 },
   { id: 'impact', label: 'Impacto Cinemático', hint: 'Partículas, humo y golpe de zoom · 0.6 s', duration: 0.6 },
   { id: 'explosion', label: 'Explosión de Fuego y Humo', hint: 'Bola de fuego, chispas y sacudida · 1.2 s', duration: 1.2 },
@@ -27,12 +29,34 @@ export const VFX_EFFECTS: VfxDef[] = [
   { id: 'blood', label: 'Sangre Cinemática', hint: 'Salpicadura de 40 partículas con manchas persistentes', duration: 1.1 },
 ];
 
+const MOTION_TRACKABLE_VFX: VfxId[] = ['muzzle', 'teleport', 'aura', 'telekinesis'];
+
+export function isMotionTrackableVfx(id: VfxId | null): boolean {
+  return id !== null && MOTION_TRACKABLE_VFX.includes(id);
+}
+
+export interface WeaponDef {
+  id: WeaponId;
+  label: string;
+  color: string;
+  casingCount: number;
+}
+
+export const WEAPONS: WeaponDef[] = [
+  { id: 'pistol9mm', label: 'Pistola 9mm', color: '#fbbf24', casingCount: 1 },
+  { id: 'assaultRifle', label: 'Rifle Asalto', color: '#fb923c', casingCount: 2 },
+  { id: 'shotgun', label: 'Escopeta', color: '#f97316', casingCount: 1 },
+  { id: 'sniper', label: 'Francotirador', color: '#fff7c2', casingCount: 1 },
+  { id: 'sciFiLaser', label: 'Láser Sci-Fi', color: '#22d3ee', casingCount: 1 },
+];
+
 export interface VfxTelekinesisSource {
   x: number;
   y: number;
   radius: number;
   time: number;
   sprite: HTMLCanvasElement;
+  motionTemplate?: Uint8Array;
 }
 
 export interface VfxTelekinesis {
@@ -50,6 +74,10 @@ export interface VfxMark {
   y: number;
   /** Segundo del video donde se activa. */
   time: number;
+  /** Weapon selected when this muzzle flash was placed. */
+  weapon?: WeaponId;
+  /** Track this mark's anchor against the moving video image. */
+  motionTrack?: boolean;
   /** Datos del objeto recortado para el efecto de telequinesis. */
   telekinesis?: VfxTelekinesis;
 }
@@ -74,14 +102,200 @@ export function vfxColor(id: VfxId): string {
       return '#38bdf8';
     case 'blood':
       return '#991b1b';
+    case 'bulletHole':
+      return '#4b5563';
   }
 }
 
+export interface MotionMatch {
+  x: number;
+  y: number;
+  /** Mean absolute difference per grayscale pixel (0–255). */
+  sad: number;
+}
+
+export interface ChromaKeyConfig {
+  keyColor: string;
+  similarity: number;
+  edgeSmoothness: number;
+}
+
+function hexToRgb(color: string): [number, number, number] {
+  const match = /^#?([\da-f]{6})$/i.exec(color);
+  if (!match) return [0, 255, 0];
+  const value = Number.parseInt(match[1], 16);
+  return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
+}
+
+function smoothStep(edge0: number, edge1: number, value: number): number {
+  const t = Math.max(0, Math.min(1, (value - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/** Removes pixels close to a sampled key color and softens the transition at its edge. */
+export function applyChromaKey(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  config: ChromaKeyConfig,
+): void {
+  const image = ctx.getImageData(0, 0, width, height);
+  const [keyR, keyG, keyB] = hexToRgb(config.keyColor).map((channel) => channel / 255) as [number, number, number];
+  const keyY = 0.299 * keyR + 0.587 * keyG + 0.114 * keyB;
+  const keyU = -0.147 * keyR - 0.289 * keyG + 0.436 * keyB;
+  const keyV = 0.615 * keyR - 0.515 * keyG - 0.1 * keyB;
+  const keyChroma = Math.hypot(keyU, keyV);
+  const threshold = 0.025 + (Math.max(0, Math.min(100, config.similarity)) / 100) * 0.22;
+  const feather = 0.002 + (Math.max(0, Math.min(100, config.edgeSmoothness)) / 100) * 0.12;
+
+  for (let index = 0; index < image.data.length; index += 4) {
+    const red = image.data[index] / 255;
+    const green = image.data[index + 1] / 255;
+    const blue = image.data[index + 2] / 255;
+    const y = 0.299 * red + 0.587 * green + 0.114 * blue;
+    const u = -0.147 * red - 0.289 * green + 0.436 * blue;
+    const v = 0.615 * red - 0.515 * green - 0.1 * blue;
+    const pixelChroma = Math.hypot(u, v);
+    const chromaDistance = keyChroma < 0.05
+      ? Math.hypot(red - keyR, green - keyG, blue - keyB) / Math.sqrt(3)
+      : pixelChroma < 0.035
+        ? 1
+        : Math.hypot(u / pixelChroma - keyU / keyChroma, v / pixelChroma - keyV / keyChroma) * 0.35
+          + Math.abs(pixelChroma - keyChroma) * 0.25
+          + Math.abs(y - keyY) * 0.1;
+    const retainedAlpha = smoothStep(threshold, threshold + feather, chromaDistance);
+    image.data[index + 3] = Math.round(image.data[index + 3] * retainedAlpha);
+  }
+
+  ctx.putImageData(image, 0, 0);
+}
+
+/** Samples an RGB color from the current rendered video frame. */
+export function sampleChromaColor(frame: ImageData, x: number, y: number): string | null {
+  const pixelX = Math.max(0, Math.min(frame.width - 1, Math.round(x)));
+  const pixelY = Math.max(0, Math.min(frame.height - 1, Math.round(y)));
+  const index = (pixelY * frame.width + pixelX) * 4;
+  const toHex = (value: number) => Math.round(value).toString(16).padStart(2, '0');
+  return `#${toHex(frame.data[index])}${toHex(frame.data[index + 1])}${toHex(frame.data[index + 2])}`;
+}
+
+const MOTION_PATCH_SIZE = 24;
+const MOTION_PATCH_HALF = MOTION_PATCH_SIZE / 2;
+
+/** Converts one video frame to luma for inexpensive SAD block matching. */
+export function createMotionLuma(frame: ImageData): Uint8Array {
+  const luma = new Uint8Array(frame.width * frame.height);
+  for (let pixel = 0, source = 0; pixel < luma.length; pixel += 1, source += 4) {
+    luma[pixel] = (frame.data[source] * 77 + frame.data[source + 1] * 150 + frame.data[source + 2] * 29) >> 8;
+  }
+  return luma;
+}
+
+/** Samples the 24 × 24 grayscale template centered on the user's click. */
+export function captureMotionTemplate(frame: ImageData, x: number, y: number): Uint8Array | null {
+  if (frame.width < MOTION_PATCH_SIZE || frame.height < MOTION_PATCH_SIZE) return null;
+  const template = new Uint8Array(MOTION_PATCH_SIZE * MOTION_PATCH_SIZE);
+  const centerX = Math.round(x);
+  const centerY = Math.round(y);
+
+  for (let py = 0; py < MOTION_PATCH_SIZE; py += 1) {
+    const sourceY = Math.max(0, Math.min(frame.height - 1, centerY - MOTION_PATCH_HALF + py));
+    for (let px = 0; px < MOTION_PATCH_SIZE; px += 1) {
+      const sourceX = Math.max(0, Math.min(frame.width - 1, centerX - MOTION_PATCH_HALF + px));
+      const source = (sourceY * frame.width + sourceX) * 4;
+      template[py * MOTION_PATCH_SIZE + px] =
+        (frame.data[source] * 77 + frame.data[source + 1] * 150 + frame.data[source + 2] * 29) >> 8;
+    }
+  }
+  return template;
+}
+
+/** Searches a 45 px neighborhood with coarse-to-fine sum-of-absolute-differences matching. */
+export function findMotionMatch(
+  luma: Uint8Array,
+  width: number,
+  height: number,
+  template: Uint8Array,
+  x: number,
+  y: number,
+  searchRadius = 45,
+): MotionMatch | null {
+  if (template.length !== MOTION_PATCH_SIZE * MOTION_PATCH_SIZE || width < MOTION_PATCH_SIZE || height < MOTION_PATCH_SIZE) {
+    return null;
+  }
+
+  let templateSum = 0;
+  let templateSquares = 0;
+  for (const value of template) {
+    templateSum += value;
+    templateSquares += value * value;
+  }
+  const templateVariance = templateSquares / template.length - (templateSum / template.length) ** 2;
+  if (templateVariance < 100) return null;
+
+  const originX = Math.round(x);
+  const originY = Math.round(y);
+  const minX = Math.max(0, originX - searchRadius);
+  const maxX = Math.min(width - 1, originX + searchRadius);
+  const minY = Math.max(0, originY - searchRadius);
+  const maxY = Math.min(height - 1, originY + searchRadius);
+  let bestX = originX;
+  let bestY = originY;
+  let bestSad = Number.POSITIVE_INFINITY;
+
+  const scoreAt = (candidateX: number, candidateY: number): number => {
+    const dx = candidateX - originX;
+    const dy = candidateY - originY;
+    if (dx * dx + dy * dy > searchRadius * searchRadius) return Number.POSITIVE_INFINITY;
+    let sad = 0;
+    for (let py = 0; py < MOTION_PATCH_SIZE; py += 1) {
+      const sourceY = Math.max(0, Math.min(height - 1, candidateY - MOTION_PATCH_HALF + py));
+      const sourceRow = sourceY * width;
+      const templateRow = py * MOTION_PATCH_SIZE;
+      for (let px = 0; px < MOTION_PATCH_SIZE; px += 1) {
+        const sourceX = Math.max(0, Math.min(width - 1, candidateX - MOTION_PATCH_HALF + px));
+        sad += Math.abs(luma[sourceRow + sourceX] - template[templateRow + px]);
+        if (sad >= bestSad) return sad;
+      }
+    }
+    return sad;
+  };
+
+  const coarseStep = 3;
+  for (let candidateY = minY; candidateY <= maxY; candidateY += coarseStep) {
+    for (let candidateX = minX; candidateX <= maxX; candidateX += coarseStep) {
+      const sad = scoreAt(candidateX, candidateY);
+      if (sad < bestSad) {
+        bestSad = sad;
+        bestX = candidateX;
+        bestY = candidateY;
+      }
+    }
+  }
+
+  const coarseX = bestX;
+  const coarseY = bestY;
+  for (let candidateY = Math.max(minY, coarseY - coarseStep); candidateY <= Math.min(maxY, coarseY + coarseStep); candidateY += 1) {
+    for (let candidateX = Math.max(minX, coarseX - coarseStep); candidateX <= Math.min(maxX, coarseX + coarseStep); candidateX += 1) {
+      const sad = scoreAt(candidateX, candidateY);
+      if (sad < bestSad) {
+        bestSad = sad;
+        bestX = candidateX;
+        bestY = candidateY;
+      }
+    }
+  }
+
+  return Number.isFinite(bestSad)
+    ? { x: bestX, y: bestY, sad: bestSad / (MOTION_PATCH_SIZE * MOTION_PATCH_SIZE) }
+    : null;
+}
+
 /** Plays the synthesized sound associated with a VFX mark, when one is defined. */
-export function playVfxSound(id: VfxId): void {
+export function playVfxSound(id: VfxId, weapon?: WeaponId): void {
   switch (id) {
     case 'muzzle':
-      playGunshot();
+      playGunshot(weapon ?? 'pistol9mm');
       break;
     case 'explosion':
       playExplosion();
@@ -95,6 +309,7 @@ export function playVfxSound(id: VfxId): void {
     case 'impact':
     case 'aura':
     case 'blood':
+    case 'bulletHole':
       break;
   }
 }
@@ -138,73 +353,280 @@ function boltPath(
 
 /* ---------- Efectos individuales ---------- */
 
-function drawMuzzle(
+function drawBurstStar(
   ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  e: number,
-  w: number,
-  h: number,
+  points: number,
+  outerX: number,
+  outerY: number,
+  innerX: number,
+  innerY: number,
 ): void {
-  const fade = 1 - e / 0.15;
+  ctx.beginPath();
+  for (let i = 0; i < points * 2; i += 1) {
+    const angle = (i / (points * 2)) * Math.PI * 2 - Math.PI / 2;
+    const outer = i % 2 === 0;
+    const px = Math.cos(angle) * (outer ? outerX : innerX);
+    const py = Math.sin(angle) * (outer ? outerY : innerY);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+  const flashDuration = 0.17;
+  if (elapsed >= flashDuration) return;
+
+  const fade = 1 - elapsed / flashDuration;
+  const weapon = mark.weapon ?? 'pistol9mm';
+  const palette = weapon === 'sciFiLaser'
+    ? ['#c7ffff', '#22d3ee', '#7c3aed']
+    : weapon === 'sniper'
+      ? ['#ffffff', '#fff7c2', '#f59e0b']
+      : weapon === 'shotgun'
+        ? ['#fff8db', '#fb923c', '#dc2626']
+        : weapon === 'assaultRifle'
+          ? ['#fff6cf', '#fb923c', '#c2410c']
+          : ['#fffde7', '#fbbf24', '#ea580c'];
 
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
-  ctx.translate(x, y);
-  // Lenguas de fuego del fogonazo
-  for (let i = 0; i < 6; i++) {
-    const a = (i / 6) * Math.PI * 2 + 0.3 + e * 4;
-    const len = 26 + rnd(i * 7) * 32;
-    const wdt = 7 + 10 * fade;
-    const g = ctx.createLinearGradient(0, 0, Math.cos(a) * len, Math.sin(a) * len);
-    g.addColorStop(0, `rgba(255,250,220,${0.95 * fade})`);
-    g.addColorStop(0.5, `rgba(255,180,60,${0.8 * fade})`);
-    g.addColorStop(1, 'rgba(255,90,20,0)');
-    ctx.fillStyle = g;
+  ctx.translate(mark.x, mark.y);
+  ctx.rotate((rnd(mark.id * 3.1) - 0.5) * 0.6);
+
+  if (weapon === 'sniper') {
+    const beam = 58 + 20 * fade;
+    const gradient = ctx.createLinearGradient(-beam, 0, beam, 0);
+    gradient.addColorStop(0, 'rgba(255,247,194,0)');
+    gradient.addColorStop(0.48, `rgba(255,255,235,${0.85 * fade})`);
+    gradient.addColorStop(0.5, `rgba(255,255,255,${fade})`);
+    gradient.addColorStop(0.52, `rgba(255,247,194,${0.85 * fade})`);
+    gradient.addColorStop(1, 'rgba(255,247,194,0)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(-beam, -3 - 2 * fade, beam * 2, 6 + 4 * fade);
+    ctx.fillStyle = `rgba(255,255,255,${fade})`;
+    drawBurstStar(ctx, 4, 19, 19, 4, 4);
+  } else if (weapon === 'shotgun') {
+    const puffRadius = 32 + 15 * fade;
+    const cloud = ctx.createRadialGradient(0, 0, 1, 0, 0, puffRadius);
+    cloud.addColorStop(0, `rgba(255,255,235,${0.94 * fade})`);
+    cloud.addColorStop(0.46, `rgba(255,188,72,${0.75 * fade})`);
+    cloud.addColorStop(1, 'rgba(255,100,20,0)');
+    ctx.fillStyle = cloud;
     ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(Math.cos(a) * len - Math.sin(a) * wdt, Math.sin(a) * len + Math.cos(a) * wdt);
-    ctx.lineTo(Math.cos(a) * len + Math.sin(a) * wdt, Math.sin(a) * len - Math.cos(a) * wdt);
-    ctx.closePath();
+    ctx.ellipse(0, 0, puffRadius * 1.3, puffRadius * 0.84, 0, 0, Math.PI * 2);
     ctx.fill();
+    for (let i = 0; i < 7; i += 1) {
+      const angle = i * (Math.PI * 2 / 7) + rnd(mark.id + i) * 0.3;
+      const distance = 22 + rnd(mark.id * 5 + i) * 20;
+      ctx.fillStyle = `rgba(255,${155 + Math.round(rnd(i * 9) * 85)},70,${0.72 * fade})`;
+      ctx.beginPath();
+      ctx.arc(Math.cos(angle) * distance, Math.sin(angle) * distance, 3 + rnd(i + 2) * 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (weapon === 'sciFiLaser') {
+    ctx.strokeStyle = `rgba(34,211,238,${0.95 * fade})`;
+    ctx.lineWidth = 5 + 5 * fade;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 30 + 18 * fade, 10 + 8 * fade, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    const beam = ctx.createLinearGradient(-64, 0, 64, 0);
+    beam.addColorStop(0, 'rgba(34,211,238,0)');
+    beam.addColorStop(0.5, `rgba(220,255,255,${fade})`);
+    beam.addColorStop(1, 'rgba(124,58,237,0)');
+    ctx.fillStyle = beam;
+    ctx.fillRect(-64, -4 - 3 * fade, 128, 8 + 6 * fade);
+    ctx.fillStyle = `rgba(199,255,255,${fade})`;
+    drawBurstStar(ctx, 6, 29, 18, 10, 6);
+  } else {
+    const isRifle = weapon === 'assaultRifle';
+    const points = isRifle ? 12 : 8;
+    const outerX = isRifle ? 62 : 39;
+    const outerY = isRifle ? 43 : 34;
+    const innerX = isRifle ? 24 : 11;
+    const innerY = isRifle ? 18 : 9;
+    ctx.scale(1, isRifle ? 0.78 : 1);
+    ctx.fillStyle = palette[1];
+    drawBurstStar(ctx, points, outerX, outerY, innerX, innerY);
+    ctx.fillStyle = palette[0];
+    drawBurstStar(ctx, isRifle ? 8 : 5, outerX * 0.55, outerY * 0.55, innerX * 0.55, innerY * 0.55);
+    if (isRifle) {
+      ctx.strokeStyle = `rgba(255,120,35,${0.86 * fade})`;
+      ctx.lineWidth = 4 + 3 * fade;
+      ctx.beginPath();
+      ctx.moveTo(-74, 0);
+      ctx.lineTo(46, 0);
+      ctx.stroke();
+    }
   }
-  // Núcleo incandescente
-  const cr = 30 + 26 * fade;
-  const core = ctx.createRadialGradient(0, 0, 0, 0, 0, cr);
-  core.addColorStop(0, `rgba(255,255,240,${fade})`);
-  core.addColorStop(0.4, `rgba(255,200,80,${0.8 * fade})`);
-  core.addColorStop(1, 'rgba(255,120,30,0)');
+
+  const coreRadius = weapon === 'shotgun' ? 21 : 16;
+  const core = ctx.createRadialGradient(0, 0, 0, 0, 0, coreRadius);
+  core.addColorStop(0, `rgba(255,255,255,${0.95 * fade})`);
+  core.addColorStop(0.55, `${palette[0]}cc`);
+  core.addColorStop(1, `${palette[1]}00`);
   ctx.fillStyle = core;
   ctx.beginPath();
-  ctx.arc(0, 0, cr, 0, Math.PI * 2);
+  ctx.arc(0, 0, coreRadius, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 
-  // 2 casquillos dorados girando con gravedad
-  for (let i = 0; i < 2; i++) {
-    const dir = i === 0 ? 1 : -1;
-    const vx = dir * (90 + rnd(i * 13) * 50);
-    const vy = -230 - rnd(i * 29) * 60;
-    const cx = x + vx * e;
-    const cy = y + vy * e + 0.5 * 1900 * e * e;
+  if (weapon !== 'sciFiLaser') {
     ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(dir * e * 16);
-    ctx.fillStyle = `rgba(224,179,80,${fade})`;
-    ctx.fillRect(-3, -5, 6, 10);
-    ctx.fillStyle = `rgba(255,230,150,${0.7 * fade})`;
-    ctx.fillRect(-3, -5, 6, 3);
+    ctx.globalCompositeOperation = 'screen';
+    const glow = ctx.createRadialGradient(mark.x, mark.y, 0, mark.x, mark.y, Math.max(width, height) * 0.42);
+    const [r, g, b] = weapon === 'sniper' ? [255, 245, 190] : [255, 150, 45];
+    glow.addColorStop(0, `rgba(${r},${g},${b},${0.28 * fade})`);
+    glow.addColorStop(1, 'rgba(255,150,45,0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, width, height);
     ctx.restore();
   }
+}
 
-  // Resplandor cálido sobre todo el cuadro (luz del fuego en el rostro)
+function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, height: number): void {
+  const weapon = mark.weapon ?? 'pistol9mm';
+  const count = WEAPONS.find((item) => item.id === weapon)?.casingCount ?? 1;
+  const gravity = 1050;
+  const groundY = height - 3;
+
+  for (let i = 0; i < count; i += 1) {
+    const seed = mark.id * 31 + i * 13;
+    const direction = i % 2 === 0 ? 1 : -1;
+    const initialX = mark.x + (rnd(seed) - 0.5) * 8;
+    const initialY = mark.y + (rnd(seed + 1) - 0.5) * 8;
+    const velocityX = direction * (105 + rnd(seed + 2) * 115);
+    const velocityY = -270 - rnd(seed + 3) * 140;
+    const impactTime = Math.max(0, (-velocityY + Math.sqrt(velocityY * velocityY + 2 * gravity * (groundY - initialY))) / gravity);
+    const impactVelocity = velocityY + gravity * impactTime;
+    const reboundVelocity = -impactVelocity * 0.34;
+    const reboundDuration = (-2 * reboundVelocity) / gravity;
+
+    let x: number;
+    let y: number;
+    let rotation: number;
+    if (elapsed <= impactTime) {
+      x = initialX + velocityX * elapsed;
+      y = initialY + velocityY * elapsed + 0.5 * gravity * elapsed * elapsed;
+      rotation = elapsed * direction * (18 + rnd(seed + 4) * 12);
+    } else {
+      const afterImpact = elapsed - impactTime;
+      const bounceTime = Math.min(afterImpact, reboundDuration);
+      x = initialX + velocityX * impactTime + velocityX * 0.62 * bounceTime;
+      if (afterImpact <= reboundDuration) {
+        y = groundY + reboundVelocity * afterImpact + 0.5 * gravity * afterImpact * afterImpact;
+      } else {
+        const fallingTime = afterImpact - reboundDuration;
+        y = groundY + 0.5 * gravity * fallingTime * fallingTime;
+      }
+      rotation = impactTime * direction * 22 + afterImpact * direction * (28 + rnd(seed + 4) * 18);
+    }
+
+    if (elapsed > 2.4 || x < -16 || x > ctx.canvas.width + 16 || y < -16 || y > height + 12) continue;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rotation);
+    const length = 12 + rnd(seed + 5) * 3;
+    ctx.fillStyle = '#a66e16';
+    ctx.beginPath();
+    ctx.roundRect(-2.8, -length / 2, 5.6, length, 2.2);
+    ctx.fill();
+    ctx.fillStyle = '#f4ca70';
+    ctx.fillRect(-1.4, -length / 2 + 1, 1.35, length - 2);
+    ctx.fillStyle = '#d9a742';
+    ctx.fillRect(-3.2, -length / 2, 6.4, 2.4);
+    ctx.restore();
+  }
+}
+
+function drawMuzzle(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+  drawMuzzleFlash(ctx, mark, elapsed, width, height);
+  drawShellCasings(ctx, mark, elapsed, height);
+}
+
+function drawBulletHole(ctx: CanvasRenderingContext2D, mark: VfxMark): void {
+  const seed = mark.id * 19;
+  const radius = 7 + rnd(seed) * 2.5;
   ctx.save();
-  ctx.globalCompositeOperation = 'screen';
-  const glow = ctx.createRadialGradient(x, y, 0, x, y, Math.max(w, h) * 0.95);
-  glow.addColorStop(0, `rgba(255,170,60,${0.5 * fade})`);
-  glow.addColorStop(1, 'rgba(255,140,40,0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, w, h);
+  ctx.translate(mark.x, mark.y);
+  ctx.rotate(rnd(seed + 1) * Math.PI * 2);
+
+  const soot = ctx.createRadialGradient(0, 0, radius * 0.45, 0, 0, radius * 2.8);
+  soot.addColorStop(0, 'rgba(5, 6, 8, 0.76)');
+  soot.addColorStop(0.45, 'rgba(12, 13, 15, 0.42)');
+  soot.addColorStop(1, 'rgba(10, 10, 12, 0)');
+  ctx.fillStyle = soot;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius * 2.8, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(38, 39, 41, 0.96)';
+  ctx.strokeStyle = 'rgba(135, 132, 123, 0.8)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  for (let i = 0; i < 16; i += 1) {
+    const angle = (i / 16) * Math.PI * 2;
+    const edge = radius * (0.84 + rnd(seed + i * 2) * 0.32);
+    const px = Math.cos(angle) * edge;
+    const py = Math.sin(angle) * edge * (0.8 + rnd(seed + i * 3) * 0.25);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  const crater = ctx.createRadialGradient(-2, -2, 0.5, 0, 0, radius * 0.95);
+  crater.addColorStop(0, '#020304');
+  crater.addColorStop(0.62, '#08090b');
+  crater.addColorStop(0.88, '#242426');
+  crater.addColorStop(1, '#090a0c');
+  ctx.fillStyle = crater;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, radius * 0.92, radius * 0.76, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (let i = 0; i < 9; i += 1) {
+    const angle = (i / 9) * Math.PI * 2 + (rnd(seed + i * 5) - 0.5) * 0.42;
+    const length = radius * (1.3 + rnd(seed + i * 7) * 1.4);
+    const kink = radius * (0.22 + rnd(seed + i * 11) * 0.28);
+    const side = rnd(seed + i * 13) > 0.5 ? 1 : -1;
+    const endX = Math.cos(angle) * length;
+    const endY = Math.sin(angle) * length;
+    ctx.strokeStyle = 'rgba(4, 5, 6, 0.96)';
+    ctx.lineWidth = 1.1 + rnd(seed + i * 17) * 1.1;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(angle) * radius * 0.72, Math.sin(angle) * radius * 0.72);
+    ctx.lineTo(Math.cos(angle) * (radius + kink) - Math.sin(angle) * kink * side, Math.sin(angle) * (radius + kink) + Math.cos(angle) * kink * side);
+    ctx.lineTo(endX, endY);
+    ctx.stroke();
+
+    if (i % 2 === 0) {
+      ctx.strokeStyle = 'rgba(132, 128, 118, 0.58)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(angle) * radius * 0.8, Math.sin(angle) * radius * 0.8);
+      ctx.lineTo(Math.cos(angle) * (radius + kink) - Math.sin(angle) * kink * side, Math.sin(angle) * (radius + kink) + Math.cos(angle) * kink * side);
+      ctx.stroke();
+    }
+  }
+
+  for (let i = 0; i < 5; i += 1) {
+    const angle = rnd(seed + 100 + i) * Math.PI * 2;
+    const distance = radius * (1.05 + rnd(seed + 110 + i) * 1.25);
+    const chipSize = 0.8 + rnd(seed + 120 + i) * 1.4;
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(12, 13, 15, 0.9)' : 'rgba(185, 178, 161, 0.72)';
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(angle) * distance, Math.sin(angle) * distance);
+    ctx.lineTo(Math.cos(angle + 0.6) * (distance + chipSize), Math.sin(angle + 0.6) * (distance + chipSize));
+    ctx.lineTo(Math.cos(angle - 0.45) * (distance + chipSize * 0.5), Math.sin(angle - 0.45) * (distance + chipSize * 0.5));
+    ctx.closePath();
+    ctx.fill();
+  }
+
   ctx.restore();
 }
 
@@ -634,17 +1056,22 @@ export interface VfxFrame {
   marks: VfxMark[];
   videoTime: number;
   pendingTelekinesis?: VfxTelekinesisSource | null;
+  selectedMarkId?: number | null;
+  showSelection?: boolean;
 }
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx, width, height, marks, videoTime, pendingTelekinesis } = frame;
+  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection } = frame;
   for (const m of marks) {
     const e = videoTime - m.time;
     if (e < 0) continue;
     switch (m.vfx) {
       case 'muzzle':
-        if (e <= 0.15) drawMuzzle(ctx, m.x, m.y, e, width, height);
+        if (e <= 2.4) drawMuzzle(ctx, m, e, width, height);
+        break;
+      case 'bulletHole':
+        drawBulletHole(ctx, m);
         break;
       case 'teleport':
         if (e <= 1) drawTeleport(ctx, m.x, m.y, e, width, height);
@@ -669,6 +1096,27 @@ export function drawVfxMarks(frame: VfxFrame): void {
 
   if (pendingTelekinesis && videoTime >= pendingTelekinesis.time) {
     fillTelekinesisHole(ctx, pendingTelekinesis.x, pendingTelekinesis.y, pendingTelekinesis.radius);
+  }
+
+  if (showSelection && selectedMarkId !== null && selectedMarkId !== undefined) {
+    const selected = marks.find((mark) => mark.id === selectedMarkId);
+    if (selected) {
+      ctx.save();
+      ctx.strokeStyle = '#67e8f9';
+      ctx.fillStyle = 'rgba(8, 145, 178, 0.2)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(selected.x, selected.y, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(selected.x - 18, selected.y);
+      ctx.lineTo(selected.x + 18, selected.y);
+      ctx.moveTo(selected.x, selected.y - 18);
+      ctx.lineTo(selected.x, selected.y + 18);
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 }
 

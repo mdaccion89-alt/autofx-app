@@ -1,10 +1,14 @@
 import { Clapperboard, Upload, Download, Loader2 } from 'lucide-react';
 
+export type ExportResolution = '720p' | '1080p' | '4k';
+
 interface HeaderProps {
   onUploadClick: () => void;
   onExportClick: () => void;
   hasVideo: boolean;
   isExporting: boolean;
+  exportResolution: ExportResolution;
+  onExportResolutionChange: (resolution: ExportResolution) => void;
 }
 
 export default function Header({
@@ -12,6 +16,8 @@ export default function Header({
   onExportClick,
   hasVideo,
   isExporting,
+  exportResolution,
+  onExportResolutionChange,
 }: HeaderProps) {
   return (
     <header className="flex items-center justify-between gap-4 border-b border-night-700 bg-night-900/80 px-4 py-3 backdrop-blur-md md:px-6">
@@ -35,6 +41,17 @@ export default function Header({
           <Upload className="h-4 w-4" />
           <span className="hidden sm:inline">Subir video</span>
         </button>
+        <select
+          value={exportResolution}
+          onChange={(event) => onExportResolutionChange(event.target.value as ExportResolution)}
+          disabled={isExporting}
+          aria-label="Resolución de exportación"
+          className="max-w-32 rounded-lg border border-night-600 bg-night-800 px-2 py-2 text-xs text-gray-200 outline-none focus:border-neon-blue disabled:opacity-50 sm:max-w-none sm:px-3 sm:text-sm"
+        >
+          <option value="720p">720p HD</option>
+          <option value="1080p">1080p Full HD</option>
+          <option value="4k">4K Ultra HD</option>
+        </select>
         <button
           onClick={onExportClick}
           disabled={!hasVideo || isExporting}

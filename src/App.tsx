@@ -1,30 +1,129 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import Header from './components/Header';
+import Header, { type ExportResolution } from './components/Header';
 import EffectsPanel from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
-import Timeline from './components/Timeline';
+import Timeline, { type TimelineAudioTrack, type VideoSegment } from './components/Timeline';
 import UploadZone from './components/UploadZone';
 import { createFxLayers, resizeFxLayers, applyFilter, drawOverlay, computeCameraTransform } from './fx/engine';
 import type { FilterId, OverlayId } from './fx/definitions';
 import {
+  captureMotionTemplate,
   captureTelekinesisPatch,
+  applyChromaKey,
+  createMotionLuma,
   drawVfxMarks,
+  findMotionMatch,
   getVfxCamera,
+  isMotionTrackableVfx,
   playVfxSound,
+  sampleChromaColor,
+  type ChromaKeyConfig,
   type VfxId,
   type VfxMark,
   type VfxTelekinesisSource,
 } from './fx/vfx';
-import { createSoundRecordingDestination, releaseSoundRecordingDestination } from './fx/sound';
+import {
+  connectMediaElementAudio,
+  createSoundRecordingDestination,
+  disconnectMediaElementAudio,
+  releaseSoundRecordingDestination,
+  resumeSoundAudioContext,
+  setMediaElementAudioVolume,
+} from './fx/sound';
+import type { WeaponId } from './fx/sound';
 import { extensionFor, pickVideoMimeType } from './utils/media';
 
 const MAX_SHAKE_PX = 9;
+
+const EXPORT_FORMATS: Record<ExportResolution, { width: number; height: number; bitrate: number }> = {
+  '720p': { width: 1280, height: 720, bitrate: 8_000_000 },
+  '1080p': { width: 1920, height: 1080, bitrate: 14_000_000 },
+  '4k': { width: 3840, height: 2160, bitrate: 32_000_000 },
+};
+
+interface ExportState {
+  recorder: MediaRecorder;
+  chunks: Blob[];
+  stream: MediaStream;
+  audioDestination: MediaStreamAudioDestinationNode | null;
+  canvas: HTMLCanvasElement;
+}
+
+interface MotionTrackerState {
+  template: Uint8Array;
+  x: number;
+  y: number;
+  lastVideoTime: number;
+}
+
+interface DraggingMark {
+  id: number;
+  pointerId: number;
+  pointerStartX: number;
+  pointerStartY: number;
+  markStartX: number;
+  markStartY: number;
+}
+
+function getEditElapsed(sourceTime: number, segments: VideoSegment[]): number {
+  let elapsed = 0;
+  for (const segment of segments) {
+    if (sourceTime >= segment.end) {
+      elapsed += segment.end - segment.start;
+      continue;
+    }
+    if (sourceTime >= segment.start) return elapsed + sourceTime - segment.start;
+    return elapsed;
+  }
+  return elapsed;
+}
+
+function drawExportFrame(source: HTMLCanvasElement, target: HTMLCanvasElement): void {
+  const context = target.getContext('2d');
+  if (!context || source.width <= 0 || source.height <= 0) return;
+  const scale = Math.min(target.width / source.width, target.height / source.height);
+  const width = source.width * scale;
+  const height = source.height * scale;
+  context.fillStyle = '#000000';
+  context.fillRect(0, 0, target.width, target.height);
+  context.drawImage(source, (target.width - width) / 2, (target.height - height) / 2, width, height);
+}
+
+function drawCoverBackground(
+  ctx: CanvasRenderingContext2D,
+  media: HTMLImageElement | HTMLVideoElement,
+  width: number,
+  height: number,
+): void {
+  let sourceWidth: number;
+  let sourceHeight: number;
+  if ('videoWidth' in media) {
+    if (media.readyState < 2) return;
+    sourceWidth = media.videoWidth;
+    sourceHeight = media.videoHeight;
+  } else {
+    if (!media.complete) return;
+    sourceWidth = media.naturalWidth;
+    sourceHeight = media.naturalHeight;
+  }
+  if (!sourceWidth || !sourceHeight) return;
+
+  const scale = Math.max(width / sourceWidth, height / sourceHeight);
+  const drawWidth = sourceWidth * scale;
+  const drawHeight = sourceHeight * scale;
+  ctx.drawImage(media, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight);
+}
 
 export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const layersRef = useRef(createFxLayers(1280, 720));
+  const chromaForegroundCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const chromaBackgroundMediaRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
+  const chromaBackgroundUrlRef = useRef<string | null>(null);
+  const audioElementRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
   const rafRef = useRef<number>(0);
   const startTimeRef = useRef<number>(0);
   const exportStateRef = useRef<{
@@ -32,6 +131,7 @@ export default function App() {
     chunks: Blob[];
     stream: MediaStream;
     audioDestination: MediaStreamAudioDestinationNode | null;
+    canvas: HTMLCanvasElement;
   } | null>(null);
 
   const [hasVideo, setHasVideo] = useState(false);
@@ -43,12 +143,30 @@ export default function App() {
   const [activeOverlay, setActiveOverlay] = useState<OverlayId>('none');
   const [shakeIntensity, setShakeIntensity] = useState(MAX_SHAKE_PX);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportResolution, setExportResolution] = useState<ExportResolution>('1080p');
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeVfx, setActiveVfx] = useState<VfxId | null>(null);
+  const [activeWeapon, setActiveWeapon] = useState<WeaponId>('pistol9mm');
+  const [motionTrackEnabled, setMotionTrackEnabled] = useState(false);
+  const [chromaEnabled, setChromaEnabled] = useState(false);
+  const [chromaKeyColor, setChromaKeyColor] = useState('#00ff00');
+  const [chromaPreset, setChromaPreset] = useState<'green' | 'blue' | 'custom'>('green');
+  const [chromaSimilarity, setChromaSimilarity] = useState(40);
+  const [chromaEdgeSmoothness, setChromaEdgeSmoothness] = useState(18);
+  const [chromaEyedropperActive, setChromaEyedropperActive] = useState(false);
+  const [chromaBackgroundName, setChromaBackgroundName] = useState('');
   const [vfxMarks, setVfxMarks] = useState<VfxMark[]>([]);
+  const [segments, setSegments] = useState<VideoSegment[]>([]);
+  const [selectedSegmentId, setSelectedSegmentId] = useState<number | null>(null);
+  const [audioTrack, setAudioTrack] = useState<TimelineAudioTrack | null>(null);
   const [selectedVfxMarkId, setSelectedVfxMarkId] = useState<number | null>(null);
   const [pendingTelekinesis, setPendingTelekinesis] = useState<VfxTelekinesisSource | null>(null);
   const vfxIdCounter = useRef(0);
+  const segmentIdCounter = useRef(0);
+  const segmentsRef = useRef(segments);
+  segmentsRef.current = segments;
+  const audioTrackRef = useRef(audioTrack);
+  audioTrackRef.current = audioTrack;
 
   // Estado en refs para el loop de animación sin reiniciarlo
   const filterRef = useRef(activeFilter);
@@ -61,8 +179,53 @@ export default function App() {
   marksRef.current = vfxMarks;
   const pendingTelekinesisRef = useRef(pendingTelekinesis);
   pendingTelekinesisRef.current = pendingTelekinesis;
+  const motionTrackEnabledRef = useRef(motionTrackEnabled);
+  motionTrackEnabledRef.current = motionTrackEnabled;
+  const chromaEnabledRef = useRef(chromaEnabled);
+  chromaEnabledRef.current = chromaEnabled;
+  const chromaEyedropperActiveRef = useRef(chromaEyedropperActive);
+  chromaEyedropperActiveRef.current = chromaEyedropperActive;
+  const chromaConfigRef = useRef<ChromaKeyConfig>({
+    keyColor: chromaKeyColor,
+    similarity: chromaSimilarity,
+    edgeSmoothness: chromaEdgeSmoothness,
+  });
+  chromaConfigRef.current = {
+    keyColor: chromaKeyColor,
+    similarity: chromaSimilarity,
+    edgeSmoothness: chromaEdgeSmoothness,
+  };
+  const latestPreKeyFrameRef = useRef<{ image: ImageData; time: number } | null>(null);
+  const selectedVfxMarkIdRef = useRef(selectedVfxMarkId);
+  selectedVfxMarkIdRef.current = selectedVfxMarkId;
+  const isExportingRef = useRef(isExporting);
+  isExportingRef.current = isExporting;
+  const latestTrackingFrameRef = useRef<{ image: ImageData; time: number } | null>(null);
+  const recalibrateTrackersRef = useRef(false);
+  const motionTrackersRef = useRef(new Map<number, MotionTrackerState>());
+  const trackedPositionsRef = useRef(new Map<number, { x: number; y: number }>());
+  const draggingMarkRef = useRef<DraggingMark | null>(null);
+  const suppressCanvasClickRef = useRef(false);
   const lastSoundTimeRef = useRef<number | null>(null);
   const soundedMarkIdsRef = useRef(new Set<number>());
+
+  useEffect(() => () => {
+    const media = chromaBackgroundMediaRef.current;
+    if (media && 'pause' in media) {
+      media.pause();
+      media.removeAttribute('src');
+      media.load();
+    }
+    if (chromaBackgroundUrlRef.current) URL.revokeObjectURL(chromaBackgroundUrlRef.current);
+    const audio = audioElementRef.current;
+    if (audio) {
+      audio.pause();
+      disconnectMediaElementAudio(audio);
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+  }, []);
 
   /* ---------- Render loop sobre canvas ---------- */
   useEffect(() => {
@@ -84,10 +247,52 @@ export default function App() {
       const w = canvas.width;
       const h = canvas.height;
 
-      const time = video.currentTime;
+      let time = video.currentTime;
+      const activeSegments = segmentsRef.current;
+      if (!video.paused && activeSegments.length > 0) {
+        const inSegment = activeSegments.find((segment) => time >= segment.start && time < segment.end);
+        if (!inSegment) {
+          const nextSegment = activeSegments.find((segment) => segment.start > time);
+          if (nextSegment) {
+            video.currentTime = nextSegment.start;
+            time = nextSegment.start;
+          } else {
+            video.currentTime = activeSegments[activeSegments.length - 1].end;
+            video.pause();
+            return;
+          }
+        }
+      }
+      const editTime = getEditElapsed(time, activeSegments);
+      const currentAudioTrack = audioTrackRef.current;
+      const audioElement = audioElementRef.current;
+      if (audioElement && currentAudioTrack) {
+        const audioTime = editTime - currentAudioTrack.startOffset;
+        if (video.paused || audioTime < 0 || audioTime >= currentAudioTrack.duration) {
+          if (!audioElement.paused) audioElement.pause();
+        } else {
+          if (Math.abs(audioElement.currentTime - audioTime) > 0.18) audioElement.currentTime = audioTime;
+          if (audioElement.paused) void audioElement.play().catch(() => {});
+        }
+      }
       const previousSoundTime = lastSoundTimeRef.current;
       const rewound = previousSoundTime !== null && time < previousSoundTime - 0.05;
-      if (rewound) soundedMarkIdsRef.current.clear();
+      if (previousSoundTime !== null && time > previousSoundTime + 0.2) {
+        recalibrateTrackersRef.current = true;
+      }
+      if (rewound) {
+        soundedMarkIdsRef.current.clear();
+        for (const mark of marksRef.current) {
+          const tracker = motionTrackersRef.current.get(mark.id);
+          if (!tracker) continue;
+          tracker.lastVideoTime = time;
+          if (time < mark.time) {
+            tracker.x = mark.x;
+            tracker.y = mark.y;
+            trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
+          }
+        }
+      }
 
       if (!video.paused) {
         const crossingStart = rewound
@@ -96,42 +301,157 @@ export default function App() {
         for (const mark of marksRef.current) {
           if (
             !soundedMarkIdsRef.current.has(mark.id) &&
+            activeSegments.some((segment) => mark.time >= segment.start && mark.time < segment.end) &&
             mark.time >= crossingStart &&
             mark.time <= time
           ) {
-            playVfxSound(mark.vfx);
+            playVfxSound(mark.vfx, mark.weapon);
             soundedMarkIdsRef.current.add(mark.id);
           }
         }
       }
       lastSoundTimeRef.current = time;
 
+      const frameMarks = marksRef.current.map((mark) => {
+        const position = trackedPositionsRef.current.get(mark.id);
+        if (!position) return mark;
+        const deltaX = position.x - mark.x;
+        const deltaY = position.y - mark.y;
+        return {
+          ...mark,
+          x: position.x,
+          y: position.y,
+          ...(mark.telekinesis
+            ? {
+                telekinesis: {
+                  ...mark.telekinesis,
+                  targetX: mark.telekinesis.targetX + deltaX,
+                  targetY: mark.telekinesis.targetY + deltaY,
+                },
+              }
+            : {}),
+        };
+      });
+
       const cam = computeCameraTransform(overlayRef.current, time, shakeRef.current);
-      const vfxCam = getVfxCamera(marksRef.current, time);
+      const vfxCam = getVfxCamera(frameMarks, time);
 
-      ctx.save();
-      ctx.clearRect(0, 0, w, h);
-      ctx.translate(w / 2 + cam.offsetX + vfxCam.shakeX, h / 2 + cam.offsetY + vfxCam.shakeY);
-      ctx.scale(cam.scale * vfxCam.zoom, cam.scale * vfxCam.zoom);
-      ctx.translate(-w / 2, -h / 2);
+      const chromaActive = chromaEnabledRef.current || chromaEyedropperActiveRef.current;
+      let foregroundCanvas: HTMLCanvasElement | null = null;
+      let renderCtx = ctx;
+      if (chromaActive) {
+        foregroundCanvas = chromaForegroundCanvasRef.current ?? document.createElement('canvas');
+        chromaForegroundCanvasRef.current = foregroundCanvas;
+        if (foregroundCanvas.width !== w || foregroundCanvas.height !== h) {
+          foregroundCanvas.width = w;
+          foregroundCanvas.height = h;
+        }
+        const foregroundCtx = foregroundCanvas.getContext('2d');
+        if (!foregroundCtx) return;
+        renderCtx = foregroundCtx;
+      }
 
-      applyFilter({ ctx, video, width: w, height: h, time, shakeIntensity: shakeRef.current }, filterRef.current);
+      renderCtx.save();
+      renderCtx.clearRect(0, 0, w, h);
+      renderCtx.translate(w / 2 + cam.offsetX + vfxCam.shakeX, h / 2 + cam.offsetY + vfxCam.shakeY);
+      renderCtx.scale(cam.scale * vfxCam.zoom, cam.scale * vfxCam.zoom);
+      renderCtx.translate(-w / 2, -h / 2);
+
+      applyFilter({ ctx: renderCtx, video, width: w, height: h, time, shakeIntensity: shakeRef.current }, filterRef.current);
       drawOverlay(
-        { ctx, video, width: w, height: h, time, shakeIntensity: shakeRef.current },
+        { ctx: renderCtx, video, width: w, height: h, time, shakeIntensity: shakeRef.current },
         overlayRef.current,
         layersRef.current,
       );
-      ctx.restore();
+      renderCtx.restore();
+
+      if (chromaActive && foregroundCanvas) {
+        const preKeyImage = renderCtx.getImageData(0, 0, w, h);
+        latestPreKeyFrameRef.current = { image: preKeyImage, time };
+        if (chromaEnabledRef.current) applyChromaKey(renderCtx, w, h, chromaConfigRef.current);
+
+        ctx.save();
+        ctx.clearRect(0, 0, w, h);
+        if (chromaEnabledRef.current && chromaBackgroundMediaRef.current) {
+          drawCoverBackground(ctx, chromaBackgroundMediaRef.current, w, h);
+        }
+        ctx.drawImage(foregroundCanvas, 0, 0);
+        ctx.restore();
+      }
+
+      const shouldTrack = motionTrackEnabledRef.current || motionTrackersRef.current.size > 0;
+      let trackingFrame = latestTrackingFrameRef.current;
+      if (shouldTrack && (!trackingFrame || trackingFrame.time !== time)) {
+        const image = chromaActive && latestPreKeyFrameRef.current?.time === time
+          ? latestPreKeyFrameRef.current.image
+          : ctx.getImageData(0, 0, w, h);
+        trackingFrame = { image, time };
+        latestTrackingFrameRef.current = trackingFrame;
+
+        if (recalibrateTrackersRef.current) {
+          for (const tracker of motionTrackersRef.current.values()) {
+            tracker.template = captureMotionTemplate(image, tracker.x, tracker.y) ?? tracker.template;
+          }
+          recalibrateTrackersRef.current = false;
+        }
+
+        if (!video.paused && motionTrackersRef.current.size > 0) {
+          const luma = createMotionLuma(image);
+          for (const mark of marksRef.current) {
+            const tracker = motionTrackersRef.current.get(mark.id);
+            if (!tracker || draggingMarkRef.current?.id === mark.id) continue;
+            if (time < mark.time) {
+              tracker.x = mark.x;
+              tracker.y = mark.y;
+              tracker.lastVideoTime = time;
+              trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
+              continue;
+            }
+            if (time <= tracker.lastVideoTime + 0.0001) continue;
+
+            const match = findMotionMatch(luma, w, h, tracker.template, tracker.x, tracker.y, 45);
+            if (match && match.sad <= 58) {
+              tracker.x = match.x;
+              tracker.y = match.y;
+              trackedPositionsRef.current.set(mark.id, { x: match.x, y: match.y });
+            }
+            tracker.lastVideoTime = time;
+          }
+        }
+      }
 
       // Marcas VFX se dibujan sin la transformación de cámara, en coordenadas del video
       drawVfxMarks({
         ctx,
         width: w,
         height: h,
-        marks: marksRef.current,
+        marks: frameMarks.map((mark) => {
+          const position = trackedPositionsRef.current.get(mark.id);
+          if (!position || (position.x === mark.x && position.y === mark.y)) return mark;
+          const deltaX = position.x - mark.x;
+          const deltaY = position.y - mark.y;
+          return {
+            ...mark,
+            x: position.x,
+            y: position.y,
+            ...(mark.telekinesis
+              ? {
+                  telekinesis: {
+                    ...mark.telekinesis,
+                    targetX: mark.telekinesis.targetX + deltaX,
+                    targetY: mark.telekinesis.targetY + deltaY,
+                  },
+                }
+              : {}),
+          };
+        }),
         videoTime: time,
         pendingTelekinesis: pendingTelekinesisRef.current,
+        selectedMarkId: selectedVfxMarkIdRef.current,
+        showSelection: !isExportingRef.current,
       });
+      const exportState = exportStateRef.current;
+      if (exportState) drawExportFrame(canvas, exportState.canvas);
     };
 
     rafRef.current = requestAnimationFrame(render);
@@ -146,10 +466,22 @@ export default function App() {
     const onLoaded = () => {
       setDuration(video.duration || 0);
       setCurrentTime(0);
+      const end = video.duration || 0;
+      const initialSegment = { id: ++segmentIdCounter.current, start: 0, end };
+      setSegments(end > 0 ? [initialSegment] : []);
+      setSelectedSegmentId(end > 0 ? initialSegment.id : null);
+      connectMediaElementAudio(video, 1);
     };
     const onTime = () => setCurrentTime(video.currentTime);
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
+    const onPlay = () => {
+      setIsPlaying(true);
+      void resumeSoundAudioContext();
+    };
+    const onPause = () => {
+      setIsPlaying(false);
+      const audio = audioElementRef.current;
+      if (audio && !audio.paused) audio.pause();
+    };
     const onEnded = () => setIsPlaying(false);
 
     video.addEventListener('loadedmetadata', onLoaded);
@@ -175,8 +507,16 @@ export default function App() {
     setActiveFilter('none');
     setActiveOverlay('none');
     setVfxMarks([]);
+    setSegments([]);
+    setSelectedSegmentId(null);
     setSelectedVfxMarkId(null);
     setPendingTelekinesis(null);
+    motionTrackersRef.current.clear();
+    trackedPositionsRef.current.clear();
+    latestTrackingFrameRef.current = null;
+    latestPreKeyFrameRef.current = null;
+    recalibrateTrackersRef.current = false;
+    draggingMarkRef.current = null;
     requestAnimationFrame(() => {
       const video = videoRef.current;
       if (video) {
@@ -195,16 +535,114 @@ export default function App() {
   /* ---------- Controles ---------- */
   const togglePlay = () => {
     const video = videoRef.current;
-    if (!video || !video.src) return;
-    if (video.paused) video.play().catch(() => {});
+    const currentSegments = segmentsRef.current;
+    if (!video || !video.src || currentSegments.length === 0) return;
+    if (video.paused) {
+      const time = video.currentTime;
+      const inside = currentSegments.some((segment) => time >= segment.start && time < segment.end);
+      if (!inside) {
+        const next = currentSegments.find((segment) => segment.start > time) ?? currentSegments[0];
+        video.currentTime = next.start;
+      }
+      void resumeSoundAudioContext();
+      video.play().catch(() => {});
+    }
     else video.pause();
   };
 
   const seek = (time: number) => {
     const video = videoRef.current;
     if (!video || !Number.isFinite(time)) return;
-    video.currentTime = time;
-    setCurrentTime(time);
+    const clamped = Math.max(0, Math.min(duration || 0, time));
+    const currentSegments = segmentsRef.current;
+    const inside = currentSegments.some((segment) => clamped >= segment.start && clamped <= segment.end);
+    const next = currentSegments.find((segment) => segment.start >= clamped);
+    const previous = [...currentSegments].reverse().find((segment) => segment.end <= clamped);
+    const normalized = inside ? clamped : next?.start ?? previous?.end ?? clamped;
+    video.currentTime = normalized;
+    setCurrentTime(normalized);
+  };
+
+  const splitAtPlayhead = () => {
+    const time = videoRef.current?.currentTime ?? currentTime;
+    const segment = segmentsRef.current.find((item) => time > item.start + 0.04 && time < item.end - 0.04);
+    if (!segment) return;
+    const right = { id: ++segmentIdCounter.current, start: time, end: segment.end };
+    setSegments((previous) => previous
+      .flatMap((item) => item.id === segment.id ? [{ ...item, end: time }, right] : [item])
+      .sort((a, b) => a.start - b.start));
+    setSelectedSegmentId(right.id);
+  };
+
+  const deleteSelectedSegment = () => {
+    if (selectedSegmentId === null) return;
+    const remaining = segmentsRef.current.filter((segment) => segment.id !== selectedSegmentId);
+    setSegments(remaining);
+    setSelectedSegmentId(remaining[0]?.id ?? null);
+  };
+
+  const trimSegment = (id: number, edge: 'start' | 'end', time: number) => {
+    const current = segmentsRef.current;
+    const index = current.findIndex((segment) => segment.id === id);
+    if (index < 0) return;
+    const segment = current[index];
+    const minimumLength = 0.08;
+    const previousEnd = index > 0 ? current[index - 1].end : 0;
+    const nextStart = index < current.length - 1 ? current[index + 1].start : duration;
+    const updated = edge === 'start'
+      ? { ...segment, start: Math.max(previousEnd, Math.min(segment.end - minimumLength, time)) }
+      : { ...segment, end: Math.min(nextStart, Math.max(segment.start + minimumLength, time)) };
+    setSegments((items) => items.map((item) => item.id === id ? updated : item));
+  };
+
+  const handleAudioSelect = (file: File) => {
+    const previous = audioElementRef.current;
+    if (previous) {
+      previous.pause();
+      disconnectMediaElementAudio(previous);
+      previous.removeAttribute('src');
+      previous.load();
+    }
+    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+    const url = URL.createObjectURL(file);
+    audioUrlRef.current = url;
+    const audio = document.createElement('audio');
+    audio.preload = 'auto';
+    audio.src = url;
+    audio.addEventListener('loadedmetadata', () => {
+      if (audioElementRef.current === audio) {
+        setAudioTrack((track) => track ? { ...track, duration: audio.duration || 0 } : track);
+      }
+    });
+    audioElementRef.current = audio;
+    connectMediaElementAudio(audio, 0.8);
+    setAudioTrack({ name: file.name, volume: 80, startOffset: 0, duration: 0 });
+    audio.load();
+  };
+
+  const removeAudioTrack = () => {
+    const audio = audioElementRef.current;
+    if (audio) {
+      audio.pause();
+      disconnectMediaElementAudio(audio);
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    audioElementRef.current = null;
+    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+    audioUrlRef.current = null;
+    setAudioTrack(null);
+  };
+
+  const changeAudioVolume = (volume: number) => {
+    setAudioTrack((track) => track ? { ...track, volume } : track);
+    if (audioElementRef.current) setMediaElementAudioVolume(audioElementRef.current, volume / 100);
+  };
+
+  const changeAudioOffset = (startOffset: number) => {
+    if (!Number.isFinite(startOffset)) return;
+    const maxOffset = Math.max(0, segmentsRef.current.reduce((sum, segment) => sum + segment.end - segment.start, 0));
+    setAudioTrack((track) => track ? { ...track, startOffset: Math.max(0, Math.min(maxOffset, startOffset)) } : track);
   };
 
   /* ---------- Marcas VFX ---------- */
@@ -220,6 +658,21 @@ export default function App() {
       const cy = ((y - rect.top) / rect.height) * canvas.height;
       const normalizedX = Math.max(0, Math.min(canvas.width, cx));
       const normalizedY = Math.max(0, Math.min(canvas.height, cy));
+      const shouldMotionTrack = motionTrackEnabled && isMotionTrackableVfx(activeVfx);
+      let trackingFrame = (chromaEnabledRef.current || chromaEyedropperActiveRef.current)
+        ? latestPreKeyFrameRef.current?.image
+        : latestTrackingFrameRef.current?.image;
+      trackingFrame ??= latestTrackingFrameRef.current?.image;
+      if (shouldMotionTrack && !trackingFrame) {
+        try {
+          trackingFrame = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+        } catch {
+          trackingFrame = undefined;
+        }
+      }
+      const motionTemplate = shouldMotionTrack && trackingFrame
+        ? captureMotionTemplate(trackingFrame, normalizedX, normalizedY)
+        : null;
 
       if (activeVfx === 'telekinesis' && !pendingTelekinesis) {
         const context = canvas.getContext('2d');
@@ -231,18 +684,22 @@ export default function App() {
           radius,
           time: video.currentTime,
           sprite: captureTelekinesisPatch(context, normalizedX, normalizedY, radius),
+          ...(motionTemplate ? { motionTemplate } : {}),
         });
         setSelectedVfxMarkId(null);
         return;
       }
 
       const telekinesisSource = activeVfx === 'telekinesis' ? pendingTelekinesis : null;
+      const markMotionTemplate = telekinesisSource?.motionTemplate ?? motionTemplate;
       const mark: VfxMark = {
         id: ++vfxIdCounter.current,
         vfx: activeVfx,
         x: telekinesisSource?.x ?? normalizedX,
         y: telekinesisSource?.y ?? normalizedY,
         time: video.currentTime,
+        ...(activeVfx === 'muzzle' ? { weapon: activeWeapon } : {}),
+        ...(markMotionTemplate ? { motionTrack: true } : {}),
         ...(telekinesisSource
           ? {
               telekinesis: {
@@ -256,11 +713,20 @@ export default function App() {
       };
       setVfxMarks((prev) => [...prev, mark]);
       setSelectedVfxMarkId(mark.id);
-      playVfxSound(mark.vfx);
+      if (markMotionTemplate) {
+        motionTrackersRef.current.set(mark.id, {
+          template: markMotionTemplate,
+          x: mark.x,
+          y: mark.y,
+          lastVideoTime: video.currentTime,
+        });
+        trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
+      }
+      playVfxSound(mark.vfx, mark.weapon);
       soundedMarkIdsRef.current.add(mark.id);
       if (telekinesisSource) setPendingTelekinesis(null);
     },
-    [activeVfx, pendingTelekinesis],
+    [activeVfx, activeWeapon, motionTrackEnabled, pendingTelekinesis],
   );
 
   useEffect(() => {
@@ -268,7 +734,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && !e.repeat) {
         const target = e.target as HTMLElement | null;
-        if (target && (target.tagName === 'INPUT' || target.tagName === 'BUTTON')) return;
+        if (target && ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(target.tagName)) return;
         e.preventDefault();
         const canvas = canvasRef.current;
         if (canvas) addVfxMark(canvas.getBoundingClientRect().left + canvas.getBoundingClientRect().width / 2, canvas.getBoundingClientRect().top + canvas.getBoundingClientRect().height / 2);
@@ -285,6 +751,8 @@ export default function App() {
         const target = e.target as HTMLElement | null;
         if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
         setVfxMarks((prev) => prev.filter((m) => m.id !== selectedVfxMarkId));
+        motionTrackersRef.current.delete(selectedVfxMarkId);
+        trackedPositionsRef.current.delete(selectedVfxMarkId);
         setSelectedVfxMarkId(null);
       }
     };
@@ -296,13 +764,208 @@ export default function App() {
     setVfxMarks([]);
     setSelectedVfxMarkId(null);
     setPendingTelekinesis(null);
+    motionTrackersRef.current.clear();
+    trackedPositionsRef.current.clear();
+  };
+
+  const canvasPoint = (clientX: number, clientY: number): { x: number; y: number } | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      x: Math.max(0, Math.min(canvas.width, ((clientX - rect.left) / rect.width) * canvas.width)),
+      y: Math.max(0, Math.min(canvas.height, ((clientY - rect.top) / rect.height) * canvas.height)),
+    };
+  };
+
+  const findMarkAtPoint = (x: number, y: number): VfxMark | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    let nearest: VfxMark | null = null;
+    let nearestDistance = 22 * 22;
+    for (let i = marksRef.current.length - 1; i >= 0; i -= 1) {
+      const mark = marksRef.current[i];
+      const position = trackedPositionsRef.current.get(mark.id) ?? mark;
+      const dx = ((position.x - x) / canvas.width) * rect.width;
+      const dy = ((position.y - y) / canvas.height) * rect.height;
+      const distance = dx * dx + dy * dy;
+      if (distance <= nearestDistance) {
+        nearest = mark;
+        nearestDistance = distance;
+      }
+    }
+    return nearest;
+  };
+
+  const beginMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (chromaEyedropperActiveRef.current) return;
+    const point = canvasPoint(event.clientX, event.clientY);
+    if (!point) return;
+    const mark = findMarkAtPoint(point.x, point.y);
+    if (!mark) return;
+
+    const position = trackedPositionsRef.current.get(mark.id) ?? mark;
+    draggingMarkRef.current = {
+      id: mark.id,
+      pointerId: event.pointerId,
+      pointerStartX: point.x,
+      pointerStartY: point.y,
+      markStartX: position.x,
+      markStartY: position.y,
+    };
+    suppressCanvasClickRef.current = true;
+    setSelectedVfxMarkId(mark.id);
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const updateMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = draggingMarkRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const point = canvasPoint(event.clientX, event.clientY);
+    if (!point) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const x = Math.max(0, Math.min(canvas.width, drag.markStartX + point.x - drag.pointerStartX));
+    const y = Math.max(0, Math.min(canvas.height, drag.markStartY + point.y - drag.pointerStartY));
+    trackedPositionsRef.current.set(drag.id, { x, y });
+    const tracker = motionTrackersRef.current.get(drag.id);
+    if (tracker) {
+      tracker.x = x;
+      tracker.y = y;
+    }
+    setVfxMarks((previous) => previous.map((mark) => {
+      if (mark.id !== drag.id) return mark;
+      const targetOffsetX = mark.telekinesis ? mark.telekinesis.targetX - mark.x : 0;
+      const targetOffsetY = mark.telekinesis ? mark.telekinesis.targetY - mark.y : 0;
+      return {
+        ...mark,
+        x,
+        y,
+        ...(mark.telekinesis
+          ? {
+              telekinesis: {
+                ...mark.telekinesis,
+                targetX: x + targetOffsetX,
+                targetY: y + targetOffsetY,
+              },
+            }
+          : {}),
+      };
+    }));
+  };
+
+  const finishMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = draggingMarkRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    updateMarkDrag(event);
+    const point = canvasPoint(event.clientX, event.clientY);
+    const tracker = motionTrackersRef.current.get(drag.id);
+    const frame = latestTrackingFrameRef.current?.image;
+    if (tracker && point && frame) {
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const x = Math.max(0, Math.min(canvas.width, drag.markStartX + point.x - drag.pointerStartX));
+        const y = Math.max(0, Math.min(canvas.height, drag.markStartY + point.y - drag.pointerStartY));
+        tracker.template = captureMotionTemplate(frame, x, y) ?? tracker.template;
+        tracker.x = x;
+        tracker.y = y;
+        tracker.lastVideoTime = videoRef.current?.currentTime ?? tracker.lastVideoTime;
+        trackedPositionsRef.current.set(drag.id, { x, y });
+      }
+    }
+    draggingMarkRef.current = null;
+    suppressCanvasClickRef.current = true;
+    window.setTimeout(() => {
+      suppressCanvasClickRef.current = false;
+    }, 50);
+  };
+
+  const setChromaPresetValue = (preset: 'green' | 'blue' | 'custom') => {
+    setChromaPreset(preset);
+    if (preset === 'green') setChromaKeyColor('#00ff00');
+    if (preset === 'blue') setChromaKeyColor('#0000ff');
+  };
+
+  const handleChromaEyedropperClick = () => {
+    setChromaEnabled(true);
+    setChromaEyedropperActive((active) => !active);
+  };
+
+  const handleChromaBackgroundSelect = (file: File) => {
+    const previousMedia = chromaBackgroundMediaRef.current;
+    if (previousMedia && 'pause' in previousMedia) {
+      previousMedia.pause();
+      previousMedia.removeAttribute('src');
+      previousMedia.load();
+    }
+    if (chromaBackgroundUrlRef.current) URL.revokeObjectURL(chromaBackgroundUrlRef.current);
+
+    const url = URL.createObjectURL(file);
+    chromaBackgroundUrlRef.current = url;
+    setChromaBackgroundName(file.name);
+    if (file.type.startsWith('video/')) {
+      const backgroundVideo = document.createElement('video');
+      backgroundVideo.muted = true;
+      backgroundVideo.loop = true;
+      backgroundVideo.playsInline = true;
+      backgroundVideo.preload = 'auto';
+      backgroundVideo.addEventListener('loadeddata', () => {
+        if (chromaBackgroundUrlRef.current === url) void backgroundVideo.play().catch(() => {});
+      });
+      backgroundVideo.src = url;
+      backgroundVideo.load();
+      chromaBackgroundMediaRef.current = backgroundVideo;
+    } else {
+      const backgroundImage = new Image();
+      backgroundImage.decoding = 'async';
+      backgroundImage.src = url;
+      chromaBackgroundMediaRef.current = backgroundImage;
+    }
+  };
+
+  const handleChromaBackgroundClear = () => {
+    const media = chromaBackgroundMediaRef.current;
+    if (media && 'pause' in media) {
+      media.pause();
+      media.removeAttribute('src');
+      media.load();
+    }
+    chromaBackgroundMediaRef.current = null;
+    if (chromaBackgroundUrlRef.current) URL.revokeObjectURL(chromaBackgroundUrlRef.current);
+    chromaBackgroundUrlRef.current = null;
+    setChromaBackgroundName('');
+  };
+
+  const handleCanvasColorSample = (clientX: number, clientY: number) => {
+    const point = canvasPoint(clientX, clientY);
+    let frame = latestPreKeyFrameRef.current?.image;
+    if (!frame) {
+      try {
+        const canvas = canvasRef.current;
+        frame = canvas?.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+      } catch {
+        frame = undefined;
+      }
+    }
+    if (point && frame) {
+      const color = sampleChromaColor(frame, point.x, point.y);
+      if (color) {
+        setChromaKeyColor(color);
+        setChromaPreset('custom');
+      }
+    }
+    setChromaEyedropperActive(false);
   };
 
   /* ---------- Exportación con MediaRecorder ---------- */
   const handleExport = useCallback(() => {
     const canvas = canvasRef.current;
     const video = videoRef.current;
-    if (!canvas || !video || !video.src || isExporting) return;
+    const currentSegments = segmentsRef.current;
+    if (!canvas || !video || !video.src || currentSegments.length === 0 || isExporting) return;
 
     setExportError(null);
     const mime = pickVideoMimeType();
@@ -315,13 +978,22 @@ export default function App() {
     let audioDestination: MediaStreamAudioDestinationNode | null = null;
 
     try {
+      const dimensions = EXPORT_FORMATS[exportResolution];
+      const exportCanvas = document.createElement('canvas');
+      exportCanvas.width = dimensions.width;
+      exportCanvas.height = dimensions.height;
+      drawExportFrame(canvas, exportCanvas);
       audioDestination = createSoundRecordingDestination();
-      const captureStream = canvas.captureStream(30);
+      const captureStream = exportCanvas.captureStream(30);
       stream = captureStream;
       audioDestination?.stream.getAudioTracks().forEach((track) => captureStream.addTrack(track));
-      const recorder = new MediaRecorder(captureStream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
+      const recorder = new MediaRecorder(captureStream, {
+        mimeType: mime,
+        videoBitsPerSecond: dimensions.bitrate,
+        audioBitsPerSecond: 256_000,
+      });
       const chunks: Blob[] = [];
-      exportStateRef.current = { recorder, chunks, stream: captureStream, audioDestination };
+      exportStateRef.current = { recorder, chunks, stream: captureStream, audioDestination, canvas: exportCanvas };
 
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunks.push(e.data);
@@ -331,7 +1003,7 @@ export default function App() {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `autofx-export.${extensionFor(mime)}`;
+        a.download = `autofx-export-${exportResolution}.${extensionFor(mime)}`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 4000);
         exportStateRef.current = null;
@@ -349,10 +1021,23 @@ export default function App() {
 
       soundedMarkIdsRef.current.clear();
       lastSoundTimeRef.current = null;
-      video.currentTime = 0;
-      video.play().catch(() => {});
+      latestTrackingFrameRef.current = null;
+      const firstStart = currentSegments[0].start;
+      for (const mark of marksRef.current) {
+        const tracker = motionTrackersRef.current.get(mark.id);
+        if (!tracker) continue;
+        tracker.x = mark.x;
+        tracker.y = mark.y;
+        tracker.lastVideoTime = firstStart;
+        trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
+      }
+      video.currentTime = firstStart;
       recorder.start(250);
       setIsExporting(true);
+      void resumeSoundAudioContext();
+      video.play().catch(() => {
+        if (exportStateRef.current?.recorder.state === 'recording') exportStateRef.current.recorder.stop();
+      });
 
       const stopWhenEnded = () => {
         if (exportStateRef.current?.recorder.state === 'recording') {
@@ -375,15 +1060,20 @@ export default function App() {
       stream?.getTracks().forEach((track) => track.stop());
       releaseSoundRecordingDestination(audioDestination);
     }
-  }, [isExporting]);
+  }, [exportResolution, isExporting]);
+
+  const editDuration = segments.reduce((total, segment) => total + segment.end - segment.start, 0);
+  const editCurrentTime = getEditElapsed(currentTime, segments);
 
   return (
     <div className="flex h-full flex-col bg-night-950 font-body">
       <Header
         onUploadClick={() => fileInputRef.current?.click()}
         onExportClick={handleExport}
-        hasVideo={hasVideo && !!duration}
+        hasVideo={hasVideo && segments.length > 0}
         isExporting={isExporting}
+        exportResolution={exportResolution}
+        onExportResolutionChange={setExportResolution}
       />
 
       <input
@@ -399,8 +1089,40 @@ export default function App() {
           activeFilter={activeFilter}
           activeOverlay={activeOverlay}
           activeVfx={activeVfx}
-          onFilterChange={setActiveFilter}
-          onOverlayChange={setActiveOverlay}
+          activeWeapon={activeWeapon}
+          motionTrackEnabled={motionTrackEnabled}
+          chromaEnabled={chromaEnabled}
+          chromaKeyColor={chromaKeyColor}
+          chromaPreset={chromaPreset}
+          chromaSimilarity={chromaSimilarity}
+          chromaEdgeSmoothness={chromaEdgeSmoothness}
+          chromaEyedropperActive={chromaEyedropperActive}
+          chromaBackgroundName={chromaBackgroundName}
+          onFilterChange={(id) => {
+            setActiveFilter(id);
+            latestTrackingFrameRef.current = null;
+            recalibrateTrackersRef.current = true;
+          }}
+          onOverlayChange={(id) => {
+            setActiveOverlay(id);
+            latestTrackingFrameRef.current = null;
+            recalibrateTrackersRef.current = true;
+          }}
+          onWeaponChange={setActiveWeapon}
+          onMotionTrackChange={(enabled) => {
+            setMotionTrackEnabled(enabled);
+            latestTrackingFrameRef.current = null;
+          }}
+          onChromaEnabledChange={(enabled) => {
+            setChromaEnabled(enabled);
+            if (!enabled) setChromaEyedropperActive(false);
+          }}
+          onChromaPresetChange={setChromaPresetValue}
+          onChromaSimilarityChange={setChromaSimilarity}
+          onChromaEdgeSmoothnessChange={setChromaEdgeSmoothness}
+          onChromaEyedropperClick={handleChromaEyedropperClick}
+          onChromaBackgroundSelect={handleChromaBackgroundSelect}
+          onChromaBackgroundClear={handleChromaBackgroundClear}
           onVfxChange={(id) => {
             setActiveVfx(id);
             setSelectedVfxMarkId(null);
@@ -416,12 +1138,24 @@ export default function App() {
               ref={canvasRef}
               width={1280}
               height={720}
+              onPointerDown={beginMarkDrag}
+              onPointerMove={updateMarkDrag}
+              onPointerUp={finishMarkDrag}
+              onPointerCancel={finishMarkDrag}
               onClick={(e) => {
+                if (suppressCanvasClickRef.current) {
+                  suppressCanvasClickRef.current = false;
+                  return;
+                }
+                if (chromaEyedropperActive) {
+                  handleCanvasColorSample(e.clientX, e.clientY);
+                  return;
+                }
                 if (activeVfx) addVfxMark(e.clientX, e.clientY);
               }}
               className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
                 hasVideo ? 'block' : 'hidden'
-              } ${activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
+              } touch-none ${selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
             />
             {!hasVideo && <UploadZone onUploadClick={() => fileInputRef.current?.click()} fileName={null} />}
             {isExporting && (
@@ -435,7 +1169,7 @@ export default function App() {
           <PlayerControls
             isPlaying={isPlaying}
             currentTime={currentTime}
-            duration={duration}
+            duration={segments.length > 0 ? duration : 0}
             onTogglePlay={togglePlay}
             onSeek={seek}
           />
@@ -455,6 +1189,19 @@ export default function App() {
             onClearVfx={clearVfxMarks}
             onSelectVfxMark={setSelectedVfxMarkId}
             selectedVfxMarkId={selectedVfxMarkId}
+            segments={segments}
+            selectedSegmentId={selectedSegmentId}
+            editDuration={editDuration}
+            editCurrentTime={editCurrentTime}
+            onSplit={splitAtPlayhead}
+            onDeleteSegment={deleteSelectedSegment}
+            onSelectSegment={setSelectedSegmentId}
+            onTrimSegment={trimSegment}
+            audioTrack={audioTrack}
+            onAudioSelect={handleAudioSelect}
+            onAudioRemove={removeAudioTrack}
+            onAudioVolumeChange={changeAudioVolume}
+            onAudioOffsetChange={changeAudioOffset}
           />
         </main>
       </div>
