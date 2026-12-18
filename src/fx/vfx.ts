@@ -1,4 +1,13 @@
-export type VfxId = 'muzzle' | 'teleport' | 'impact' | 'explosion' | 'aura';
+import { playExplosion, playGunshot, playTelekinesis, playTeleport } from './sound';
+
+export type VfxId =
+  | 'muzzle'
+  | 'teleport'
+  | 'impact'
+  | 'explosion'
+  | 'aura'
+  | 'telekinesis'
+  | 'blood';
 
 export interface VfxDef {
   id: VfxId;
@@ -14,7 +23,24 @@ export const VFX_EFFECTS: VfxDef[] = [
   { id: 'impact', label: 'Impacto Cinemático', hint: 'Partículas, humo y golpe de zoom · 0.6 s', duration: 0.6 },
   { id: 'explosion', label: 'Explosión de Fuego y Humo', hint: 'Bola de fuego, chispas y sacudida · 1.2 s', duration: 1.2 },
   { id: 'aura', label: 'Aura de Energía / Poder', hint: 'Rayos y llamas continuos en el punto', duration: Infinity },
+  { id: 'telekinesis', label: 'Telequinesis: Atracción', hint: 'Selecciona el objeto y después su destino · 1.8 s', duration: 1.8 },
+  { id: 'blood', label: 'Sangre Cinemática', hint: 'Salpicadura de 40 partículas con manchas persistentes', duration: 1.1 },
 ];
+
+export interface VfxTelekinesisSource {
+  x: number;
+  y: number;
+  radius: number;
+  time: number;
+  sprite: HTMLCanvasElement;
+}
+
+export interface VfxTelekinesis {
+  targetX: number;
+  targetY: number;
+  radius: number;
+  sprite: HTMLCanvasElement;
+}
 
 export interface VfxMark {
   id: number;
@@ -24,6 +50,8 @@ export interface VfxMark {
   y: number;
   /** Segundo del video donde se activa. */
   time: number;
+  /** Datos del objeto recortado para el efecto de telequinesis. */
+  telekinesis?: VfxTelekinesis;
 }
 
 export function vfxLabel(id: VfxId): string {
@@ -42,6 +70,32 @@ export function vfxColor(id: VfxId): string {
       return '#f97316';
     case 'aura':
       return '#22d3ee';
+    case 'telekinesis':
+      return '#38bdf8';
+    case 'blood':
+      return '#991b1b';
+  }
+}
+
+/** Plays the synthesized sound associated with a VFX mark, when one is defined. */
+export function playVfxSound(id: VfxId): void {
+  switch (id) {
+    case 'muzzle':
+      playGunshot();
+      break;
+    case 'explosion':
+      playExplosion();
+      break;
+    case 'teleport':
+      playTeleport();
+      break;
+    case 'telekinesis':
+      playTelekinesis();
+      break;
+    case 'impact':
+    case 'aura':
+    case 'blood':
+      break;
   }
 }
 
@@ -379,6 +433,198 @@ function drawAura(ctx: CanvasRenderingContext2D, x: number, y: number, t: number
   ctx.restore();
 }
 
+/** Captures a circular, transparent cutout centered on the clicked object. */
+export function captureTelekinesisPatch(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+): HTMLCanvasElement {
+  const size = Math.max(2, Math.ceil(radius * 2));
+  const sprite = document.createElement('canvas');
+  sprite.width = size;
+  sprite.height = size;
+  const spriteCtx = sprite.getContext('2d');
+  if (!spriteCtx) return sprite;
+
+  spriteCtx.save();
+  spriteCtx.beginPath();
+  spriteCtx.arc(size / 2, size / 2, radius, 0, Math.PI * 2);
+  spriteCtx.clip();
+  spriteCtx.drawImage(ctx.canvas, x - radius, y - radius, radius * 2, radius * 2, 0, 0, size, size);
+  spriteCtx.restore();
+  return sprite;
+}
+
+/** Fills the source circle by copying pixels from the nearby area around it. */
+function fillTelekinesisHole(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+): void {
+  const reach = radius * 2;
+  const left = Math.max(0, Math.floor(x - reach));
+  const top = Math.max(0, Math.floor(y - reach));
+  const right = Math.min(ctx.canvas.width, Math.ceil(x + reach));
+  const bottom = Math.min(ctx.canvas.height, Math.ceil(y + reach));
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 0 || height <= 0) return;
+
+  try {
+    const patch = ctx.getImageData(left, top, width, height);
+    const sourcePixels = new Uint8ClampedArray(patch.data);
+    const centerX = x - left;
+    const centerY = y - top;
+
+    for (let py = 0; py < height; py += 1) {
+      for (let px = 0; px < width; px += 1) {
+        const dx = px - centerX;
+        const dy = py - centerY;
+        const distance = Math.hypot(dx, dy);
+        if (distance > radius) continue;
+
+        const angle = distance > 0 ? Math.atan2(dy, dx) : 0;
+        const sourceDistance = radius * 1.4 + (radius - distance) * 0.35;
+        const sourceX = Math.max(0, Math.min(width - 1, Math.round(centerX + Math.cos(angle) * sourceDistance)));
+        const sourceY = Math.max(0, Math.min(height - 1, Math.round(centerY + Math.sin(angle) * sourceDistance)));
+        const destinationIndex = (py * width + px) * 4;
+        const sourceIndex = (sourceY * width + sourceX) * 4;
+        patch.data[destinationIndex] = sourcePixels[sourceIndex];
+        patch.data[destinationIndex + 1] = sourcePixels[sourceIndex + 1];
+        patch.data[destinationIndex + 2] = sourcePixels[sourceIndex + 2];
+        patch.data[destinationIndex + 3] = sourcePixels[sourceIndex + 3];
+      }
+    }
+
+    ctx.putImageData(patch, left, top);
+  } catch {
+    // Ignore unreadable canvases; the cutout can still animate over the source.
+  }
+}
+
+function drawTelekinesisSprite(
+  ctx: CanvasRenderingContext2D,
+  sprite: HTMLCanvasElement,
+  x: number,
+  y: number,
+  radius: number,
+  rotation: number,
+  alpha: number,
+  blur = 0,
+): void {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.filter = blur > 0 ? `blur(${blur}px)` : 'none';
+  ctx.translate(x, y);
+  ctx.rotate(rotation);
+  ctx.drawImage(sprite, -radius, -radius, radius * 2, radius * 2);
+  ctx.restore();
+}
+
+function drawTelekinesis(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
+  const effect = mark.telekinesis;
+  if (!effect) return;
+
+  const { targetX, targetY, radius, sprite } = effect;
+  const flightDuration = 1.05;
+  fillTelekinesisHole(ctx, mark.x, mark.y, radius);
+
+  if (elapsed < flightDuration) {
+    const progress = Math.max(0, elapsed / flightDuration);
+    const eased = 1 - Math.pow(1 - progress, 2.4);
+    const x = mark.x + (targetX - mark.x) * eased;
+    const y = mark.y + (targetY - mark.y) * eased;
+    const rotation = eased * Math.PI * 2.2;
+
+    for (let trail = 5; trail >= 1; trail -= 1) {
+      const trailProgress = Math.max(0, progress - trail * 0.035);
+      const trailEase = 1 - Math.pow(1 - trailProgress, 2.4);
+      drawTelekinesisSprite(
+        ctx,
+        sprite,
+        mark.x + (targetX - mark.x) * trailEase,
+        mark.y + (targetY - mark.y) * trailEase,
+        radius,
+        trailEase * Math.PI * 2.2,
+        0.22 - trail * 0.025,
+        trail * 0.65,
+      );
+    }
+    drawTelekinesisSprite(ctx, sprite, x, y, radius, rotation, 1);
+  }
+
+  const ringElapsed = elapsed - flightDuration;
+  if (ringElapsed < 0 || ringElapsed > 1.25) return;
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let ring = 0; ring < 3; ring += 1) {
+    const phase = (ringElapsed + ring * 0.2) / 1.1;
+    if (phase < 0 || phase > 1) continue;
+    const ringRadius = radius * (0.5 + phase * 2.6);
+    ctx.strokeStyle = ring % 2 === 0
+      ? `rgba(70,210,255,${0.75 * (1 - phase)})`
+      : `rgba(170,100,255,${0.65 * (1 - phase)})`;
+    ctx.lineWidth = Math.max(1, 4 * (1 - phase));
+    ctx.beginPath();
+    ctx.ellipse(targetX, targetY, ringRadius, ringRadius * 0.72, phase * 0.35, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
+  const gravity = 620;
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = 'rgba(104, 5, 22, 0.88)';
+  ctx.beginPath();
+  ctx.ellipse(mark.x, mark.y, 7, 5, 0.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  for (let i = 0; i < 40; i += 1) {
+    const seed = mark.id * 101 + i * 17;
+    const angle = (i / 40) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.28;
+    const speed = 70 + rnd(seed + 3) * 245;
+    const velocityX = Math.cos(angle) * speed;
+    const velocityY = Math.sin(angle) * speed - 28;
+    const flightTime = 0.3 + rnd(seed + 7) * 0.95;
+    const particleTime = Math.min(elapsed, flightTime);
+    const px = mark.x + velocityX * particleTime;
+    const py = mark.y + velocityY * particleTime + 0.5 * gravity * particleTime * particleTime;
+    const size = 1.2 + rnd(seed + 11) * 3.8;
+    const rotation = angle + Math.PI / 2;
+    const shade = 72 + Math.round(rnd(seed + 13) * 35);
+
+    ctx.fillStyle = `rgba(${shade}, 3, 18, 0.92)`;
+    if (elapsed < flightTime) {
+      const previousTime = Math.max(0, particleTime - 0.055);
+      const previousX = mark.x + velocityX * previousTime;
+      const previousY = mark.y + velocityY * previousTime + 0.5 * gravity * previousTime * previousTime;
+      ctx.strokeStyle = 'rgba(105, 4, 21, 0.74)';
+      ctx.lineWidth = size * 0.8;
+      ctx.beginPath();
+      ctx.moveTo(previousX, previousY);
+      ctx.lineTo(px, py);
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.ellipse(px, py, size * 1.35, size * 0.72, rotation, 0, Math.PI * 2);
+    ctx.fill();
+    if (elapsed >= flightTime) {
+      ctx.fillStyle = 'rgba(138, 10, 30, 0.48)';
+      ctx.beginPath();
+      ctx.ellipse(px - size * 0.25, py - size * 0.18, size * 0.55, size * 0.24, rotation, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
 /* ---------- API del motor ---------- */
 
 export interface VfxFrame {
@@ -387,11 +633,12 @@ export interface VfxFrame {
   height: number;
   marks: VfxMark[];
   videoTime: number;
+  pendingTelekinesis?: VfxTelekinesisSource | null;
 }
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx, width, height, marks, videoTime } = frame;
+  const { ctx, width, height, marks, videoTime, pendingTelekinesis } = frame;
   for (const m of marks) {
     const e = videoTime - m.time;
     if (e < 0) continue;
@@ -411,7 +658,17 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'aura':
         drawAura(ctx, m.x, m.y, e);
         break;
+      case 'telekinesis':
+        drawTelekinesis(ctx, m, e);
+        break;
+      case 'blood':
+        drawCinematicBlood(ctx, m, e);
+        break;
     }
+  }
+
+  if (pendingTelekinesis && videoTime >= pendingTelekinesis.time) {
+    fillTelekinesisHole(ctx, pendingTelekinesis.x, pendingTelekinesis.y, pendingTelekinesis.radius);
   }
 }
 

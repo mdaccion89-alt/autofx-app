@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">
+  <defs>
+    <linearGradient id="edge" x1="24" y1="18" x2="170" y2="174" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#22d3ee" />
+      <stop offset=".52" stop-color="#8b5cf6" />
+      <stop offset="1" stop-color="#ec4899" />
+    </linearGradient>
+    <linearGradient id="play" x1="74" y1="49" x2="133" y2="144" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff" />
+      <stop offset="1" stop-color="#dbeafe" />
+    </linearGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="4" result="blur" />
+      <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+  </defs>
+  <rect width="192" height="192" rx="42" fill="#0a0a0a" />
+  <rect x="8" y="8" width="176" height="176" rx="36" fill="url(#edge)" opacity=".9" />
+  <rect x="13" y="13" width="166" height="166" rx="32" fill="#0a0a0a" />
+  <path d="M72 52.5c0-5.1 5.6-8.2 9.9-5.4l53.5 34.5c4 2.6 4 8.5 0 11.1l-53.5 34.5c-4.3 2.8-9.9-.3-9.9-5.4V52.5Z" fill="url(#play)" filter="url(#glow)" />
+  <path d="M40 149h112" stroke="url(#edge)" stroke-linecap="round" stroke-width="5" />
+  <circle cx="40" cy="149" r="4" fill="#22d3ee" />
+  <circle cx="152" cy="149" r="4" fill="#ec4899" />
+</svg>

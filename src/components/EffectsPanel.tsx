@@ -115,8 +115,11 @@ export default function EffectsPanel({
         {tab === 'vfx' && (
           <section>
             <p className="mb-3 rounded-md border border-neon-blue/30 bg-neon-blue/10 px-3 py-2 text-[11px] leading-relaxed text-blue-200">
-              Elige un efecto y haz clic sobre el video (o pulsa la barra espaciadora para el
-              centro) en el segundo exacto donde quieres que ocurra.
+              {activeVfx === 'telekinesis'
+                ? 'Haz clic sobre el objeto y luego sobre su destino. La barra espaciadora usa el centro del video en cada paso.'
+                : activeVfx === 'blood'
+                  ? 'Haz clic sobre el video (o pulsa la barra espaciadora para el centro) donde quieres que aparezca la salpicadura.'
+                  : 'Elige un efecto y haz clic sobre el video (o pulsa la barra espaciadora para el centro) en el segundo exacto donde quieres que ocurra.'}
             </p>
             <div className="space-y-1.5">
               {VFX_EFFECTS.map((v) => {

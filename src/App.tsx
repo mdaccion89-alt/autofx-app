@@ -6,7 +6,16 @@ import Timeline from './components/Timeline';
 import UploadZone from './components/UploadZone';
 import { createFxLayers, resizeFxLayers, applyFilter, drawOverlay, computeCameraTransform } from './fx/engine';
 import type { FilterId, OverlayId } from './fx/definitions';
-import { drawVfxMarks, getVfxCamera, type VfxId, type VfxMark } from './fx/vfx';
+import {
+  captureTelekinesisPatch,
+  drawVfxMarks,
+  getVfxCamera,
+  playVfxSound,
+  type VfxId,
+  type VfxMark,
+  type VfxTelekinesisSource,
+} from './fx/vfx';
+import { createSoundRecordingDestination, releaseSoundRecordingDestination } from './fx/sound';
 import { extensionFor, pickVideoMimeType } from './utils/media';
 
 const MAX_SHAKE_PX = 9;
@@ -18,7 +27,12 @@ export default function App() {
   const layersRef = useRef(createFxLayers(1280, 720));
   const rafRef = useRef<number>(0);
   const startTimeRef = useRef<number>(0);
-  const exportStateRef = useRef<{ recorder: MediaRecorder; chunks: Blob[] } | null>(null);
+  const exportStateRef = useRef<{
+    recorder: MediaRecorder;
+    chunks: Blob[];
+    stream: MediaStream;
+    audioDestination: MediaStreamAudioDestinationNode | null;
+  } | null>(null);
 
   const [hasVideo, setHasVideo] = useState(false);
   const [videoName, setVideoName] = useState('');
@@ -33,6 +47,7 @@ export default function App() {
   const [activeVfx, setActiveVfx] = useState<VfxId | null>(null);
   const [vfxMarks, setVfxMarks] = useState<VfxMark[]>([]);
   const [selectedVfxMarkId, setSelectedVfxMarkId] = useState<number | null>(null);
+  const [pendingTelekinesis, setPendingTelekinesis] = useState<VfxTelekinesisSource | null>(null);
   const vfxIdCounter = useRef(0);
 
   // Estado en refs para el loop de animación sin reiniciarlo
@@ -44,6 +59,10 @@ export default function App() {
   shakeRef.current = shakeIntensity;
   const marksRef = useRef(vfxMarks);
   marksRef.current = vfxMarks;
+  const pendingTelekinesisRef = useRef(pendingTelekinesis);
+  pendingTelekinesisRef.current = pendingTelekinesis;
+  const lastSoundTimeRef = useRef<number | null>(null);
+  const soundedMarkIdsRef = useRef(new Set<number>());
 
   /* ---------- Render loop sobre canvas ---------- */
   useEffect(() => {
@@ -66,6 +85,27 @@ export default function App() {
       const h = canvas.height;
 
       const time = video.currentTime;
+      const previousSoundTime = lastSoundTimeRef.current;
+      const rewound = previousSoundTime !== null && time < previousSoundTime - 0.05;
+      if (rewound) soundedMarkIdsRef.current.clear();
+
+      if (!video.paused) {
+        const crossingStart = rewound
+          ? time - 0.05
+          : previousSoundTime ?? time - 0.05;
+        for (const mark of marksRef.current) {
+          if (
+            !soundedMarkIdsRef.current.has(mark.id) &&
+            mark.time >= crossingStart &&
+            mark.time <= time
+          ) {
+            playVfxSound(mark.vfx);
+            soundedMarkIdsRef.current.add(mark.id);
+          }
+        }
+      }
+      lastSoundTimeRef.current = time;
+
       const cam = computeCameraTransform(overlayRef.current, time, shakeRef.current);
       const vfxCam = getVfxCamera(marksRef.current, time);
 
@@ -84,7 +124,14 @@ export default function App() {
       ctx.restore();
 
       // Marcas VFX se dibujan sin la transformación de cámara, en coordenadas del video
-      drawVfxMarks({ ctx, width: w, height: h, marks: marksRef.current, videoTime: time });
+      drawVfxMarks({
+        ctx,
+        width: w,
+        height: h,
+        marks: marksRef.current,
+        videoTime: time,
+        pendingTelekinesis: pendingTelekinesisRef.current,
+      });
     };
 
     rafRef.current = requestAnimationFrame(render);
@@ -129,6 +176,7 @@ export default function App() {
     setActiveOverlay('none');
     setVfxMarks([]);
     setSelectedVfxMarkId(null);
+    setPendingTelekinesis(null);
     requestAnimationFrame(() => {
       const video = videoRef.current;
       if (video) {
@@ -170,17 +218,49 @@ export default function App() {
       // Convertir de píxeles mostrados a píxeles reales del canvas
       const cx = ((x - rect.left) / rect.width) * canvas.width;
       const cy = ((y - rect.top) / rect.height) * canvas.height;
+      const normalizedX = Math.max(0, Math.min(canvas.width, cx));
+      const normalizedY = Math.max(0, Math.min(canvas.height, cy));
+
+      if (activeVfx === 'telekinesis' && !pendingTelekinesis) {
+        const context = canvas.getContext('2d');
+        if (!context) return;
+        const radius = Math.max(24, Math.min(canvas.width, canvas.height) * 0.075);
+        setPendingTelekinesis({
+          x: normalizedX,
+          y: normalizedY,
+          radius,
+          time: video.currentTime,
+          sprite: captureTelekinesisPatch(context, normalizedX, normalizedY, radius),
+        });
+        setSelectedVfxMarkId(null);
+        return;
+      }
+
+      const telekinesisSource = activeVfx === 'telekinesis' ? pendingTelekinesis : null;
       const mark: VfxMark = {
         id: ++vfxIdCounter.current,
         vfx: activeVfx,
-        x: Math.max(0, Math.min(canvas.width, cx)),
-        y: Math.max(0, Math.min(canvas.height, cy)),
+        x: telekinesisSource?.x ?? normalizedX,
+        y: telekinesisSource?.y ?? normalizedY,
         time: video.currentTime,
+        ...(telekinesisSource
+          ? {
+              telekinesis: {
+                targetX: normalizedX,
+                targetY: normalizedY,
+                radius: telekinesisSource.radius,
+                sprite: telekinesisSource.sprite,
+              },
+            }
+          : {}),
       };
       setVfxMarks((prev) => [...prev, mark]);
       setSelectedVfxMarkId(mark.id);
+      playVfxSound(mark.vfx);
+      soundedMarkIdsRef.current.add(mark.id);
+      if (telekinesisSource) setPendingTelekinesis(null);
     },
-    [activeVfx],
+    [activeVfx, pendingTelekinesis],
   );
 
   useEffect(() => {
@@ -215,6 +295,7 @@ export default function App() {
   const clearVfxMarks = () => {
     setVfxMarks([]);
     setSelectedVfxMarkId(null);
+    setPendingTelekinesis(null);
   };
 
   /* ---------- Exportación con MediaRecorder ---------- */
@@ -230,11 +311,17 @@ export default function App() {
       return;
     }
 
+    let stream: MediaStream | null = null;
+    let audioDestination: MediaStreamAudioDestinationNode | null = null;
+
     try {
-      const stream = canvas.captureStream(30);
-      const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
+      audioDestination = createSoundRecordingDestination();
+      const captureStream = canvas.captureStream(30);
+      stream = captureStream;
+      audioDestination?.stream.getAudioTracks().forEach((track) => captureStream.addTrack(track));
+      const recorder = new MediaRecorder(captureStream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
       const chunks: Blob[] = [];
-      exportStateRef.current = { recorder, chunks };
+      exportStateRef.current = { recorder, chunks, stream: captureStream, audioDestination };
 
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunks.push(e.data);
@@ -249,15 +336,19 @@ export default function App() {
         setTimeout(() => URL.revokeObjectURL(url), 4000);
         exportStateRef.current = null;
         setIsExporting(false);
-        stream.getTracks().forEach((t) => t.stop());
+        captureStream.getTracks().forEach((t) => t.stop());
+        releaseSoundRecordingDestination(audioDestination);
       };
       recorder.onerror = () => {
         setExportError('Ocurrió un error durante la grabación.');
         exportStateRef.current = null;
         setIsExporting(false);
-        stream.getTracks().forEach((t) => t.stop());
+        captureStream.getTracks().forEach((t) => t.stop());
+        releaseSoundRecordingDestination(audioDestination);
       };
 
+      soundedMarkIdsRef.current.clear();
+      lastSoundTimeRef.current = null;
       video.currentTime = 0;
       video.play().catch(() => {});
       recorder.start(250);
@@ -281,6 +372,8 @@ export default function App() {
     } catch {
       setExportError('No se pudo iniciar la exportación en este navegador.');
       setIsExporting(false);
+      stream?.getTracks().forEach((track) => track.stop());
+      releaseSoundRecordingDestination(audioDestination);
     }
   }, [isExporting]);
 
@@ -311,6 +404,7 @@ export default function App() {
           onVfxChange={(id) => {
             setActiveVfx(id);
             setSelectedVfxMarkId(null);
+            setPendingTelekinesis(null);
           }}
         />
 
