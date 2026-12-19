@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
 import { ARTERIAL_BLOOD_WOUND_PRESETS, FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
@@ -67,9 +67,12 @@ interface EffectsPanelProps {
   canAutoTrackSelectedMark: boolean;
   autoTrackBusy: boolean;
   autoTrackProgress: number;
+  pngOverlayPlacementArmed: boolean;
   keyframePathPending: boolean;
   onAnimateSelectedMark: () => void;
   onAutoTrackSelectedMark: () => void;
+  onCancelAutoTrack: () => void;
+  onImportPngOverlay: (file: File) => void;
   onSelectedMarkDurationChange: (duration: number) => void;
   onRotateSelectedMark: (degrees: number) => void;
   onFlipSelectedMark: (axis: 'x' | 'y') => void;
@@ -158,9 +161,12 @@ export default function EffectsPanel({
   canAutoTrackSelectedMark,
   autoTrackBusy,
   autoTrackProgress,
+  pngOverlayPlacementArmed,
   keyframePathPending,
   onAnimateSelectedMark,
   onAutoTrackSelectedMark,
+  onCancelAutoTrack,
+  onImportPngOverlay,
   onSelectedMarkDurationChange,
   onRotateSelectedMark,
   onFlipSelectedMark,
@@ -168,6 +174,7 @@ export default function EffectsPanel({
   onUpdateSelectedTitle,
 }: EffectsPanelProps) {
   const tab = activeTab;
+  const pngOverlayInputRef = useRef<HTMLInputElement | null>(null);
   const [presetQuery, setPresetQuery] = useState('');
   const [presetCategory, setPresetCategory] = useState<'all' | VfxPresetCategory>('all');
   const [presetLimit, setPresetLimit] = useState(36);
@@ -208,7 +215,7 @@ export default function EffectsPanel({
       >
         <CircleCheck className="h-3.5 w-3.5 flex-shrink-0" />
         <span className="min-w-0 flex-1 truncate">
-          Motor v1.4.8 • Keyframes AE + Auto-Track
+          Motor v1.5.0 • SMART MOTION TRACKING AI (Offline)
         </span>
       </div>
       {faceTrackingStatus !== 'idle' && (
@@ -261,13 +268,13 @@ export default function EffectsPanel({
                 {keyframePathPending ? '📍 Haz clic en destino (Punto B) · Cancelar' : '📍 Animar Movimiento (Punto A -> Punto B)'}
               </button>
               {keyframePathPending && <p className="text-[10px] leading-relaxed text-amber-100/70">El efecto comienza en su posición actual y termina en el punto que selecciones.</p>}
-              <button type="button" onClick={onAutoTrackSelectedMark} disabled={!canAutoTrackSelectedMark || autoTrackBusy} className="rounded-md border border-emerald-300/40 bg-emerald-500/10 px-3 py-2 text-left text-xs font-semibold text-emerald-100 transition enabled:hover:border-emerald-200 enabled:hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45">
-                {autoTrackBusy ? '🎯 Siguiendo cuerpo…' : '🎯 Auto-Seguir Cuerpo'}
+              <button type="button" onClick={autoTrackBusy ? onCancelAutoTrack : onAutoTrackSelectedMark} disabled={!autoTrackBusy && !canAutoTrackSelectedMark} className="rounded-md border border-emerald-300/40 bg-emerald-500/10 px-3 py-2 text-left text-xs font-semibold text-emerald-100 transition enabled:hover:border-emerald-200 enabled:hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45">
+                {autoTrackBusy ? '✕ Cancelar tracking' : '🎯 SMART MOTION TRACKING'}
               </button>
               <p className="text-[10px] leading-relaxed text-gray-400">Arrastra el efecto en distintos tiempos para añadir o corregir fotogramas clave automáticamente. {selectedMarkKeyframeCount} keyframe{selectedMarkKeyframeCount === 1 ? '' : 's'}.</p>
               {autoTrackBusy && (
                 <div role="status" aria-live="polite" aria-label="Progreso de seguimiento corporal">
-                  <div className="mb-1 flex justify-between text-[10px] text-emerald-100/80"><span>Analizando la superficie</span><span className="font-mono tabular-nums">{Math.round(autoTrackProgress)}%</span></div>
+                  <div className="mb-1 flex justify-between text-[10px] text-emerald-100/80"><span>Analizando movimiento: {Math.round(autoTrackProgress)}%</span><span className="font-mono tabular-nums">{Math.round(autoTrackProgress)}%</span></div>
                   <div className="h-1.5 overflow-hidden rounded-full bg-night-950" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(autoTrackProgress)}><div className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-cyan-300 transition-[width] duration-150" style={{ width: `${Math.max(0, Math.min(100, autoTrackProgress))}%` }} /></div>
                 </div>
               )}
@@ -646,6 +653,33 @@ export default function EffectsPanel({
 
         {tab === 'vfx' && (
           <section>
+            <input
+              ref={pngOverlayInputRef}
+              type="file"
+              accept="image/png,.png"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                if (file) onImportPngOverlay(file);
+                event.currentTarget.value = '';
+              }}
+            />
+            <div className="mb-4 rounded-lg border border-fuchsia-300/25 bg-fuchsia-950/20 p-3">
+              <button
+                type="button"
+                disabled={!hasVideo}
+                onClick={() => pngOverlayInputRef.current?.click()}
+                className="flex w-full items-center justify-center gap-2 rounded-md border border-fuchsia-300/40 bg-fuchsia-400/10 px-3 py-2.5 text-xs font-semibold text-fuchsia-100 transition hover:border-fuchsia-200 hover:bg-fuchsia-400/20 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <ImagePlus className="h-4 w-4" />
+                + Imagen PNG / Tatuaje / Herida Real
+              </button>
+              <p className="mt-2 text-[10px] leading-relaxed text-gray-400">
+                {pngOverlayPlacementArmed
+                  ? 'PNG listo: haz clic en el cuerpo para colocarlo; luego usa SMART MOTION TRACKING para generar keyframes.'
+                  : 'Importa un PNG transparente; se incrusta en el proyecto para trabajar sin conexión.'}
+              </p>
+            </div>
             <div className="mb-4 rounded-lg border border-cyan-300/25 bg-gradient-to-br from-cyan-950/40 to-violet-950/30 p-3">
               <div className="mb-2">
                 <h3 className="text-xs font-semibold uppercase tracking-widest text-cyan-100">After Effects · tiempo real</h3>
@@ -848,7 +882,7 @@ export default function EffectsPanel({
               </label>
             )}
             <div className="space-y-1.5">
-              {VFX_EFFECTS.filter((v) => v.id !== 'title').map((v) => {
+              {VFX_EFFECTS.filter((v) => v.id !== 'title' && v.id !== 'pngOverlay').map((v) => {
                 const active = v.id === activeVfx;
                 return (
                   <button

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FaceLandmarker, FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
+import { FaceLandmarker, FilesetResolver, ImageSegmenter, PoseLandmarker } from '@mediapipe/tasks-vision';
 import { Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, RefreshCw, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard, ChevronLeft, ChevronRight } from 'lucide-react';
 import Header from './components/Header';
 import EffectsPanel, { type EffectsPanelTab } from './components/EffectsPanel';
@@ -42,6 +42,7 @@ import {
   normalizeFiringAngle,
   normalizeWeaponId,
   playVfxSound,
+  preparePngOverlay,
   sampleChromaColor,
   trackOpticalSurface,
   upsertVfxMarkKeyframe,
@@ -61,6 +62,7 @@ import {
   type ObjectRemovalSelection,
   type VfxTitle,
 } from './fx/vfx';
+import { generateSmartMotionTrack } from './fx/tracker';
 import {
   connectMediaElementAudio,
   createSoundRecordingDestination,
@@ -928,6 +930,8 @@ export default function App() {
   const chromaBackgroundUrlRef = useRef<string | null>(null);
   const faceLandmarkerRef = useRef<FaceLandmarker | null>(null);
   const faceLandmarkerPromiseRef = useRef<Promise<FaceLandmarker> | null>(null);
+  const poseLandmarkerRef = useRef<PoseLandmarker | null>(null);
+  const poseLandmarkerPromiseRef = useRef<Promise<PoseLandmarker> | null>(null);
   const imageSegmenterRef = useRef<ImageSegmenter | null>(null);
   const imageSegmenterPromiseRef = useRef<Promise<ImageSegmenter> | null>(null);
   const subjectMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1054,6 +1058,8 @@ export default function App() {
   const [chromaBackgroundName, setChromaBackgroundName] = useState('');
   const [vfxMarks, setVfxMarks] = useState<VfxMark[]>([]);
   const autoTrackBusyRef = useRef(false);
+  const autoTrackAbortControllerRef = useRef<AbortController | null>(null);
+  const pendingPngOverlayRef = useRef<VfxMark['pngOverlay'] | null>(null);
   const [segments, setSegments] = useState<VideoSegment[]>([]);
   const [selectedSegmentId, setSelectedSegmentId] = useState<number | null>(null);
   const [selectedAudioClipId, setSelectedAudioClipId] = useState<number | null>(null);
@@ -1294,6 +1300,7 @@ export default function App() {
   const soundedMarkIdsRef = useRef(new Set<number>());
 
   useEffect(() => () => {
+    autoTrackAbortControllerRef.current?.abort();
     if (autoEditToastTimerRef.current !== null) window.clearTimeout(autoEditToastTimerRef.current);
     if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     projectMediaRef.current.forEach((item) => URL.revokeObjectURL(item.url));
@@ -1313,6 +1320,7 @@ export default function App() {
     }
     if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     faceLandmarkerRef.current?.close();
+    poseLandmarkerRef.current?.close();
     imageSegmenterRef.current?.close();
   }, []);
 
@@ -1339,9 +1347,9 @@ export default function App() {
         baseOptions: { modelAssetBuffer, delegate: 'GPU' as const },
         runningMode: 'VIDEO' as const,
         numFaces: 4,
-        minFaceDetectionConfidence: 0.45,
-        minFacePresenceConfidence: 0.45,
-        minTrackingConfidence: 0.45,
+        minFaceDetectionConfidence: 0.25,
+        minFacePresenceConfidence: 0.25,
+        minTrackingConfidence: 0.25,
       };
       try {
         return await FaceLandmarker.createFromOptions(vision, options);
@@ -1362,6 +1370,46 @@ export default function App() {
       faceLandmarkerPromiseRef.current = null;
       setFaceTrackingStatus('error');
       setFaceTrackingError(error instanceof Error ? error.message : 'No se pudo cargar el modelo facial local.');
+      throw error;
+    }
+  }, []);
+
+  const ensurePoseLandmarker = useCallback(async (): Promise<PoseLandmarker> => {
+    if (poseLandmarkerRef.current) return poseLandmarkerRef.current;
+    if (poseLandmarkerPromiseRef.current) return poseLandmarkerPromiseRef.current;
+    const loading = (async () => {
+      const appRoot = new URL(import.meta.env.BASE_URL, window.location.href);
+      const wasmRoot = new URL('mediapipe/wasm/', appRoot).href;
+      const modelUrl = new URL('models/pose_landmarker_lite.task', appRoot).href;
+      const vision = await FilesetResolver.forVisionTasks(wasmRoot);
+      const modelResponse = await fetch(modelUrl);
+      if (!modelResponse.ok) throw new Error(`The local pose model returned HTTP ${modelResponse.status}.`);
+      const modelAssetBuffer = new Uint8Array(await modelResponse.arrayBuffer());
+      if (modelAssetBuffer.byteLength === 0) throw new Error('The local pose_landmarker_lite.task file is empty.');
+      const options = {
+        baseOptions: { modelAssetBuffer, delegate: 'GPU' as const },
+        runningMode: 'VIDEO' as const,
+        numPoses: 4,
+        minPoseDetectionConfidence: 0.25,
+        minPosePresenceConfidence: 0.25,
+        minTrackingConfidence: 0.25,
+      };
+      try {
+        return await PoseLandmarker.createFromOptions(vision, options);
+      } catch {
+        return PoseLandmarker.createFromOptions(vision, {
+          ...options,
+          baseOptions: { ...options.baseOptions, delegate: 'CPU' },
+        });
+      }
+    })();
+    poseLandmarkerPromiseRef.current = loading;
+    try {
+      const landmarker = await loading;
+      poseLandmarkerRef.current = landmarker;
+      return landmarker;
+    } catch (error) {
+      poseLandmarkerPromiseRef.current = null;
       throw error;
     }
   }, []);
@@ -1586,7 +1634,7 @@ export default function App() {
       const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes'
         || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle')
         || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
-      if (faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
+      if (!autoTrackBusyRef.current && faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
         lastFaceVideoFrameTimeRef.current = time;
         faceVideoFrameCountRef.current += 1;
         const shouldInferFace = (faceVideoFrameCountRef.current - 1) % 3 === 0;
@@ -1866,7 +1914,7 @@ export default function App() {
         const target = surfaceTargetsRef.current.get(mark.id);
         if (target) surfaceTargets.set(mark.id, target);
       }
-      const shouldTrack = marksRef.current.some(
+      const shouldTrack = !autoTrackBusyRef.current && marksRef.current.some(
         (mark) => (usesMotionTracking(mark) || (!hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)))
           && time >= mark.time
           && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY),
@@ -2097,6 +2145,7 @@ export default function App() {
         motionEchoBuffer: motionEchoBufferRef.current,
         faceLandmarks: faceLandmarksRef.current,
         muzzleRelightingEnabled: muzzleRelightingEnabledRef.current,
+        invalidate: () => { renderDirtyRef.current = true; },
       });
       const exportState = exportStateRef.current;
       if (exportState) drawExportFrame(canvas, exportState.canvas);
@@ -3107,6 +3156,8 @@ export default function App() {
       if (!video || !video.src || !activeVfx) return;
       if (activeVfx === 'objectRemoval' && !objectRemoval) return;
       if (activeVfx === 'title') return;
+      const pngOverlay = activeVfx === 'pngOverlay' ? pendingPngOverlayRef.current : null;
+      if (activeVfx === 'pngOverlay' && !pngOverlay) return;
       const rect = previewCanvasRef.current?.getBoundingClientRect();
       if (!rect) return;
       const canvas = canvasRef.current!;
@@ -3116,6 +3167,7 @@ export default function App() {
       const cy = ((y - rect.top) / rect.height) * canvas.height;
       const normalizedX = Math.max(0, Math.min(canvas.width, cx));
       const normalizedY = Math.max(0, Math.min(canvas.height, cy));
+      const initialScale = pngOverlay ? Math.min(1, 280 / Math.max(pngOverlay.width, pngOverlay.height)) : 1;
       const shouldSurfaceTrack = isOpticalSurfaceTrackableVfx(activeVfx);
       const shouldMotionTrack = (!shouldSurfaceTrack && automaticEffectIntegration && isMotionTrackableVfx(activeVfx))
         || (activeVfx === 'objectRemoval' && motionTrackEnabled && isMotionTrackableVfx(activeVfx));
@@ -3178,15 +3230,17 @@ export default function App() {
           time: placementTime,
           x: telekinesisSource?.x ?? normalizedX,
           y: telekinesisSource?.y ?? normalizedY,
-          scale: 1,
+          scale: initialScale,
           rotation: 0,
         }],
+        scale: initialScale,
         duration: markDuration,
           ...(activeVfx === 'muzzle' ? { weapon: activeWeapon, burstMode: activeBurstMode } : {}),
         ...(activeVfx === 'muzzle' ? { firingAngle: activeFiringAngle } : {}),
         ...(activeHollywoodPreset ? { presetId: activeHollywoodPreset.id } : {}),
         ...(activeVfx === 'squibHit' || activeVfx === 'arterialPump' || activeVfx === 'blood' ? { burstX: normalizedX, burstY: normalizedY } : {}),
         ...(objectRemoval ? { objectRemoval } : {}),
+        ...(pngOverlay ? { pngOverlay } : {}),
         motionTrack: shouldMotionTrack,
         realisticBlend: automaticEffectIntegration,
         ...(faceAnchor ? { faceAnchor } : {}),
@@ -3246,6 +3300,10 @@ export default function App() {
       playVfxSound(mark.vfx, mark.weapon, activeHollywoodPreset?.seed ?? 0, activeHollywoodPreset?.family ?? '', mark.burstMode);
       soundedMarkIdsRef.current.add(mark.id);
       if (telekinesisSource) setPendingTelekinesis(null);
+      if (pngOverlay) {
+        pendingPngOverlayRef.current = null;
+        setActiveVfx(null);
+      }
     },
     [activeBurstMode, activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, automaticEffectIntegration, duration, motionTrackEnabled, pendingTelekinesis],
   );
@@ -3344,6 +3402,7 @@ export default function App() {
       y: pending.startY,
       scale: startingTransform.scale,
       rotation: startingTransform.rotation,
+      affine: startingTransform.affine,
     };
     const endKeyframe: VfxKeyframe = {
       time: pending.startTime + pathDuration,
@@ -3351,6 +3410,7 @@ export default function App() {
       y: destination.y,
       scale: startingTransform.scale,
       rotation: startingTransform.rotation,
+      affine: startingTransform.affine,
     };
     const maxDuration = Math.max(0.2, duration - mark.time);
     const currentDuration = mark.vfx === 'title'
@@ -3387,6 +3447,8 @@ export default function App() {
     return true;
   };
 
+  const cancelAutoTrack = () => autoTrackAbortControllerRef.current?.abort();
+
   const autoTrackSelectedWound = async () => {
     if (autoTrackBusyRef.current || isAutoEditing || isExporting) return;
     const selectedId = selectedVfxMarkIdRef.current;
@@ -3404,6 +3466,8 @@ export default function App() {
     const wasPlaying = playbackActiveRef.current;
     const priorDirection = playbackDirectionRef.current;
     const priorShuttle = playbackShuttleMultiplierRef.current;
+    const controller = new AbortController();
+    autoTrackAbortControllerRef.current = controller;
     pendingKeyframePathRef.current = null;
     setPendingKeyframePathMarkId(null);
     autoTrackBusyRef.current = true;
@@ -3419,77 +3483,72 @@ export default function App() {
     scratch.width = canvas.width;
     scratch.height = canvas.height;
     const scratchContext = scratch.getContext('2d', { willReadFrequently: true });
-    const times: number[] = [startTime];
-    for (let time = startTime + 0.15; time < endTime - 0.001; time += 0.15) times.push(time);
-    if (endTime - (times[times.length - 1] ?? startTime) > 0.001) times.push(endTime);
-    const keyframes: VfxKeyframe[] = [];
-    let anchor: OpticalSurfaceAnchor | null = null;
-    let tracker: OpticalSurfaceTrackerState | null = null;
-    const baseTransform = getVfxMarkTransformAtTime(mark, startTime);
-
-    const seekTo = (targetTime: number) => new Promise<void>((resolve, reject) => {
-      if (Math.abs(video.currentTime - targetTime) < 0.001 && video.readyState >= 2) {
-        resolve();
-        return;
-      }
-      let settled = false;
-      const finish = (error?: Error) => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timeout);
-        video.removeEventListener('seeked', onSeeked);
-        if (error) reject(error);
-        else resolve();
+    let mapScale = 1;
+    let mapOffsetX = 0;
+    let mapOffsetY = 0;
+    const captureFrame = () => {
+      if (!scratchContext) throw new Error('Could not prepare the tracking canvas.');
+      const sampleTime = video.currentTime;
+      const camera = computeCameraTransform(overlayRef.current, sampleTime, shakeRef.current);
+      const vfxCamera = getVfxCamera(marksRef.current, sampleTime);
+      mapScale = camera.scale * vfxCamera.zoom;
+      mapOffsetX = camera.offsetX + vfxCamera.shakeX;
+      mapOffsetY = camera.offsetY + vfxCamera.shakeY;
+      const transform = new DOMMatrix()
+        .translate(canvas.width / 2 + mapOffsetX, canvas.height / 2 + mapOffsetY)
+        .scale(mapScale, mapScale)
+        .translate(-canvas.width / 2, -canvas.height / 2);
+      scratchContext.setTransform(1, 0, 0, 1, 0, 0);
+      scratchContext.clearRect(0, 0, scratch.width, scratch.height);
+      scratchContext.setTransform(transform);
+      drawVideoCoverFrame(scratchContext, video, scratch.width, scratch.height);
+      scratchContext.setTransform(1, 0, 0, 1, 0, 0);
+      return scratchContext.getImageData(0, 0, scratch.width, scratch.height);
+    };
+    const mapLandmark = (point: { x: number; y: number; visibility?: number }) => {
+      const covered = mapPointToCoverFrame(point, video.videoWidth, video.videoHeight, canvas.width, canvas.height);
+      const x = covered.x * canvas.width;
+      const y = covered.y * canvas.height;
+      return {
+        x: (x - canvas.width / 2) * mapScale + canvas.width / 2 + mapOffsetX,
+        y: (y - canvas.height / 2) * mapScale + canvas.height / 2 + mapOffsetY,
       };
-      const onSeeked = () => finish();
-      const timeout = window.setTimeout(() => finish(new Error('El video tardó demasiado en buscar un fotograma.')), 2500);
-      video.addEventListener('seeked', onSeeked, { once: true });
-      try {
-        video.currentTime = targetTime;
-      } catch {
-        finish(new Error('No se pudo leer el fotograma del video.'));
-      }
-    });
+    };
 
     try {
-      if (!scratchContext) throw new Error('No se pudo preparar el lienzo de seguimiento.');
-      for (let index = 0; index < times.length; index += 1) {
-        const sampleTime = times[index] ?? startTime;
-        await seekTo(sampleTime);
-        setCurrentTime(video.currentTime);
-        const camera = computeCameraTransform(overlayRef.current, sampleTime, shakeRef.current);
-        const vfxCamera = getVfxCamera(marksRef.current, sampleTime);
-        const transform = new DOMMatrix()
-          .translate(canvas.width / 2 + camera.offsetX + vfxCamera.shakeX, canvas.height / 2 + camera.offsetY + vfxCamera.shakeY)
-          .scale(camera.scale * vfxCamera.zoom, camera.scale * vfxCamera.zoom)
-          .translate(-canvas.width / 2, -canvas.height / 2);
-        scratchContext.setTransform(1, 0, 0, 1, 0, 0);
-        scratchContext.clearRect(0, 0, scratch.width, scratch.height);
-        scratchContext.setTransform(transform);
-        drawVideoCoverFrame(scratchContext, video, scratch.width, scratch.height);
-        scratchContext.setTransform(1, 0, 0, 1, 0, 0);
-        const image = scratchContext.getImageData(0, 0, scratch.width, scratch.height);
-
-        if (index === 0) {
-          anchor = createOpticalSurfaceAnchor(image, baseTransform.x, baseTransform.y, mark.vfx);
-          if (!anchor) throw new Error('No se encontraron suficientes detalles cerca de la herida para seguirla.');
-          tracker = createInitialOpticalSurfaceState(anchor, sampleTime);
-        } else if (anchor && tracker) {
-          tracker = trackOpticalSurface(createSurfaceLumaPyramid(image), anchor, tracker, sampleTime);
+      let removeAbortListener = () => {};
+      const cancelled = new Promise<never>((_resolve, reject) => {
+        const rejectAsCancelled = () => reject(new DOMException('Tracking cancelled.', 'AbortError'));
+        if (controller.signal.aborted) {
+          rejectAsCancelled();
+          return;
         }
-
-        if (!tracker) throw new Error('No se pudo iniciar el seguimiento de la superficie.');
-        const target = tracker.target;
-        keyframes.push({
-          time: sampleTime,
-          x: target.x,
-          y: target.y,
-          scale: Math.max(0.2, Math.min(4, baseTransform.scale * target.scale)),
-          rotation: baseTransform.rotation + target.rotation * 180 / Math.PI,
-        });
-        setAutoTrackProgress(Math.round((index + 1) / times.length * 100));
-      }
-
+        controller.signal.addEventListener('abort', rejectAsCancelled, { once: true });
+        removeAbortListener = () => controller.signal.removeEventListener('abort', rejectAsCancelled);
+      });
+      const [poseResult, faceResult] = await Promise.race([
+        Promise.allSettled([ensurePoseLandmarker(), ensureFaceLandmarker()]),
+        cancelled,
+      ]).finally(removeAbortListener);
+      if (controller.signal.aborted) throw new DOMException('Tracking cancelled.', 'AbortError');
+      const poseLandmarker = poseResult.status === 'fulfilled' ? poseResult.value : null;
+      const faceLandmarker = faceResult.status === 'fulfilled' ? faceResult.value : null;
+      const keyframes = await generateSmartMotionTrack({
+        video,
+        mark,
+        startTime,
+        endTime,
+        captureFrame,
+        mapLandmark,
+        poseLandmarker,
+        faceLandmarker,
+        signal: controller.signal,
+        sampleInterval: 2 / 30,
+        onProgress: (progress) => {
+          setAutoTrackProgress(progress);
+          setCurrentTime(video.currentTime);
+        },
+      });
       setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id
         ? { ...replaceVfxMarkKeyframes(candidate, keyframes), motionTrack: false, surfaceTrack: undefined, bodyAnchor: undefined, faceAnchor: undefined }
         : candidate));
@@ -3501,9 +3560,13 @@ export default function App() {
       opticalSurfaceTrackersRef.current.delete(mark.id);
       surfaceTargetsRef.current.delete(mark.id);
       latestTrackingFrameRef.current = null;
+      renderDirtyRef.current = true;
     } catch (error) {
-      setProjectError(error instanceof Error ? error.message : 'No se pudo generar el seguimiento del cuerpo.');
+      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        setProjectError(error instanceof Error ? error.message : 'Smart Motion Tracking could not analyze the video.');
+      }
     } finally {
+      autoTrackAbortControllerRef.current = null;
       if (Math.abs(video.currentTime - originalTime) > 0.001) {
         try { video.currentTime = originalTime; } catch { /* Keep the last valid preview frame. */ }
       }
@@ -3516,6 +3579,7 @@ export default function App() {
       autoTrackBusyRef.current = false;
       setAutoTrackBusy(false);
       setAutoTrackProgress(0);
+      renderDirtyRef.current = true;
     }
   };
 
@@ -3635,7 +3699,7 @@ export default function App() {
       setVfxMarks((previous) => previous.map((mark) => {
         if (mark.id !== drag.id) return mark;
         const transform = getVfxMarkTransformAtTime(mark, keyTime);
-        return upsertVfxMarkKeyframe(mark, { time: keyTime, x: transform.x, y: transform.y, scale: transform.scale, rotation });
+        return upsertVfxMarkKeyframe(mark, { time: keyTime, x: transform.x, y: transform.y, scale: transform.scale, rotation, affine: transform.affine });
       }));
       return;
     }
@@ -3645,7 +3709,7 @@ export default function App() {
       setVfxMarks((previous) => previous.map((mark) => {
         if (mark.id !== drag.id) return mark;
         const transform = getVfxMarkTransformAtTime(mark, keyTime);
-        return upsertVfxMarkKeyframe(mark, { time: keyTime, x: transform.x, y: transform.y, scale, rotation: transform.rotation });
+        return upsertVfxMarkKeyframe(mark, { time: keyTime, x: transform.x, y: transform.y, scale, rotation: transform.rotation, affine: transform.affine });
       }));
       return;
     }
@@ -3669,7 +3733,7 @@ export default function App() {
       const deltaY = y - transform.y;
       const targetOffsetX = mark.telekinesis ? mark.telekinesis.targetX - transform.x : 0;
       const targetOffsetY = mark.telekinesis ? mark.telekinesis.targetY - transform.y : 0;
-      const keyedMark = upsertVfxMarkKeyframe(mark, { time: keyTime, x, y, scale: transform.scale, rotation: transform.rotation });
+      const keyedMark = upsertVfxMarkKeyframe(mark, { time: keyTime, x, y, scale: transform.scale, rotation: transform.rotation, affine: transform.affine });
       return {
         ...keyedMark,
         motionTrack: false,
@@ -3867,6 +3931,30 @@ export default function App() {
     setChromaEyedropperActive((active) => !active);
   };
 
+  const handlePngOverlayImport = async (file: File) => {
+    if (!file.type.includes('png')) {
+      setProjectError('Choose a transparent PNG image for the overlay.');
+      return;
+    }
+    try {
+      const asset = await fileToProjectAsset(file);
+      const dimensions = await preparePngOverlay(asset.dataUrl);
+      pendingPngOverlayRef.current = {
+        dataUrl: asset.dataUrl,
+        width: dimensions.width,
+        height: dimensions.height,
+        name: asset.name,
+      };
+      setProjectError(null);
+      setAutomaticEffectIntegration(true);
+      setActiveHollywoodPreset(null);
+      setSelectedVfxMarkId(null);
+      setActiveVfx('pngOverlay');
+    } catch (error) {
+      setProjectError(error instanceof Error ? error.message : 'Could not prepare the PNG overlay.');
+    }
+  };
+
   const handleChromaBackgroundSelect = (file: File) => {
     addMediaFiles([file]);
     const previousMedia = chromaBackgroundMediaRef.current;
@@ -4038,6 +4126,7 @@ export default function App() {
       const state = project.state;
       const restoredMarks: VfxMark[] = await Promise.all(state.vfxMarks.map(async (mark) => {
         const { telekinesis, ...markWithoutTelekinesis } = mark;
+        if (markWithoutTelekinesis.pngOverlay?.dataUrl) await preparePngOverlay(markWithoutTelekinesis.pngOverlay.dataUrl);
         if (!telekinesis) return {
           ...markWithoutTelekinesis,
           ...(markWithoutTelekinesis.weapon ? { weapon: normalizeWeaponId(markWithoutTelekinesis.weapon) } : {}),
@@ -4998,9 +5087,12 @@ export default function App() {
           canAutoTrackSelectedMark={vfxMarks.some((mark) => mark.id === selectedVfxMarkId && isStaticLockedWoundVfx(mark.vfx))}
           autoTrackBusy={autoTrackBusy}
           autoTrackProgress={autoTrackProgress}
+          pngOverlayPlacementArmed={activeVfx === 'pngOverlay' && pendingPngOverlayRef.current !== null}
           keyframePathPending={pendingKeyframePathMarkId === selectedVfxMarkId}
           onAnimateSelectedMark={armSelectedMarkKeyframePath}
           onAutoTrackSelectedMark={() => void autoTrackSelectedWound()}
+          onCancelAutoTrack={cancelAutoTrack}
+          onImportPngOverlay={(file) => void handlePngOverlayImport(file)}
           onSelectedMarkDurationChange={(nextDuration) => setVfxMarks((previous) => previous.map((mark) => {
             if (mark.id !== selectedVfxMarkId) return mark;
             const maxDuration = Math.max(0.2, duration - mark.time);
@@ -5013,7 +5105,7 @@ export default function App() {
             if (mark.id !== selectedVfxMarkId) return mark;
             const time = videoRef.current?.currentTime ?? mark.time;
             const transform = getVfxMarkTransformAtTime(mark, time);
-            return upsertVfxMarkKeyframe(mark, { time, x: transform.x, y: transform.y, scale: transform.scale, rotation: transform.rotation + degrees });
+            return upsertVfxMarkKeyframe(mark, { time, x: transform.x, y: transform.y, scale: transform.scale, rotation: transform.rotation + degrees, affine: transform.affine });
           }))}
           onFlipSelectedMark={(axis) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId
             ? axis === 'x' ? { ...mark, flipX: !mark.flipX } : { ...mark, flipY: !mark.flipY }
@@ -5021,6 +5113,7 @@ export default function App() {
           onPlaceTitle={armTitlePlacement}
           onUpdateSelectedTitle={(patch) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title' && mark.title ? { ...mark, title: { ...mark.title, ...patch } } : mark))}
           onVfxChange={(id) => {
+            if (id !== 'pngOverlay') pendingPngOverlayRef.current = null;
             pendingKeyframePathRef.current = null;
             setPendingKeyframePathMarkId(null);
             titlePlacementArmedRef.current = false;

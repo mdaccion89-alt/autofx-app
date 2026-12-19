@@ -1,4 +1,4 @@
-const CACHE_NAME = 'autofx-shell-v3';
+const CACHE_NAME = 'autofx-shell-v4';
 const STATIC_PATHS = [
   'manifest.json',
   'icons/autofx-192.svg',
@@ -16,20 +16,21 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      const shellResponse = await fetch('/');
+      const appRoot = new URL('./', self.registration.scope).href;
+      const shellResponse = await fetch(appRoot);
       if (!shellResponse.ok) throw new Error('Unable to cache the AutoFX app shell.');
 
       const html = await shellResponse.clone().text();
       const appAssets = Array.from(
         new Set(
           [...html.matchAll(/(?:src|href)=["']([^"']+\.(?:js|css))(?:\?[^"']*)?["']/g)]
-            .map((match) => new URL(match[1], self.location.origin))
+            .map((match) => new URL(match[1], appRoot))
             .filter((url) => url.origin === self.location.origin)
             .map((url) => url.href),
         ),
       );
 
-      await cache.put('/', shellResponse);
+      await cache.put(appRoot, shellResponse);
       const staticAssets = STATIC_PATHS.map((path) => new URL(path, self.registration.scope).href);
       await cache.addAll([...staticAssets, ...appAssets]);
       await self.skipWaiting();
@@ -62,7 +63,10 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(async () => (await caches.match(request)) ?? (await caches.match('/')),
+        .catch(async () => {
+          const appRoot = new URL('./', self.registration.scope).href;
+          return (await caches.match(request)) ?? (await caches.match(appRoot));
+        },
       ),
     );
     return;

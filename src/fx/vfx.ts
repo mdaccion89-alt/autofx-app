@@ -36,6 +36,7 @@ export type VfxId =
   | 'speedEcho'
   | 'cloneScene'
   | 'objectRemoval'
+  | 'pngOverlay'
   | 'title';
 
 export interface VfxDef {
@@ -67,6 +68,7 @@ VFX_EFFECTS.push(
 );
 
 VFX_EFFECTS.push({ id: 'title', label: 'Títulos y Texto', hint: 'Títulos animados, subtítulos y créditos editables', duration: 4.5 });
+VFX_EFFECTS.push({ id: 'pngOverlay', label: 'Imagen PNG / Tatuaje / Herida Real', hint: 'Superposición PNG transparente con seguimiento de superficie y fusión cinematográfica', duration: Infinity });
 
 VFX_EFFECTS.push(
   { id: 'energyBlade', label: 'Sable de Luz / Energy Blade', hint: 'Núcleo brillante, estela de movimiento y zumbido de energía', duration: 2.8 },
@@ -405,6 +407,9 @@ export interface OpticalSurfaceFeature {
   y: number;
   /** Luma samples at full, half, and quarter resolution. */
   templates: number[][];
+  /** Optional 48x48 source patch dimensions used by the assisted offline tracker. */
+  patchRadius?: number;
+  patchStep?: number;
 }
 
 export interface OpticalSurfaceAnchor {
@@ -452,6 +457,8 @@ export interface VfxKeyframe {
   y: number;
   scale?: number;
   rotation?: number;
+  /** Residual 2D surface warp after rotation/scale decomposition. */
+  affine?: [number, number, number, number];
 }
 
 export interface VfxMark {
@@ -503,10 +510,14 @@ export interface VfxMark {
   objectRemoval?: ObjectRemovalSelection;
   /** Editable text overlay rendered on the title track. */
   title?: VfxTitle;
+  /** Imported transparent PNG, embedded in the project for offline playback and export. */
+  pngOverlay?: { dataUrl: string; width: number; height: number; name?: string };
   /** Optional, deterministic two-point screen-space animation path. */
   keyframePath?: VfxKeyframePath;
   /** Timestamped transform samples used by the editable motion path. */
   keyframes?: VfxKeyframe[];
+  /** Interpolated affine basis supplied at render time from the active keyframe. */
+  affine?: [number, number, number, number];
   /** Keeps live optical, pose, and face trackers from overriding authored keyframes. */
   keyframeMode?: boolean;
 }
@@ -515,6 +526,10 @@ function keyframeValue(frame: VfxKeyframe, key: 'x' | 'y' | 'scale' | 'rotation'
   if (key === 'scale') return frame.scale ?? mark.scale ?? 1;
   if (key === 'rotation') return frame.rotation ?? mark.rotation ?? 0;
   return frame[key];
+}
+
+function keyframeAffine(frame: VfxKeyframe | undefined): [number, number, number, number] | undefined {
+  return frame?.affine ? [...frame.affine] as [number, number, number, number] : undefined;
 }
 
 /** Converts two-point paths in older projects and ensures every mark has a starting key. */
@@ -610,13 +625,47 @@ function interpolateKeyframeValue(
   return h00 * startValue + h10 * segmentDuration * startTangent + h01 * endValue + h11 * segmentDuration * endTangent;
 }
 
-export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: number; y: number; scale: number; rotation: number } {
+function interpolateKeyframeAffine(frames: readonly VfxKeyframe[], index: number, progress: number): [number, number, number, number] | undefined {
+  const start = frames[index];
+  const end = frames[index + 1];
+  if (!start || !end || (!start.affine && !end.affine)) return undefined;
+  const identity: [number, number, number, number] = [1, 0, 0, 1];
+  const component = (frame: VfxKeyframe | undefined, axis: number) => frame?.affine?.[axis] ?? identity[axis] ?? 0;
+  const duration = Math.max(1e-6, end.time - start.time);
+  const previous = frames[index - 1];
+  const next = frames[index + 2];
+  const previousDuration = previous ? Math.max(1e-6, end.time - previous.time) : duration;
+  const nextDuration = next ? Math.max(1e-6, next.time - start.time) : duration;
+  const t2 = progress * progress;
+  const t3 = t2 * progress;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + progress;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+  return identity.map((_unused, axis) => {
+    const startValue = component(start, axis);
+    const endValue = component(end, axis);
+    const previousValue = previous ? component(previous, axis) : startValue;
+    const nextValue = next ? component(next, axis) : endValue;
+    const startTangent = (endValue - previousValue) / previousDuration;
+    const endTangent = (nextValue - startValue) / nextDuration;
+    return h00 * startValue + h10 * duration * startTangent + h01 * endValue + h11 * duration * endTangent;
+  }) as [number, number, number, number];
+}
+
+export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: number; y: number; scale: number; rotation: number; affine?: [number, number, number, number] } {
   const frames = mark.keyframes;
   // A lone default key is only the saved transform seed. Keep using the live
   // mark coordinates so existing optical, pose, and face trackers still feed
   // their per-frame positions into the renderer until the user authors motion.
   if (frames?.length === 1 && !mark.keyframeMode && !mark.keyframePath) {
-    return { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
+    return {
+      x: mark.x,
+      y: mark.y,
+      scale: mark.scale ?? 1,
+      rotation: mark.rotation ?? 0,
+      ...(keyframeAffine(frames[0]) ? { affine: keyframeAffine(frames[0]) } : {}),
+    };
   }
   if (!frames?.length) {
     const path = mark.keyframePath;
@@ -637,6 +686,7 @@ export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: num
       y: first.y,
       scale: Math.max(0.2, Math.min(4, keyframeValue(first, 'scale', mark))),
       rotation: keyframeValue(first, 'rotation', mark),
+      ...(keyframeAffine(first) ? { affine: keyframeAffine(first) } : {}),
     } : { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
   }
   const last = frames[frames.length - 1];
@@ -645,6 +695,7 @@ export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: num
     y: last.y,
     scale: Math.max(0.2, Math.min(4, keyframeValue(last, 'scale', mark))),
     rotation: keyframeValue(last, 'rotation', mark),
+    ...(keyframeAffine(last) ? { affine: keyframeAffine(last) } : {}),
   } : { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
 
   let low = 0;
@@ -665,6 +716,7 @@ export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: num
     y: interpolateKeyframeValue(frames, index, progress, 'y', mark),
     scale: Math.max(0.2, Math.min(4, interpolateKeyframeValue(frames, index, progress, 'scale', mark))),
     rotation: interpolateKeyframeValue(frames, index, progress, 'rotation', mark, rotations),
+    ...(interpolateKeyframeAffine(frames, index, progress) ? { affine: interpolateKeyframeAffine(frames, index, progress) } : {}),
   };
 }
 
@@ -767,7 +819,7 @@ export function isOpticalSurfaceVfx(id: VfxId | null): boolean {
 
 /** Wounds remain locked to the placement coordinate unless the user adds a keyframe path. */
 export function isStaticLockedWoundVfx(id: VfxId | null): boolean {
-  return id === 'blood' || id === 'bulletHole' || id === 'squibHit' || id === 'arterialPump' || id === 'faceWound';
+  return id === 'blood' || id === 'bulletHole' || id === 'squibHit' || id === 'arterialPump' || id === 'faceWound' || id === 'pngOverlay';
 }
 
 /** Optical tracking stays enabled for non-wound surface effects such as body electricity and veins. */
@@ -1303,6 +1355,8 @@ export function vfxColor(id: VfxId): string {
       return '#67e8f9';
     case 'cloneScene':
       return '#c4b5fd';
+    case 'pngOverlay':
+      return '#f0abfc';
   }
 }
 
@@ -1369,6 +1423,7 @@ export function getVfxBounds(
     speedEcho: [280, 240],
     cloneScene: [width, height],
     objectRemoval: [120, 120],
+    pngOverlay: [160, 160],
     title: [640, 160],
   };
   let bounds: VfxBounds;
@@ -1418,6 +1473,15 @@ export function getVfxBounds(
       top: mark.y - boxHeight / 2,
       right: mark.x + boxWidth / 2,
       bottom: mark.y + boxHeight / 2,
+    };
+  } else if (mark.vfx === 'pngOverlay' && mark.pngOverlay) {
+    const overlayWidth = Math.max(1, mark.pngOverlay.width);
+    const overlayHeight = Math.max(1, mark.pngOverlay.height);
+    bounds = {
+      left: mark.x - overlayWidth / 2,
+      top: mark.y - overlayHeight / 2,
+      right: mark.x + overlayWidth / 2,
+      bottom: mark.y + overlayHeight / 2,
     };
   } else {
     const [boxWidth, boxHeight] = fallbackSize[mark.vfx];
@@ -1469,8 +1533,9 @@ export function getVfxSelectionGeometry(
     x *= mark.flipX ? -1 : 1;
     y *= mark.flipY ? -1 : 1;
     [x, y] = [x * cosine - y * sine, x * sine + y * cosine];
-    if (bodyTarget?.affine) {
-      const [a, b, c, d] = bodyTarget.affine;
+    const surfaceAffine = bodyTarget?.affine ?? mark.affine;
+    if (surfaceAffine) {
+      const [a, b, c, d] = surfaceAffine;
       [x, y] = [a * x + c * y, b * x + d * y];
     } else if (bodyTarget) {
       const bodyCosine = Math.cos(bodyTarget.rotation);
@@ -1508,8 +1573,9 @@ function transformMarkPoint(point: { x: number; y: number }, mark: VfxMark, offs
 
 function applyVfxTransform(ctx: CanvasRenderingContext2D, mark: VfxMark, target?: BodyVfxTarget | VfxSurfaceTarget): void {
   ctx.translate(target?.x ?? mark.x, target?.y ?? mark.y);
-  if (target?.affine) {
-    const [a, b, c, d] = target.affine;
+  const surfaceAffine = target?.affine ?? mark.affine;
+  if (surfaceAffine) {
+    const [a, b, c, d] = surfaceAffine;
     ctx.transform(a, b, c, d, 0, 0);
   } else if (target) {
     ctx.rotate(target.rotation);
@@ -1940,18 +2006,26 @@ function sampleLumaBilinear(level: SurfaceLumaPyramid['levels'][number], x: numb
   return top * (1 - dy) + bottom * dy;
 }
 
-function captureSurfacePatch(level: SurfaceLumaPyramid['levels'][number], x: number, y: number): number[] {
-  const patch = new Array<number>(SURFACE_PATCH_SIZE * SURFACE_PATCH_SIZE);
-  for (let py = -SURFACE_PATCH_RADIUS; py <= SURFACE_PATCH_RADIUS; py += 1) {
-    for (let px = -SURFACE_PATCH_RADIUS; px <= SURFACE_PATCH_RADIUS; px += 1) {
-      patch[(py + SURFACE_PATCH_RADIUS) * SURFACE_PATCH_SIZE + px + SURFACE_PATCH_RADIUS]
-        = Math.round(sampleLumaBilinear(level, x + px, y + py));
+function captureSurfacePatch(
+  level: SurfaceLumaPyramid['levels'][number],
+  x: number,
+  y: number,
+  radius = SURFACE_PATCH_RADIUS,
+  step = 1,
+): number[] {
+  const size = radius * 2 + 1;
+  const patch = new Array<number>(size * size);
+  for (let py = -radius; py <= radius; py += 1) {
+    for (let px = -radius; px <= radius; px += 1) {
+      patch[(py + radius) * size + px + radius]
+        = Math.round(sampleLumaBilinear(level, x + px * step / level.scale, y + py * step / level.scale));
     }
   }
   return patch;
 }
 
 function getOpticalSurfaceSpan(id: VfxId): { x: number; y: number } {
+  if (id === 'pngOverlay') return { x: 48, y: 48 };
   if (id === 'greenVeins') return { x: 96, y: 110 };
   if (id === 'faceWound') return { x: 44, y: 44 };
   if (id === 'bulletHole') return { x: 44, y: 44 };
@@ -1961,9 +2035,11 @@ function getOpticalSurfaceSpan(id: VfxId): { x: number; y: number } {
 }
 
 /** Captures a 3x3 grid of image features from the exact frame at the placement click. */
-export function createOpticalSurfaceAnchor(frame: ImageData, x: number, y: number, id: VfxId): OpticalSurfaceAnchor | null {
+export function createOpticalSurfaceAnchor(frame: ImageData, x: number, y: number, id: VfxId, featurePatchSpan = 0): OpticalSurfaceAnchor | null {
   if (frame.width < SURFACE_PATCH_SIZE || frame.height < SURFACE_PATCH_SIZE) return null;
   const pyramid = createSurfaceLumaPyramid(frame);
+  const patchRadius = featurePatchSpan > 0 ? 8 : SURFACE_PATCH_RADIUS;
+  const patchStep = featurePatchSpan > 0 ? featurePatchSpan / (patchRadius * 2) : 1;
   const span = getOpticalSurfaceSpan(id);
   const centerX = Math.max(0, Math.min(frame.width - 1, x));
   const centerY = Math.max(0, Math.min(frame.height - 1, y));
@@ -1975,7 +2051,9 @@ export function createOpticalSurfaceAnchor(frame: ImageData, x: number, y: numbe
       features.push({
         x: featureX,
         y: featureY,
-        templates: pyramid.levels.map((level) => captureSurfacePatch(level, featureX / level.scale, featureY / level.scale)),
+        patchRadius,
+        patchStep,
+        templates: pyramid.levels.map((level) => captureSurfacePatch(level, featureX / level.scale, featureY / level.scale, patchRadius, patchStep)),
       });
     }
   }
@@ -1996,13 +2074,16 @@ function trackSurfacePointLK(
   feature: OpticalSurfaceFeature,
   previousPoint: { x: number; y: number },
 ): { x: number; y: number } {
+  const patchRadius = feature.patchRadius ?? SURFACE_PATCH_RADIUS;
+  const patchSize = patchRadius * 2 + 1;
+  const patchStep = feature.patchStep ?? 1;
   let estimateX = previousPoint.x / 4;
   let estimateY = previousPoint.y / 4;
   for (let levelIndex = pyramid.levels.length - 1; levelIndex >= 0; levelIndex -= 1) {
     const level = pyramid.levels[levelIndex];
     if (!level) continue;
     const template = feature.templates[levelIndex];
-    if (!template || template.length !== SURFACE_PATCH_SIZE * SURFACE_PATCH_SIZE) continue;
+    if (!template || template.length !== patchSize * patchSize) continue;
     if (levelIndex !== pyramid.levels.length - 1) {
       estimateX *= 2;
       estimateY *= 2;
@@ -2013,14 +2094,14 @@ function trackSurfacePointLK(
       let hyy = 0;
       let bx = 0;
       let by = 0;
-      for (let py = -SURFACE_PATCH_RADIUS; py <= SURFACE_PATCH_RADIUS; py += 1) {
-        for (let px = -SURFACE_PATCH_RADIUS; px <= SURFACE_PATCH_RADIUS; px += 1) {
-          const currentX = estimateX + px;
-          const currentY = estimateY + py;
+      for (let py = -patchRadius; py <= patchRadius; py += 1) {
+        for (let px = -patchRadius; px <= patchRadius; px += 1) {
+          const currentX = estimateX + px * patchStep / level.scale;
+          const currentY = estimateY + py * patchStep / level.scale;
           const current = sampleLumaBilinear(level, currentX, currentY);
           const gx = (sampleLumaBilinear(level, currentX + 1, currentY) - sampleLumaBilinear(level, currentX - 1, currentY)) * 0.5;
           const gy = (sampleLumaBilinear(level, currentX, currentY + 1) - sampleLumaBilinear(level, currentX, currentY - 1)) * 0.5;
-          const templateIndex = (py + SURFACE_PATCH_RADIUS) * SURFACE_PATCH_SIZE + px + SURFACE_PATCH_RADIUS;
+          const templateIndex = (py + patchRadius) * patchSize + px + patchRadius;
           const residual = template[templateIndex] - current;
           hxx += gx * gx;
           hxy += gx * gy;
@@ -2046,15 +2127,18 @@ function scoreSurfaceNcc(
   template: number[],
   centerX: number,
   centerY: number,
+  patchRadius = SURFACE_PATCH_RADIUS,
+  patchStep = 1,
 ): number {
   let templateSum = 0;
   let sampleSum = 0;
   let templateSquares = 0;
   let sampleSquares = 0;
   let cross = 0;
+  const patchSize = patchRadius * 2 + 1;
   for (let index = 0; index < template.length; index += 1) {
-    const px = index % SURFACE_PATCH_SIZE - SURFACE_PATCH_RADIUS;
-    const py = Math.floor(index / SURFACE_PATCH_SIZE) - SURFACE_PATCH_RADIUS;
+    const px = (index % patchSize - patchRadius) * patchStep / level.scale;
+    const py = (Math.floor(index / patchSize) - patchRadius) * patchStep / level.scale;
     const reference = template[index] ?? 0;
     const sample = sampleLumaBilinear(level, centerX + px, centerY + py);
     templateSum += reference;
@@ -2077,12 +2161,14 @@ function refineSurfacePeakSubpixel(
   x: number,
   y: number,
   centerScore: number,
+  patchRadius = SURFACE_PATCH_RADIUS,
+  patchStep = 1,
 ): { x: number; y: number } {
   const step = 0.5;
-  const left = scoreSurfaceNcc(level, template, x - step, y);
-  const right = scoreSurfaceNcc(level, template, x + step, y);
-  const top = scoreSurfaceNcc(level, template, x, y - step);
-  const bottom = scoreSurfaceNcc(level, template, x, y + step);
+  const left = scoreSurfaceNcc(level, template, x - step, y, patchRadius, patchStep);
+  const right = scoreSurfaceNcc(level, template, x + step, y, patchRadius, patchStep);
+  const top = scoreSurfaceNcc(level, template, x, y - step, patchRadius, patchStep);
+  const bottom = scoreSurfaceNcc(level, template, x, y + step, patchRadius, patchStep);
   const xDenominator = left - 2 * centerScore + right;
   const yDenominator = top - 2 * centerScore + bottom;
   const offsetX = Math.abs(xDenominator) > 1e-5 ? step * 0.5 * (left - right) / xDenominator : 0;
@@ -2100,6 +2186,8 @@ function refineSurfacePointNcc(
 ): { x: number; y: number; confidence: number } {
   const full = pyramid.levels[0];
   const template = feature.templates[0];
+  const patchRadius = feature.patchRadius ?? SURFACE_PATCH_RADIUS;
+  const patchStep = feature.patchStep ?? 1;
   if (!full || !template) return { ...estimate, confidence: -1 };
   let bestX = estimate.x;
   let bestY = estimate.y;
@@ -2108,7 +2196,7 @@ function refineSurfacePointNcc(
     for (let offsetX = -1.5; offsetX <= 1.501; offsetX += 0.5) {
       const candidateX = estimate.x + offsetX;
       const candidateY = estimate.y + offsetY;
-      const score = scoreSurfaceNcc(full, template, candidateX, candidateY);
+      const score = scoreSurfaceNcc(full, template, candidateX, candidateY, patchRadius, patchStep);
       if (score > best) {
         best = score;
         bestX = candidateX;
@@ -2116,7 +2204,7 @@ function refineSurfacePointNcc(
       }
     }
   }
-  const peak = refineSurfacePeakSubpixel(full, template, bestX, bestY, best);
+  const peak = refineSurfacePeakSubpixel(full, template, bestX, bestY, best, patchRadius, patchStep);
   return { ...peak, confidence: best };
 }
 
@@ -2129,6 +2217,8 @@ function recoverSurfacePointNcc(
   const coarseTemplate = feature.templates[2];
   const full = pyramid.levels[0];
   const fullTemplate = feature.templates[0];
+  const patchRadius = feature.patchRadius ?? SURFACE_PATCH_RADIUS;
+  const patchStep = feature.patchStep ?? 1;
   if (!coarse || !coarseTemplate || !full || !fullTemplate) return { ...around, confidence: -1 };
   const centerX = around.x / coarse.scale;
   const centerY = around.y / coarse.scale;
@@ -2139,7 +2229,7 @@ function recoverSurfacePointNcc(
     for (let x = -16; x <= 16; x += 1) {
       const candidateX = centerX + x;
       const candidateY = centerY + y;
-      const score = scoreSurfaceNcc(coarse, coarseTemplate, candidateX, candidateY);
+      const score = scoreSurfaceNcc(coarse, coarseTemplate, candidateX, candidateY, patchRadius, patchStep);
       if (score > coarseBest) {
         coarseBest = score;
         coarseX = candidateX;
@@ -2156,7 +2246,7 @@ function recoverSurfacePointNcc(
     for (let x = -6; x <= 6; x += 0.5) {
       const candidateX = fullX + x;
       const candidateY = fullY + y;
-      const score = scoreSurfaceNcc(full, fullTemplate, candidateX, candidateY);
+      const score = scoreSurfaceNcc(full, fullTemplate, candidateX, candidateY, patchRadius, patchStep);
       if (score > best) {
         best = score;
         bestX = candidateX;
@@ -2164,7 +2254,7 @@ function recoverSurfacePointNcc(
       }
     }
   }
-  const peak = refineSurfacePeakSubpixel(full, fullTemplate, bestX, bestY, best);
+  const peak = refineSurfacePeakSubpixel(full, fullTemplate, bestX, bestY, best, patchRadius, patchStep);
   return { ...peak, confidence: best };
 }
 
@@ -5120,6 +5210,147 @@ export interface VfxFrame {
   motionEchoBuffer?: MotionEchoBuffer | null;
   faceLandmarks?: FaceLandmarkPoint[][];
   muzzleRelightingEnabled?: boolean;
+  invalidate?: () => void;
+}
+
+interface PngOverlayTexture {
+  image: HTMLImageElement;
+  canvas: HTMLCanvasElement | null;
+  ready: boolean;
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (reason: Error) => void;
+  invalidators: Set<() => void>;
+}
+
+const pngOverlayTextures = new Map<string, PngOverlayTexture>();
+const PNG_OVERLAY_TEXTURE_LIMIT = 24;
+
+function buildPngOverlayTexture(texture: PngOverlayTexture, dataUrl: string): void {
+  if (texture.ready || texture.image.naturalWidth <= 0 || texture.image.naturalHeight <= 0) return;
+  const downsample = Math.min(1, 2048 / Math.max(texture.image.naturalWidth, texture.image.naturalHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(texture.image.naturalWidth * downsample));
+  canvas.height = Math.max(1, Math.round(texture.image.naturalHeight * downsample));
+  const context = canvas.getContext('2d');
+  if (!context) {
+    texture.reject(new Error('Could not prepare the transparent PNG overlay.'));
+    return;
+  }
+  context.drawImage(texture.image, 0, 0, canvas.width, canvas.height);
+  context.save();
+  context.globalCompositeOperation = 'source-atop';
+  const seed = dataUrl.length + (dataUrl.charCodeAt(32) || 0);
+  for (let index = 0; index < 900; index += 1) {
+    const x = rnd(seed + index * 17) * canvas.width;
+    const y = rnd(seed + index * 31 + 1) * canvas.height;
+    const size = 0.45 + rnd(seed + index * 43 + 2) * 1.4;
+    context.fillStyle = index % 2 === 0 ? 'rgba(255,255,255,0.11)' : 'rgba(8,8,10,0.13)';
+    context.fillRect(x, y, size, size);
+  }
+  context.restore();
+  texture.canvas = canvas;
+  texture.ready = true;
+  texture.resolve();
+  for (const invalidate of texture.invalidators) invalidate();
+  texture.invalidators.clear();
+}
+
+function getPngOverlayTexture(dataUrl: string): PngOverlayTexture {
+  const cached = pngOverlayTextures.get(dataUrl);
+  if (cached) {
+    pngOverlayTextures.delete(dataUrl);
+    pngOverlayTextures.set(dataUrl, cached);
+    return cached;
+  }
+  let resolveReady!: () => void;
+  let rejectReady!: (reason: Error) => void;
+  const promise = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  void promise.catch(() => {});
+  const image = new Image();
+  image.decoding = 'async';
+  const texture: PngOverlayTexture = {
+    image,
+    canvas: null,
+    ready: false,
+    promise,
+    resolve: resolveReady,
+    reject: rejectReady,
+    invalidators: new Set(),
+  };
+  image.onload = () => buildPngOverlayTexture(texture, dataUrl);
+  image.onerror = () => {
+    const error = new Error('The selected file could not be decoded as a transparent PNG.');
+    texture.reject(error);
+    pngOverlayTextures.delete(dataUrl);
+  };
+  image.src = dataUrl;
+  pngOverlayTextures.set(dataUrl, texture);
+  while (pngOverlayTextures.size > PNG_OVERLAY_TEXTURE_LIMIT) {
+    const oldest = pngOverlayTextures.keys().next().value;
+    if (oldest === undefined || oldest === dataUrl) break;
+    pngOverlayTextures.delete(oldest);
+  }
+  return texture;
+}
+
+/** Decodes and caches an imported image before arming its canvas placement. */
+export async function preparePngOverlay(dataUrl: string): Promise<{ width: number; height: number }> {
+  const texture = getPngOverlayTexture(dataUrl);
+  await texture.promise;
+  return { width: texture.image.naturalWidth, height: texture.image.naturalHeight };
+}
+
+function drawPngOverlay(
+  ctx: CanvasRenderingContext2D,
+  mark: VfxMark,
+  velocity: { x: number; y: number },
+  realisticBlend: boolean,
+  invalidate?: () => void,
+): void {
+  const overlay = mark.pngOverlay;
+  if (!overlay?.dataUrl) return;
+  const texture = getPngOverlayTexture(overlay.dataUrl);
+  if (!texture.ready || !texture.canvas) {
+    if (invalidate) texture.invalidators.add(invalidate);
+    return;
+  }
+  const width = Math.max(1, overlay.width || texture.image.naturalWidth);
+  const height = Math.max(1, overlay.height || texture.image.naturalHeight);
+  const left = mark.x - width * 0.5;
+  const top = mark.y - height * 0.5;
+  const speed = Math.hypot(velocity.x, velocity.y);
+  ctx.save();
+  if (speed > 130) {
+    const blurDistance = Math.min(24, speed * 0.018);
+    ctx.globalCompositeOperation = 'source-over';
+    for (let trail = 4; trail >= 1; trail -= 1) {
+      const amount = trail / 4;
+      ctx.globalAlpha = 0.075 * (1 - amount * 0.35);
+      ctx.drawImage(
+        texture.canvas,
+        left - velocity.x / speed * blurDistance * amount,
+        top - velocity.y / speed * blurDistance * amount,
+        width,
+        height,
+      );
+    }
+  }
+  if (realisticBlend) {
+    ctx.globalAlpha = 0.28;
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.drawImage(texture.canvas, left, top, width, height);
+    ctx.globalAlpha = 0.2;
+    ctx.globalCompositeOperation = 'overlay';
+    ctx.drawImage(texture.canvas, left, top, width, height);
+  }
+  ctx.globalAlpha = 0.92;
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.drawImage(texture.canvas, left, top, width, height);
+  ctx.restore();
 }
 
 const staticDecalCache = new Map<string, HTMLCanvasElement>();
@@ -5742,6 +5973,9 @@ export function drawVfxMarks(frame: VfxFrame): void {
         drawClonedSubject(ctx, m, width, height, subjectMask);
         break;
       case 'objectRemoval':
+        break;
+      case 'pngOverlay':
+        drawPngOverlay(ctx, m, velocity, realisticBlend, frame.invalidate);
         break;
       case 'squibHit':
         squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget), velocity);

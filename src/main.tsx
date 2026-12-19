@@ -5,7 +5,9 @@ import './index.css';
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch((error: unknown) => {
+    const appBase = new URL(import.meta.env.BASE_URL, window.location.href);
+    const serviceWorkerUrl = new URL('sw.js', appBase);
+    navigator.serviceWorker.register(serviceWorkerUrl.href).catch((error: unknown) => {
       console.error('Service worker registration failed:', error);
     });
   });
