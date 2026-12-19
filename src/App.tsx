@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+import { FaceLandmarker, FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
 import { Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, RefreshCw, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard, ChevronLeft, ChevronRight } from 'lucide-react';
 import Header from './components/Header';
-import EffectsPanel from './components/EffectsPanel';
+import EffectsPanel, { type EffectsPanelTab } from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
 import Timeline, { type TimelineAudioClip, type TimelineAudioTrack, type VideoSegment } from './components/Timeline';
 import UploadZone from './components/UploadZone';
@@ -16,6 +16,8 @@ import {
   createFaceVfxAnchor,
   createMotionLuma,
   drawVfxMarks,
+  captureMotionEchoFrame,
+  createMotionEchoBuffer,
   findScaleMotionMatch,
   findTrackedFace,
   getVfxBounds,
@@ -32,6 +34,7 @@ import {
   type ChromaKeyConfig,
   type FaceLandmarkPoint,
   type FaceVfxTarget,
+  type MotionEchoBuffer,
   type FiringAngle,
   type HollywoodVfxPreset,
   type VfxId,
@@ -54,6 +57,7 @@ import {
   type StudioAudioEngineId,
   type StudioAudioPresetId,
   type StudioAudioSettings,
+  type WeaponBurstMode,
 } from './fx/sound';
 import type { WeaponId } from './fx/sound';
 import { extensionFor, pickVideoMimeType } from './utils/media';
@@ -63,6 +67,7 @@ type ExportResolution = '720p' | '1080p' | '4k';
 type ProjectAspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 type ProjectMediaKind = 'video' | 'audio' | 'image';
 type AutoEditStyle = 'action' | 'zombie' | 'scifi';
+type WorkspaceTab = 'media' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma';
 
 interface ProjectMediaItem {
   id: number;
@@ -385,8 +390,10 @@ interface AutoFxProject {
     shakeIntensity: number;
     activeVfx: VfxId | null;
     activeWeapon: WeaponId;
+    activeBurstMode?: WeaponBurstMode;
     activeFiringAngle?: FiringAngle;
     activePresetId?: string;
+    muzzleRelightingEnabled?: boolean;
     projectAspectRatio?: ProjectAspectRatio;
     motionTrackEnabled: boolean;
     chromaEnabled: boolean;
@@ -802,6 +809,19 @@ export default function App() {
   const chromaBackgroundUrlRef = useRef<string | null>(null);
   const faceLandmarkerRef = useRef<FaceLandmarker | null>(null);
   const faceLandmarkerPromiseRef = useRef<Promise<FaceLandmarker> | null>(null);
+  const imageSegmenterRef = useRef<ImageSegmenter | null>(null);
+  const imageSegmenterPromiseRef = useRef<Promise<ImageSegmenter> | null>(null);
+  const subjectMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const subjectMaskFromRef = useRef<Float32Array | null>(null);
+  const subjectMaskToRef = useRef<Float32Array | null>(null);
+  const subjectMaskWidthRef = useRef(0);
+  const subjectMaskHeightRef = useRef(0);
+  const subjectMaskLabelIndexRef = useRef(-1);
+  const subjectMaskStepRef = useRef(0);
+  const subjectMaskImageDataRef = useRef<ImageData | null>(null);
+  const subjectInferenceFrameRef = useRef(0);
+  const lastSubjectInferenceTimeRef = useRef<number | null>(null);
+  const motionEchoBufferRef = useRef<MotionEchoBuffer | null>(null);
   const faceLandmarksRef = useRef<FaceLandmarkPoint[][]>([]);
   const lastFaceDetectionTimeRef = useRef<number | null>(null);
   const lastFaceVideoFrameTimeRef = useRef<number | null>(null);
@@ -848,7 +868,7 @@ export default function App() {
   const [isMediaBinDragOver, setIsMediaBinDragOver] = useState(false);
   const [isPreviewDragOver, setIsPreviewDragOver] = useState(false);
   const [isMediaBinCollapsed, setIsMediaBinCollapsed] = useState(false);
-  const [isEffectsPanelCollapsed, setIsEffectsPanelCollapsed] = useState(false);
+  const [workspaceTab, setWorkspaceTab] = useState<'media' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma'>('media');
   const [mediaBinMessage, setMediaBinMessage] = useState('');
   const [videoName, setVideoName] = useState('');
   const [isPlaying, setIsPlaying] = useState(false);
@@ -889,11 +909,13 @@ export default function App() {
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeVfx, setActiveVfx] = useState<VfxId | null>(null);
   const [automaticEffectIntegration, setAutomaticEffectIntegration] = useState(true);
+  const [muzzleRelightingEnabled, setMuzzleRelightingEnabled] = useState(true);
   const [titlePlacementArmed, setTitlePlacementArmed] = useState(false);
   const [objectRemovalMode, setObjectRemovalMode] = useState<'brush' | 'rectangle'>('brush');
   const [objectRemovalBrushSize, setObjectRemovalBrushSize] = useState(34);
   const [objectRemovalDraft, setObjectRemovalDraft] = useState<ObjectRemovalDraft | null>(null);
   const [activeWeapon, setActiveWeapon] = useState<WeaponId>('pistol9mm');
+  const [activeBurstMode, setActiveBurstMode] = useState<WeaponBurstMode>('single');
   const [activeFiringAngle, setActiveFiringAngle] = useState<FiringAngle>('right');
   const [activeHollywoodPreset, setActiveHollywoodPreset] = useState<HollywoodVfxPreset | null>(null);
   const [motionTrackEnabled, setMotionTrackEnabled] = useState(false);
@@ -1090,6 +1112,8 @@ export default function App() {
   motionTrackEnabledRef.current = motionTrackEnabled;
   const automaticEffectIntegrationRef = useRef(automaticEffectIntegration);
   automaticEffectIntegrationRef.current = automaticEffectIntegration;
+  const muzzleRelightingEnabledRef = useRef(muzzleRelightingEnabled);
+  muzzleRelightingEnabledRef.current = muzzleRelightingEnabled;
   const chromaEnabledRef = useRef(chromaEnabled);
   chromaEnabledRef.current = chromaEnabled;
   const chromaEyedropperActiveRef = useRef(chromaEyedropperActive);
@@ -1143,6 +1167,7 @@ export default function App() {
     }
     if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     faceLandmarkerRef.current?.close();
+    imageSegmenterRef.current?.close();
   }, []);
 
   const ensureFaceLandmarker = useCallback(async (): Promise<FaceLandmarker> => {
@@ -1195,10 +1220,50 @@ export default function App() {
     }
   }, []);
 
+  const ensureImageSegmenter = useCallback(async (): Promise<ImageSegmenter> => {
+    if (imageSegmenterRef.current) return imageSegmenterRef.current;
+    if (imageSegmenterPromiseRef.current) return imageSegmenterPromiseRef.current;
+    const loading = (async () => {
+      const appRoot = new URL(import.meta.env.BASE_URL, window.location.href);
+      const wasmRoot = new URL('mediapipe/wasm/', appRoot).href;
+      const modelUrl = new URL('models/selfie_segmenter.tflite', appRoot).href;
+      const vision = await FilesetResolver.forVisionTasks(wasmRoot);
+      const modelResponse = await fetch(modelUrl);
+      if (!modelResponse.ok) throw new Error(`El modelo de segmentación local respondió HTTP ${modelResponse.status}.`);
+      const modelAssetBuffer = new Uint8Array(await modelResponse.arrayBuffer());
+      const options = {
+        baseOptions: { modelAssetBuffer, delegate: 'GPU' as const },
+        runningMode: 'VIDEO' as const,
+        outputConfidenceMasks: true,
+        outputCategoryMask: true,
+      };
+      try {
+        return await ImageSegmenter.createFromOptions(vision, options);
+      } catch {
+        return ImageSegmenter.createFromOptions(vision, { ...options, baseOptions: { ...options.baseOptions, delegate: 'CPU' } });
+      }
+    })();
+    imageSegmenterPromiseRef.current = loading;
+    try {
+      const segmenter = await loading;
+      subjectMaskLabelIndexRef.current = segmenter.getLabels().findIndex((label) => /person|foreground/i.test(label));
+      imageSegmenterRef.current = segmenter;
+      return segmenter;
+    } catch (error) {
+      imageSegmenterPromiseRef.current = null;
+      throw error;
+    }
+  }, []);
+
   useEffect(() => {
-    const hasFaceEffects = isFaceVfx(activeVfx) || vfxMarks.some((mark) => isFaceVfx(mark.vfx));
+    const hasFaceEffects = isFaceVfx(activeVfx) || (muzzleRelightingEnabled && (activeVfx === 'muzzle' || vfxMarks.some((mark) => mark.vfx === 'muzzle'))) || vfxMarks.some((mark) => isFaceVfx(mark.vfx));
     if (hasFaceEffects) void ensureFaceLandmarker().catch(() => {});
-  }, [activeVfx, ensureFaceLandmarker, vfxMarks]);
+  }, [activeVfx, ensureFaceLandmarker, muzzleRelightingEnabled, vfxMarks]);
+
+  useEffect(() => {
+    const hasSubjectEffects = activeVfx === 'cinemaBokeh' || activeVfx === 'cloneScene' || vfxMarks.some((mark) => (mark.vfx === 'cinemaBokeh' || mark.vfx === 'cloneScene'));
+    if (hasSubjectEffects) void ensureImageSegmenter().catch(() => {});
+  }, [activeVfx, ensureImageSegmenter, vfxMarks]);
 
   const stopTimelinePlayback = () => {
     playbackActiveRef.current = false;
@@ -1363,7 +1428,7 @@ export default function App() {
         }
       }
       const editTime = getEditElapsed(time, activeSegments);
-      const faceDetectionNeeded = isFaceVfx(activeVfxRef.current) || marksRef.current.some((mark) => isFaceVfx(mark.vfx) && time >= mark.time);
+      const faceDetectionNeeded = isFaceVfx(activeVfxRef.current) || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle') || marksRef.current.some((mark) => (isFaceVfx(mark.vfx) || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
       if (faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
         lastFaceVideoFrameTimeRef.current = time;
         faceVideoFrameCountRef.current += 1;
@@ -1399,6 +1464,84 @@ export default function App() {
           );
         } else if (shouldInferFace) {
           faceLandmarksRef.current = [];
+        }
+      }
+      const subjectEffectNeeded = activeVfxRef.current === 'cinemaBokeh' || activeVfxRef.current === 'cloneScene' || marksRef.current.some((mark) => (mark.vfx === 'cinemaBokeh' || mark.vfx === 'cloneScene') && time >= mark.time);
+      if (subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
+        lastSubjectInferenceTimeRef.current = time;
+        subjectInferenceFrameRef.current += 1;
+        const shouldInferSubject = (subjectInferenceFrameRef.current - 1) % 3 === 0;
+        if (shouldInferSubject) {
+          try {
+            const inferenceTimestamp = performance.now();
+            imageSegmenterRef.current.segmentForVideo(video, inferenceTimestamp, (result) => {
+              const confidenceMasks = result.confidenceMasks;
+              const confidenceIndex = subjectMaskLabelIndexRef.current >= 0
+                ? subjectMaskLabelIndexRef.current
+                : confidenceMasks && confidenceMasks.length > 1 ? 1 : 0;
+              const mask = confidenceMasks?.[confidenceIndex];
+              let nextMask: Float32Array | null = null;
+              let maskWidth = 0;
+              let maskHeight = 0;
+              if (mask) {
+                nextMask = new Float32Array(mask.getAsFloat32Array());
+                maskWidth = mask.width;
+                maskHeight = mask.height;
+              } else if (result.categoryMask) {
+                const category = result.categoryMask;
+                nextMask = Float32Array.from(category.getAsUint8Array(), (value) => value === 0 ? 0 : 1);
+                maskWidth = category.width;
+                maskHeight = category.height;
+              }
+              if (nextMask) {
+                const currentMask = subjectMaskToRef.current;
+                subjectMaskWidthRef.current = maskWidth;
+                subjectMaskHeightRef.current = maskHeight;
+                subjectMaskFromRef.current = currentMask && currentMask.length === nextMask.length ? currentMask : new Float32Array(nextMask);
+                subjectMaskToRef.current = nextMask;
+                subjectMaskStepRef.current = 0;
+              }
+              result.close();
+            });
+          } catch {
+            subjectMaskToRef.current = null;
+            subjectMaskFromRef.current = null;
+          }
+        }
+        const targetMask = subjectMaskToRef.current;
+        if (targetMask) {
+          subjectMaskStepRef.current = Math.min(3, subjectMaskStepRef.current + 1);
+          const blend = subjectMaskStepRef.current / 3;
+          const fromMask = subjectMaskFromRef.current;
+          const maskWidth = subjectMaskWidthRef.current;
+          const maskHeight = subjectMaskHeightRef.current;
+          let maskCanvas = subjectMaskCanvasRef.current;
+          if (!maskCanvas) {
+            maskCanvas = document.createElement('canvas');
+            subjectMaskCanvasRef.current = maskCanvas;
+          }
+          if (maskCanvas.width !== maskWidth || maskCanvas.height !== maskHeight) {
+            maskCanvas.width = maskWidth;
+            maskCanvas.height = maskHeight;
+            subjectMaskImageDataRef.current = null;
+          }
+          const maskContext = maskCanvas.getContext('2d');
+          if (maskContext) {
+            let image = subjectMaskImageDataRef.current;
+            if (!image || image.width !== maskWidth || image.height !== maskHeight) {
+              image = maskContext.createImageData(maskWidth, maskHeight);
+              subjectMaskImageDataRef.current = image;
+            }
+            for (let i = 0; i < targetMask.length; i += 1) {
+              const confidence = Math.max(0, Math.min(1, (fromMask?.[i] ?? targetMask[i]) * (1 - blend) + targetMask[i] * blend));
+              const pixel = i * 4;
+              image.data[pixel] = 255;
+              image.data[pixel + 1] = 255;
+              image.data[pixel + 2] = 255;
+              image.data[pixel + 3] = Math.round(confidence * 255);
+            }
+            maskContext.putImageData(image, 0, 0);
+          }
         }
       }
       const currentAudioTrack = audioTrackRef.current;
@@ -1457,7 +1600,7 @@ export default function App() {
             mark.time <= time
           ) {
             const soundPreset = getVfxPresetForMark(mark);
-            playVfxSound(mark.vfx, mark.weapon, soundPreset?.seed ?? 0, soundPreset?.family ?? '');
+            playVfxSound(mark.vfx, mark.weapon, soundPreset?.seed ?? 0, soundPreset?.family ?? '', mark.burstMode);
             soundedMarkIdsRef.current.add(mark.id);
           }
         }
@@ -1710,6 +1853,11 @@ export default function App() {
       }
       latestFaceTargetsRef.current = faceTargets;
 
+      const speedEchoActive = frameMarks.some((mark) => mark.vfx === 'speedEcho' && time >= mark.time && time - mark.time <= 2.4);
+      if (speedEchoActive) {
+        motionEchoBufferRef.current ??= createMotionEchoBuffer();
+        captureMotionEchoFrame(motionEchoBufferRef.current, ctx.canvas, time);
+      }
       drawVfxMarks({
         ctx,
         width: w,
@@ -1741,6 +1889,10 @@ export default function App() {
         showSelection: !isExportingRef.current,
         selectionTransform: renderTransform,
         automaticEffectIntegration: automaticEffectIntegrationRef.current,
+        subjectMask: subjectMaskCanvasRef.current,
+        motionEchoBuffer: motionEchoBufferRef.current,
+        faceLandmarks: faceLandmarksRef.current,
+        muzzleRelightingEnabled: muzzleRelightingEnabledRef.current,
       });
       const exportState = exportStateRef.current;
       if (exportState) drawExportFrame(canvas, exportState.canvas);
@@ -1918,6 +2070,12 @@ export default function App() {
     editHistoryRef.current = { past: [], future: [], current: null, restoring: false };
     setEditHistoryAvailability({ canUndo: false, canRedo: false });
     setAutomaticEffectIntegration(true);
+    subjectMaskFromRef.current = null;
+    subjectMaskToRef.current = null;
+    subjectMaskStepRef.current = 0;
+    subjectInferenceFrameRef.current = 0;
+    lastSubjectInferenceTimeRef.current = null;
+    motionEchoBufferRef.current = null;
     addMediaFiles([file]);
     setExportError(null);
     setAutoEditMessage('');
@@ -1931,6 +2089,7 @@ export default function App() {
     setHasVideo(true);
     setActiveFilter('none');
     setActiveOverlay('none');
+    setMuzzleRelightingEnabled(true);
     setVfxMarks([]);
     setSegments([]);
     setSelectedSegmentId(null);
@@ -2061,11 +2220,17 @@ export default function App() {
     setSelectedSegmentId(remaining[0]?.id ?? null);
   };
 
-  const deleteSelectedAudioClip = () => {
-    if (selectedAudioClipId === null) return;
-    const remaining = (audioTrackRef.current?.clips ?? []).filter((clip) => clip.id !== selectedAudioClipId);
-    setAudioTrack((track) => track ? { ...track, clips: remaining } : track);
-    setSelectedAudioClipId(remaining[0]?.id ?? null);
+  const deleteSelectedItem = () => {
+    const markId = selectedVfxMarkId;
+    if (markId !== null && vfxMarks.some((mark) => mark.id === markId)) {
+      setVfxMarks((previous) => previous.filter((mark) => mark.id !== markId));
+      motionTrackersRef.current.delete(markId);
+      trackedPositionsRef.current.delete(markId);
+      faceTrackersRef.current.delete(markId);
+      setSelectedVfxMarkId(null);
+      return;
+    }
+    if (selectedAudioClipId !== null || selectedSegmentId !== null) deleteSelectedSegment();
   };
 
   const restoreEditSnapshot = (snapshot: EditHistorySnapshot) => {
@@ -2428,7 +2593,7 @@ export default function App() {
           x: Math.max(0, Math.min(currentCanvas.width, x)),
           y: Math.max(0, Math.min(currentCanvas.height, y)),
           time,
-          ...(vfx === 'muzzle' ? { weapon: activeWeapon, firingAngle: activeFiringAngle } : {}),
+          ...(vfx === 'muzzle' ? { weapon: activeWeapon, firingAngle: activeFiringAngle, burstMode: activeBurstMode } : {}),
           motionTrack: automaticEffectIntegrationRef.current && isMotionTrackableVfx(vfx),
           realisticBlend: automaticEffectIntegrationRef.current,
           ...(vfx === 'squibHit'
@@ -2632,7 +2797,7 @@ export default function App() {
       }
       setIsAutoEditing(false);
     }
-  }, [activeFiringAngle, activeWeapon, autoEditStyle, duration, ensureFaceLandmarker, isAutoEditing, language]);
+  }, [activeBurstMode, activeFiringAngle, activeWeapon, autoEditStyle, duration, ensureFaceLandmarker, isAutoEditing, language]);
 
   /* ---------- Marcas VFX ---------- */
   const changeAutomaticEffectIntegration = useCallback((enabled: boolean) => {
@@ -2736,6 +2901,8 @@ export default function App() {
           ...(motionTemplate ? { motionTemplate } : {}),
         });
         setSelectedVfxMarkId(null);
+        setSelectedSegmentId(null);
+        setSelectedAudioClipId(null);
         return;
       }
 
@@ -2750,7 +2917,7 @@ export default function App() {
         x: telekinesisSource?.x ?? normalizedX,
         y: telekinesisSource?.y ?? normalizedY,
         time: video.currentTime,
-        ...(activeVfx === 'muzzle' ? { weapon: activeWeapon } : {}),
+          ...(activeVfx === 'muzzle' ? { weapon: activeWeapon, burstMode: activeBurstMode } : {}),
         ...(activeVfx === 'muzzle' ? { firingAngle: activeFiringAngle } : {}),
         ...(activeHollywoodPreset ? { presetId: activeHollywoodPreset.id } : {}),
         ...(activeVfx === 'squibHit' ? { burstX: normalizedX, burstY: normalizedY } : {}),
@@ -2771,6 +2938,8 @@ export default function App() {
       };
       setVfxMarks((prev) => [...prev, mark]);
       setSelectedVfxMarkId(mark.id);
+      setSelectedSegmentId(null);
+      setSelectedAudioClipId(null);
       if (faceAnchor) {
         faceTrackersRef.current.set(mark.id, {
           faceX: faceAnchor.faceX,
@@ -2795,11 +2964,11 @@ export default function App() {
         });
         trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
       }
-      playVfxSound(mark.vfx, mark.weapon, activeHollywoodPreset?.seed ?? 0, activeHollywoodPreset?.family ?? '');
+      playVfxSound(mark.vfx, mark.weapon, activeHollywoodPreset?.seed ?? 0, activeHollywoodPreset?.family ?? '', mark.burstMode);
       soundedMarkIdsRef.current.add(mark.id);
       if (telekinesisSource) setPendingTelekinesis(null);
     },
-    [activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, automaticEffectIntegration, motionTrackEnabled, pendingTelekinesis],
+    [activeBurstMode, activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, automaticEffectIntegration, motionTrackEnabled, pendingTelekinesis],
   );
 
   const clearVfxMarks = () => {
@@ -2896,12 +3065,16 @@ export default function App() {
     };
     suppressCanvasClickRef.current = true;
     setSelectedVfxMarkId(mark.id);
+    setSelectedSegmentId(null);
+    setSelectedAudioClipId(null);
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const armTitlePlacement = (title: VfxTitle) => {
     setAutomaticEffectIntegration(true);
+    setSelectedSegmentId(null);
+    setSelectedAudioClipId(null);
     pendingTitleRef.current = { ...title };
     titlePlacementArmedRef.current = true;
     setTitlePlacementArmed(true);
@@ -3026,6 +3199,8 @@ export default function App() {
       };
       setVfxMarks((previous) => [...previous, mark]);
       setSelectedVfxMarkId(mark.id);
+      setSelectedSegmentId(null);
+      setSelectedAudioClipId(null);
       pendingTitleRef.current = null;
       titlePlacementArmedRef.current = false;
       setTitlePlacementArmed(false);
@@ -3346,7 +3521,9 @@ export default function App() {
       setShakeIntensity(state.shakeIntensity);
       setActiveVfx(state.activeVfx);
       setActiveWeapon(normalizeWeaponId(state.activeWeapon));
+      setActiveBurstMode(state.activeBurstMode === 'medium' || state.activeBurstMode === 'long' ? state.activeBurstMode : 'single');
       setActiveFiringAngle(normalizeFiringAngle(state.activeFiringAngle));
+      setMuzzleRelightingEnabled(state.muzzleRelightingEnabled ?? true);
       setActiveHollywoodPreset(getHollywoodVfxPreset(state.activePresetId) ?? null);
       setProjectAspectRatio(state.projectAspectRatio ?? '16:9');
       setHasSelectedProjectFormat(true);
@@ -3446,7 +3623,9 @@ export default function App() {
           shakeIntensity,
           activeVfx,
           activeWeapon,
+          activeBurstMode,
           activeFiringAngle,
+          muzzleRelightingEnabled,
           ...(activeHollywoodPreset ? { activePresetId: activeHollywoodPreset.id } : {}),
           projectAspectRatio,
           motionTrackEnabled,
@@ -3486,7 +3665,7 @@ export default function App() {
       const download = document.createElement('a');
       const baseName = videoName.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '_') || 'project';
       download.href = projectUrl;
-      download.download = `${baseName}.autofx.json`;
+      download.download = `${baseName}.afx`;
       document.body.appendChild(download);
       download.click();
       download.remove();
@@ -3756,15 +3935,7 @@ export default function App() {
         return;
       }
       if (event.key === 'Delete' || event.key === 'Backspace') {
-        if (selectedVfxMarkId !== null) {
-          setVfxMarks((previous) => previous.filter((mark) => mark.id !== selectedVfxMarkId));
-          motionTrackersRef.current.delete(selectedVfxMarkId);
-          trackedPositionsRef.current.delete(selectedVfxMarkId);
-          faceTrackersRef.current.delete(selectedVfxMarkId);
-          setSelectedVfxMarkId(null);
-        } else if (selectedSegmentId !== null || selectedAudioClipId !== null) {
-          deleteSelectedSegment();
-        }
+        deleteSelectedItem();
         event.preventDefault();
         return;
       }
@@ -3796,13 +3967,26 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    deleteSelectedSegment, handleSaveProject, isShortcutsOpen, redoEdit, selectedAudioClipId,
+    deleteSelectedItem, deleteSelectedSegment, handleSaveProject, isShortcutsOpen, redoEdit, selectedAudioClipId,
     selectedSegmentId, selectedVfxMarkId, splitAtPlayhead, startTimelinePlayback,
     stepFrame, stopTimelinePlayback, toggleFullscreen, togglePlay, undoEdit,
   ]);
 
   const editDuration = segments.reduce((total, segment) => total + getSegmentEditDuration(segment), 0);
   const editCurrentTime = getEditElapsed(currentTime, segments);
+  const changeWorkspaceTab = (tab: WorkspaceTab) => {
+    setWorkspaceTab(tab);
+    if (tab !== 'vfx') {
+      setActiveVfx(null);
+      setActiveHollywoodPreset(null);
+      setPendingTelekinesis(null);
+    }
+    if (tab !== 'titles') {
+      titlePlacementArmedRef.current = false;
+      pendingTitleRef.current = null;
+      setTitlePlacementArmed(false);
+    }
+  };
   const autoSaveTimeBucket = Math.floor(currentTime / 5);
   const autoSaveClock = isPlaying ? autoSaveTimeBucket : currentTime;
 
@@ -3830,7 +4014,7 @@ export default function App() {
         version: 1,
         video: { name: video.name, type: video.type, lastModified: video.lastModified, dataUrl: '', duration },
         state: {
-          currentTime, activeFilter, activeOverlay, shakeIntensity, activeVfx, activeWeapon, activeFiringAngle,
+          currentTime, activeFilter, activeOverlay, shakeIntensity, activeVfx, activeWeapon, activeBurstMode, activeFiringAngle, muzzleRelightingEnabled,
           ...(activeHollywoodPreset ? { activePresetId: activeHollywoodPreset.id } : {}),
           projectAspectRatio, motionTrackEnabled, chromaEnabled, chromaKeyColor, chromaPreset,
           chromaSimilarity, chromaEdgeSmoothness, chromaBackgroundName, chromaEyedropperActive,
@@ -3863,7 +4047,7 @@ export default function App() {
     }, 1200);
     return () => window.clearTimeout(timer);
   }, [
-    activeFilter, activeFiringAngle, activeOverlay, activeVfx, activeWeapon, audioTrack, autoSaveEnabled,
+    activeBurstMode, activeFilter, activeFiringAngle, activeOverlay, activeVfx, activeWeapon, audioTrack, autoSaveEnabled, muzzleRelightingEnabled,
     autoSaveClock, chromaBackgroundName, chromaEdgeSmoothness, chromaEnabled, chromaEyedropperActive,
     chromaKeyColor, chromaPreset, chromaSimilarity, duration, exportFileName, exportFrameRate,
     exportQuality, exportResolution, hasVideo, isExporting, isOpeningProject, motionTrackEnabled, pendingTelekinesis,
@@ -3891,7 +4075,7 @@ export default function App() {
 
   useEffect(() => {
     renderDirtyRef.current = true;
-  }, [activeFilter, activeOverlay, chromaBackgroundName, chromaEdgeSmoothness, chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaSimilarity, hasVideo, isExporting, objectRemovalDraft, pendingTelekinesis, previewPlaybackQuality, projectAspectRatio, selectedVfxMarkId, segments, shakeIntensity, vfxMarks]);
+  }, [activeFilter, activeOverlay, activeVfx, chromaBackgroundName, chromaEdgeSmoothness, chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaSimilarity, hasVideo, isExporting, muzzleRelightingEnabled, objectRemovalDraft, pendingTelekinesis, previewPlaybackQuality, projectAspectRatio, selectedVfxMarkId, segments, shakeIntensity, vfxMarks]);
 
   return (
     <div className="flex h-full flex-col bg-night-950 font-body">
@@ -3912,10 +4096,6 @@ export default function App() {
         isExporting={isExporting}
         updateReady={updateReady}
         onRestartAndUpdate={() => void window.autoFxUpdater?.restartAndInstall()}
-        canUndo={editHistoryAvailability.canUndo}
-        canRedo={editHistoryAvailability.canRedo}
-        onUndo={undoEdit}
-        onRedo={redoEdit}
       />
       {autoEditToast && (
         <div role="status" aria-live="polite" className="fixed right-4 top-16 z-[80] flex max-w-[min(92vw,34rem)] items-start gap-3 rounded-xl border border-neon-cyan/40 bg-night-900/95 px-4 py-3 text-xs text-cyan-50 shadow-2xl backdrop-blur">
@@ -3943,7 +4123,7 @@ export default function App() {
       <input
         ref={projectFileInputRef}
         type="file"
-        accept=".autofx.json,application/json"
+        accept=".afx,.autofx.json,application/json"
         className="hidden"
         onChange={(event) => {
           const file = event.target.files?.[0];
@@ -3963,7 +4143,29 @@ export default function App() {
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <section className={`flex w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 transition-all md:h-full md:border-b-0 md:border-r ${isMediaBinCollapsed ? 'h-10 md:w-12' : 'h-56 md:w-[28rem] xl:w-[32rem]'}`} aria-label="Pestañas de espacio de trabajo">
+          {isMediaBinCollapsed ? (
+            <button type="button" onClick={() => setIsMediaBinCollapsed(false)} aria-expanded={false} aria-label="Expandir panel del espacio de trabajo" title="Expandir panel" className="flex h-full w-full items-center justify-center text-gray-400 transition hover:bg-night-800 hover:text-white">
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          ) : (
+            <>
+              <nav className="flex h-11 flex-shrink-0 items-stretch gap-0.5 overflow-x-auto border-b border-night-700 px-1.5" aria-label="Paneles principales">
+                {([
+                  ['media', 'Medios'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'Efectos (LUTs)'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'],
+                ] as Array<[WorkspaceTab, string]>).map(([tab, label]) => (
+                  <button key={tab} type="button" onClick={() => changeWorkspaceTab(tab)} aria-pressed={workspaceTab === tab} className={`min-w-fit flex-1 whitespace-nowrap border-b-2 px-2 text-[10px] font-semibold transition ${workspaceTab === tab ? 'border-neon-cyan bg-neon-cyan/10 text-cyan-100' : 'border-transparent text-gray-500 hover:bg-night-800 hover:text-gray-200'}`}>
+                    {label}
+                  </button>
+                ))}
+                <button type="button" onClick={() => setIsMediaBinCollapsed(true)} aria-expanded={true} aria-label="Contraer panel del espacio de trabajo" title="Contraer panel" className="ml-1 flex w-7 flex-shrink-0 items-center justify-center text-gray-500 transition hover:bg-night-800 hover:text-white">
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+              </nav>
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {workspaceTab === 'media' && (
         <aside
           onDragEnter={(event) => { event.preventDefault(); setIsMediaBinDragOver(true); }}
           onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; }}
@@ -3972,19 +4174,13 @@ export default function App() {
             if (!(related instanceof Node) || !event.currentTarget.contains(related)) setIsMediaBinDragOver(false);
           }}
           onDrop={handleMediaBinDrop}
-          className={`flex ${isMediaBinCollapsed ? 'h-10 md:w-12 [&>*:not(.media-bin-toggle)]:hidden' : 'h-44 md:w-56'} w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 transition-all md:h-full md:border-b-0 md:border-r ${isMediaBinDragOver ? 'bg-neon-blue/10' : ''}`}
+          className={`flex h-full min-h-0 w-full flex-shrink-0 flex-col border-b border-night-700 transition-colors ${isMediaBinDragOver ? 'bg-neon-blue/10' : ''}`}
         >
-          <button type="button" onClick={() => setIsMediaBinCollapsed(false)} aria-expanded={false} aria-label="Expand project media" title="Expand media" className={`media-bin-toggle h-full items-center justify-center text-gray-400 transition hover:bg-night-800 hover:text-white ${isMediaBinCollapsed ? 'flex' : 'hidden'}`}>
-            <ChevronRight className="h-4 w-4" />
-          </button>
           <div className="flex items-center justify-between border-b border-night-700 px-3 py-3">
             <div className="min-w-0">
               <h2 className="text-xs font-semibold uppercase tracking-widest text-gray-200">Medios del Proyecto</h2>
               <p className="mt-0.5 text-[10px] text-gray-500">{projectMedia.length} archivos · arrastra a la línea de tiempo</p>
             </div>
-            <button type="button" onClick={() => setIsMediaBinCollapsed(true)} aria-expanded={true} aria-label="Collapse project media" title="Collapse media" className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-gray-500 transition hover:bg-night-800 hover:text-white">
-              <ChevronLeft className="h-4 w-4" />
-            </button>
             <button
               type="button"
               onClick={() => mediaBinInputRef.current?.click()}
@@ -4057,10 +4253,11 @@ export default function App() {
           </div>
           {projectMedia.length > 0 && <p className="border-t border-night-700 px-3 py-2 text-[10px] text-gray-500">Clic para cargar · arrastra a Video o Música</p>}
         </aside>
+                )}
+        {workspaceTab !== 'media' && (
         <EffectsPanel
           language={language}
-          collapsed={isEffectsPanelCollapsed}
-          onToggleCollapsed={() => setIsEffectsPanelCollapsed((collapsed) => !collapsed)}
+          activeTab={(workspaceTab === 'filters' ? 'auto' : workspaceTab) as EffectsPanelTab}
           autoEditStyle={autoEditStyle}
           onAutoEditStyleChange={setAutoEditStyle}
           hasVideo={hasVideo && !!duration}
@@ -4073,11 +4270,12 @@ export default function App() {
           activeOverlay={activeOverlay}
           activeVfx={activeVfx}
           activeWeapon={activeWeapon}
+          activeBurstMode={activeBurstMode}
           activeFiringAngle={activeFiringAngle}
           selectedPresetId={activeHollywoodPreset?.id ?? null}
           motionTrackEnabled={motionTrackEnabled}
           automaticEffectIntegration={automaticEffectIntegration}
-          hasSelectedVfxMark={selectedVfxMarkId !== null || titlePlacementArmed}
+          muzzleRelightingEnabled={muzzleRelightingEnabled}
           chromaEnabled={chromaEnabled}
           chromaKeyColor={chromaKeyColor}
           chromaPreset={chromaPreset}
@@ -4100,6 +4298,7 @@ export default function App() {
             setActiveWeapon(weapon);
             setActiveHollywoodPreset(null);
           }}
+          onBurstModeChange={setActiveBurstMode}
           onFiringAngleChange={(angle) => {
             setActiveFiringAngle(angle);
             setActiveHollywoodPreset(null);
@@ -4109,6 +4308,8 @@ export default function App() {
             if (preset) {
               setAutomaticEffectIntegration(true);
               setActiveVfx(preset.effect);
+              setSelectedSegmentId(null);
+              setSelectedAudioClipId(null);
               if (preset.weapon) setActiveWeapon(preset.weapon);
               if (preset.firingAngle) setActiveFiringAngle(preset.firingAngle);
               setSelectedVfxMarkId(null);
@@ -4119,7 +4320,7 @@ export default function App() {
             setMotionTrackEnabled(enabled);
             latestTrackingFrameRef.current = null;
           }}
-          onAutomaticEffectIntegrationChange={changeAutomaticEffectIntegration}
+          onMuzzleRelightingChange={setMuzzleRelightingEnabled}
           onChromaEnabledChange={(enabled) => {
             setChromaEnabled(enabled);
             if (!enabled) setChromaEyedropperActive(false);
@@ -4141,41 +4342,31 @@ export default function App() {
           selectedTitle={vfxMarks.find((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')?.title ?? null}
           onPlaceTitle={armTitlePlacement}
           onUpdateSelectedTitle={(patch) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title' && mark.title ? { ...mark, title: { ...mark.title, ...patch } } : mark))}
-          onCancelTitlePlacement={() => {
-            titlePlacementArmedRef.current = false;
-            pendingTitleRef.current = null;
-            setTitlePlacementArmed(false);
-          }}
           onVfxChange={(id) => {
             titlePlacementArmedRef.current = false;
             pendingTitleRef.current = null;
             setTitlePlacementArmed(false);
             setActiveVfx(id);
             setActiveHollywoodPreset(null);
-            if (id !== null) setAutomaticEffectIntegration(true);
+            if (id !== null) {
+              setAutomaticEffectIntegration(true);
+              setSelectedSegmentId(null);
+              setSelectedAudioClipId(null);
+            }
             if (id !== null || !vfxMarks.some((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')) setSelectedVfxMarkId(null);
             setPendingTelekinesis(null);
           }}
           onFaceTrackingRetry={() => void ensureFaceLandmarker().catch(() => {})}
           onAutoEdit={() => void handleAutoEdit()}
         />
+        )}
+              </div>
+            </>
+          )}
+        </section>
 
         <main className="flex min-h-0 flex-1 flex-col">
           <div className="bg-editor-grid relative flex min-h-0 flex-1 items-center justify-center p-2 md:p-4">
-            {isEffectsPanelCollapsed && (activeVfx !== null || selectedVfxMarkId !== null || titlePlacementArmed) && (
-              <button
-                type="button"
-                role="switch"
-                aria-checked={automaticEffectIntegration}
-                onClick={() => changeAutomaticEffectIntegration(!automaticEffectIntegration)}
-                className={`absolute left-4 top-4 z-30 flex max-w-[min(90%,30rem)] items-center gap-3 rounded-xl border px-4 py-3 text-left text-xs font-bold shadow-xl backdrop-blur ${automaticEffectIntegration ? 'border-cyan-300/60 bg-night-950/90 text-cyan-50' : 'border-night-500 bg-night-950/90 text-gray-200'}`}
-              >
-                <span>⚡ {language === 'es' ? 'Activar Efecto Automático (Seguimiento y Fusión Real)' : 'Enable Automatic Effects (Tracking and Real Blend)'}</span>
-                <span className={`relative h-5 w-9 flex-shrink-0 rounded-full ${automaticEffectIntegration ? 'bg-cyan-400' : 'bg-night-600'}`} aria-hidden="true">
-                  <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${automaticEffectIntegration ? 'left-[18px]' : 'left-0.5'}`} />
-                </span>
-              </button>
-            )}
             {/* Elemento de video oculto: alimenta el canvas */}
             <video ref={videoRef} src="" className="hidden" playsInline crossOrigin="anonymous" />
             <canvas
@@ -4252,8 +4443,10 @@ export default function App() {
           {exportError && (
             <p className="bg-red-950/60 px-4 py-2 text-center text-xs text-red-300">{exportError}</p>
           )}
+          </main>
+        </div>
 
-          <Timeline
+        <Timeline
             hasVideo={hasVideo}
             videoName={videoName}
             duration={duration}
@@ -4262,7 +4455,16 @@ export default function App() {
             activeOverlay={activeOverlay}
             vfxMarks={vfxMarks}
             onClearVfx={clearVfxMarks}
-            onSelectVfxMark={setSelectedVfxMarkId}
+            canUndo={editHistoryAvailability.canUndo}
+            canRedo={editHistoryAvailability.canRedo}
+            onUndo={undoEdit}
+            onRedo={redoEdit}
+            hasSelectedItem={(selectedVfxMarkId !== null && vfxMarks.some((mark) => mark.id === selectedVfxMarkId)) || selectedAudioClipId !== null || selectedSegmentId !== null}
+            onDeleteSelected={deleteSelectedItem}
+            showAutomaticEffectToggle={activeVfx !== null || selectedVfxMarkId !== null || titlePlacementArmed}
+            automaticEffectIntegration={automaticEffectIntegration}
+            onAutomaticEffectIntegrationChange={changeAutomaticEffectIntegration}
+            onSelectVfxMark={(id) => { setSelectedVfxMarkId(id); setSelectedSegmentId(null); setSelectedAudioClipId(null); }}
             selectedVfxMarkId={selectedVfxMarkId}
             segments={segments}
             selectedSegmentId={selectedSegmentId}
@@ -4272,8 +4474,7 @@ export default function App() {
             editDuration={editDuration}
             editCurrentTime={editCurrentTime}
             onSplit={splitAtPlayhead}
-            onDeleteSegment={deleteSelectedSegment}
-            onSelectSegment={(id) => { setSelectedAudioClipId(null); setSelectedSegmentId(id); }}
+            onSelectSegment={(id) => { setSelectedVfxMarkId(null); setSelectedAudioClipId(null); setSelectedSegmentId(id); }}
             onTrimSegment={trimSegment}
             onMoveSegment={moveSegment}
             onSegmentSpeedChange={changeSegmentSpeed}
@@ -4289,16 +4490,14 @@ export default function App() {
             onAudioRemove={removeAudioTrack}
             onAudioVolumeChange={changeAudioVolume}
             onAudioOffsetChange={changeAudioOffset}
-            onSelectAudioClip={(id) => { setSelectedSegmentId(null); setSelectedAudioClipId(id); }}
+            onSelectAudioClip={(id) => { setSelectedVfxMarkId(null); setSelectedSegmentId(null); setSelectedAudioClipId(id); }}
             onMoveAudioClip={moveAudioClip}
             onTrimAudioClip={trimAudioClip}
-            onDeleteAudioClip={deleteSelectedAudioClip}
             videoVolume={videoVolume}
             onVideoVolumeChange={changeVideoVolume}
             masterAudioLevel={masterAudioLevel}
             onMediaDrop={handleTimelineMediaDrop}
-          />
-        </main>
+        />
       </div>
       {isShortcutsOpen && (
         <div className="fixed inset-0 z-[140] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget) setIsShortcutsOpen(false); }}>

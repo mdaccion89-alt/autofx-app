@@ -4,6 +4,18 @@ export type WeaponId =
   | 'pistol9mm' | 'acp45' | 'revolver' | 'smg' | 'ar15' | 'ak47' | 'shotgun' | 'sniper50' | 'minigun' | 'sciFiPlasma' | 'flintlock' | 'silenced'
   | 'assaultRifle' | 'sniper' | 'sciFiLaser';
 
+export type WeaponBurstMode = 'single' | 'medium' | 'long';
+
+export function getBurstShotCount(mode: WeaponBurstMode = 'single'): number {
+  return mode === 'long' ? 6 : mode === 'medium' ? 3 : 1;
+}
+
+export function getBurstShotInterval(weapon: WeaponId): number {
+  if (weapon === 'minigun') return 0.075;
+  if (weapon === 'shotgun' || weapon === 'flintlock' || weapon === 'revolver' || weapon === 'sniper' || weapon === 'sniper50') return 0.22;
+  return 0.14;
+}
+
 interface NoiseOptions {
   duration: number;
   peak: number;
@@ -38,6 +50,7 @@ interface GunshotLayers {
 let audioContext: AudioContext | null = null;
 let recordingDestination: MediaStreamAudioDestinationNode | null = null;
 let masterAnalyser: AnalyserNode | null = null;
+let audioScheduleOffset = 0;
 
 export type StudioAudioPresetId = 'cinema' | 'dialogue' | 'clean' | 'custom';
 export type StudioAudioEngineId = 'denoise' | 'voiceEq' | 'deEsserCompressor' | 'masteringLimiter';
@@ -533,7 +546,7 @@ function addEnvelope(
 }
 
 function playNoise(context: AudioContext, options: NoiseOptions): void {
-  const start = context.currentTime + (options.delay ?? 0);
+  const start = context.currentTime + audioScheduleOffset + (options.delay ?? 0);
   const source = context.createBufferSource();
   const filter = context.createBiquadFilter();
   const gain = context.createGain();
@@ -553,7 +566,7 @@ function playNoise(context: AudioContext, options: NoiseOptions): void {
 }
 
 function playTone(context: AudioContext, options: ToneOptions): void {
-  const start = context.currentTime + (options.delay ?? 0);
+  const start = context.currentTime + audioScheduleOffset + (options.delay ?? 0);
   const oscillator = context.createOscillator();
   const gain = context.createGain();
   const filter = options.filter ? context.createBiquadFilter() : null;
@@ -586,14 +599,64 @@ function playLayeredGunshot(context: AudioContext, layers: GunshotLayers): void 
   layers.echoes.forEach((layer) => playNoise(context, layer));
 }
 
+const METAL_CASING_CLINKS: Partial<Record<WeaponId, { delay: number; pitch: number }>> = {
+  pistol9mm: { delay: 1.02, pitch: 1.2 },
+  acp45: { delay: 1.04, pitch: 0.92 },
+  revolver: { delay: 1.08, pitch: 0.9 },
+  smg: { delay: 1.02, pitch: 1.12 },
+  silenced: { delay: 1.02, pitch: 1.08 },
+  ar15: { delay: 1.08, pitch: 0.94 },
+  assaultRifle: { delay: 1.08, pitch: 0.94 },
+  ak47: { delay: 1.09, pitch: 0.82 },
+  sniper: { delay: 1.15, pitch: 0.72 },
+  sniper50: { delay: 1.17, pitch: 0.62 },
+  shotgun: { delay: 1.05, pitch: 0.78 },
+  minigun: { delay: 1.18, pitch: 0.56 },
+};
+
+function playCasingClink(context: AudioContext, weapon: WeaponId): void {
+  const profile = METAL_CASING_CLINKS[weapon];
+  if (!profile) return;
+  playNoise(context, {
+    duration: 0.075,
+    peak: 0.055,
+    filter: 'bandpass',
+    startFrequency: 6800 * profile.pitch,
+    endFrequency: 1900 * profile.pitch,
+    q: 2.4,
+    attack: 0.001,
+    delay: profile.delay,
+  });
+  playTone(context, {
+    duration: 0.19,
+    peak: 0.06,
+    type: 'sine',
+    startFrequency: 3900 * profile.pitch,
+    endFrequency: 1150 * profile.pitch,
+    filter: 'bandpass',
+    filterFrequency: 5200,
+    delay: profile.delay + 0.002,
+  });
+  playTone(context, {
+    duration: 0.12,
+    peak: 0.035,
+    type: 'triangle',
+    startFrequency: 2350 * profile.pitch,
+    endFrequency: 740 * profile.pitch,
+    filter: 'lowpass',
+    filterFrequency: 3400,
+    delay: profile.delay + 0.01,
+  });
+}
+
 const PROCEDURAL_WEAPON_PROFILES: Record<string, { crack: number; body: number; tail: number; pitch: number; silenced?: boolean; plasma?: boolean; burst?: number }> = {
   pistol9mm: { crack: 6200, body: 132, tail: 0.2, pitch: 1 },
   acp45: { crack: 5100, body: 84, tail: 0.28, pitch: 0.82 },
   revolver: { crack: 7900, body: 74, tail: 0.5, pitch: 0.91 },
-  smg: { crack: 6600, body: 118, tail: 0.22, pitch: 1.08, burst: 2 },
+  smg: { crack: 6600, body: 118, tail: 0.22, pitch: 1.08 },
   ar15: { crack: 9400, body: 102, tail: 0.36, pitch: 1.12 },
   ak47: { crack: 5900, body: 68, tail: 0.47, pitch: 0.86 },
-  minigun: { crack: 7200, body: 94, tail: 0.3, pitch: 0.98, burst: 4 },
+  minigun: { crack: 7200, body: 94, tail: 0.3, pitch: 0.98 },
   sciFiPlasma: { crack: 3400, body: 620, tail: 0.32, pitch: 1.23, plasma: true },
   flintlock: { crack: 4200, body: 55, tail: 0.58, pitch: 0.72 },
   silenced: { crack: 1900, body: 116, tail: 0.13, pitch: 0.94, silenced: true },
@@ -670,9 +733,14 @@ function playProceduralWeaponShot(context: AudioContext, weapon: WeaponId, seed:
 }
 
 /** Builds each weapon shot from a broadband crack, supersonic snap, body, mechanism, and outdoor reflections. */
-export function playGunshot(weapon: WeaponId = 'pistol9mm', seed = 0): void {
+export function playGunshot(weapon: WeaponId = 'pistol9mm', seed = 0, burstMode: WeaponBurstMode = 'single'): void {
   void withAudioContext((context) => {
-    switch (weapon) {
+    const shotCount = getBurstShotCount(burstMode);
+    const interval = getBurstShotInterval(weapon);
+    try {
+      for (let shotIndex = 0; shotIndex < shotCount; shotIndex += 1) {
+        audioScheduleOffset = shotIndex * interval;
+        switch (weapon) {
       case 'pistol9mm':
         playLayeredGunshot(context, {
           cracks: [
@@ -768,9 +836,14 @@ export function playGunshot(weapon: WeaponId = 'pistol9mm', seed = 0): void {
       case 'minigun':
       case 'sciFiPlasma':
       case 'flintlock':
-      case 'silenced':
-        playProceduralWeaponShot(context, weapon, seed);
-        break;
+          case 'silenced':
+            playProceduralWeaponShot(context, weapon, seed + shotIndex * 17);
+            break;
+        }
+        playCasingClink(context, weapon);
+      }
+    } finally {
+      audioScheduleOffset = 0;
     }
   });
 }

@@ -35,6 +35,15 @@ interface TimelineProps {
   activeOverlay: OverlayId;
   vfxMarks: VfxMark[];
   onClearVfx: () => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  hasSelectedItem: boolean;
+  onDeleteSelected: () => void;
+  showAutomaticEffectToggle: boolean;
+  automaticEffectIntegration: boolean;
+  onAutomaticEffectIntegrationChange: (enabled: boolean) => void;
   onSelectVfxMark: (id: number) => void;
   selectedVfxMarkId: number | null;
   segments: VideoSegment[];
@@ -45,7 +54,6 @@ interface TimelineProps {
   editDuration: number;
   editCurrentTime: number;
   onSplit: () => void;
-  onDeleteSegment: () => void;
   onSelectSegment: (id: number) => void;
   onTrimSegment: (id: number, edge: 'start' | 'end', time: number) => void;
   onMoveSegment: (id: number, start: number) => void;
@@ -65,7 +73,6 @@ interface TimelineProps {
   onSelectAudioClip: (id: number) => void;
   onMoveAudioClip: (id: number, start: number) => void;
   onTrimAudioClip: (id: number, edge: 'start' | 'end', time: number) => void;
-  onDeleteAudioClip: () => void;
   videoVolume: number;
   onVideoVolumeChange: (volume: number) => void;
   masterAudioLevel: number;
@@ -89,10 +96,12 @@ function formatTimelineTime(time: number): string {
 export default function Timeline(props: TimelineProps) {
   const {
     hasVideo, videoName, duration, currentTime, activeFilter, activeOverlay, vfxMarks, onClearVfx,
+    canUndo, canRedo, onUndo, onRedo, hasSelectedItem, onDeleteSelected, showAutomaticEffectToggle,
+    automaticEffectIntegration, onAutomaticEffectIntegrationChange,
     onSelectVfxMark, selectedVfxMarkId, segments, selectedSegmentId, selectedAudioClipId, manualMode,
-    language, editDuration, editCurrentTime, onSplit, onDeleteSegment, onSelectSegment, onTrimSegment,
+    language, editDuration, editCurrentTime, onSplit, onSelectSegment, onTrimSegment,
     onMoveSegment, onSegmentSpeedChange, onSegmentReverseChange, onOpenShortcuts, onMoveVfxMark, onMoveTitleMark, onTrimTitleMark, onSeek, onSeekEditTime, audioTrack, onAudioSelect, onAudioRemove, onAudioVolumeChange,
-    onAudioOffsetChange, onSelectAudioClip, onMoveAudioClip, onTrimAudioClip, onDeleteAudioClip,
+    onAudioOffsetChange, onSelectAudioClip, onMoveAudioClip, onTrimAudioClip,
     videoVolume, onVideoVolumeChange, masterAudioLevel, onMediaDrop,
   } = props;
   const [dropTarget, setDropTarget] = useState<'video' | 'music' | null>(null);
@@ -229,7 +238,9 @@ export default function Timeline(props: TimelineProps) {
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-gray-400"><Video className="h-3.5 w-3.5 text-neon-blue" />{language === 'es' ? 'Línea de tiempo' : 'Timeline'}</h3>
         <div className="flex flex-wrap items-center gap-2">
-          <button onClick={onSplit} disabled={!manualMode || !splitEnabled} title={language === 'es' ? 'Cortar el clip seleccionado en el cabezal de reproducción (Ctrl+B)' : 'Split the selected clip at the playhead (Ctrl+B)'} className="flex items-center gap-1.5 rounded-md border border-night-600 bg-night-800 px-2.5 py-1 text-[11px] font-medium text-gray-300 transition hover:border-neon-cyan/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"><Scissors className="h-3 w-3" />{language === 'es' ? 'Tijera' : 'Scissors'}<kbd className="ml-1 rounded border border-night-600 px-1 text-[9px] text-gray-500">Ctrl+B</kbd></button>
+          <button type="button" onClick={onUndo} disabled={!canUndo} title="Deshacer (Ctrl+Z)" className="flex items-center gap-1.5 rounded-md border border-neon-violet/40 bg-neon-violet/10 px-2.5 py-1 text-[11px] font-semibold text-violet-100 transition hover:border-neon-violet disabled:cursor-not-allowed disabled:opacity-40">↩ Deshacer</button>
+          <button type="button" onClick={onRedo} disabled={!canRedo} title="Rehacer (Ctrl+Y)" className="flex items-center gap-1.5 rounded-md border border-neon-cyan/40 bg-neon-cyan/10 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 transition hover:border-neon-cyan disabled:cursor-not-allowed disabled:opacity-40">↪ Rehacer</button>
+          <button onClick={onSplit} disabled={!manualMode || !splitEnabled} title={language === 'es' ? 'Cortar el clip seleccionado en el cabezal de reproducción (Ctrl+B)' : 'Split the selected clip at the playhead (Ctrl+B)'} className="flex items-center gap-1.5 rounded-md border border-night-600 bg-night-800 px-2.5 py-1 text-[11px] font-medium text-gray-300 transition hover:border-neon-cyan/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-40">✂ Tijera<kbd className="ml-1 rounded border border-night-600 px-1 text-[9px] text-gray-500">Ctrl+B</kbd></button>
           <div className="relative">
             <button type="button" onClick={() => setIsSpeedPopoverOpen((open) => !open)} disabled={!manualMode || !selectedVideo || selectedAudioClipId !== null} aria-expanded={isSpeedPopoverOpen} title={language === 'es' ? 'Reloj de Velocidad' : 'Speed Controls'} className="flex items-center gap-1.5 rounded-md border border-night-600 bg-night-800 px-2.5 py-1 text-[11px] font-medium text-gray-300 transition hover:border-neon-violet/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"><Gauge className="h-3 w-3" />{language === 'es' ? 'Velocidad' : 'Speed'}{selectedVideo && <span className="font-mono text-[10px] text-neon-cyan">{(selectedVideo.speed ?? 1).toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}×</span>}</button>
             {isSpeedPopoverOpen && selectedVideo && selectedAudioClipId === null && <div className="absolute right-0 top-full z-40 mt-2 w-72 rounded-xl border border-night-600 bg-night-900 p-4 shadow-2xl shadow-black/70" role="dialog" aria-label={language === 'es' ? 'Reloj de Velocidad' : 'Speed Controls'}>
@@ -246,7 +257,8 @@ export default function Timeline(props: TimelineProps) {
             </div>}
           </div>
           <button type="button" onClick={onOpenShortcuts} title={language === 'es' ? 'Mostrar atajos de teclado' : 'Show keyboard shortcuts'} className="flex items-center gap-1.5 rounded-md border border-night-600 bg-night-800 px-2.5 py-1 text-[11px] font-medium text-gray-300 transition hover:border-neon-violet/60 hover:text-white"><Keyboard className="h-3 w-3" />{language === 'es' ? 'Teclas / Atajos' : 'Shortcuts'}</button>
-          <button onClick={selectedAudioClipId !== null ? onDeleteAudioClip : onDeleteSegment} disabled={!manualMode || (selectedAudioClipId === null && selectedSegmentId === null)} className="flex items-center gap-1.5 rounded-md border border-red-500/30 bg-red-950/30 px-2.5 py-1 text-[11px] font-medium text-red-300 transition hover:border-red-400 disabled:cursor-not-allowed disabled:opacity-40"><Trash2 className="h-3 w-3" />{language === 'es' ? 'Eliminar clip' : 'Delete clip'}<kbd className="ml-1 rounded border border-red-500/20 px-1 text-[9px] text-red-300/60">Del</kbd></button>
+          <button type="button" onClick={onDeleteSelected} disabled={!manualMode || !hasSelectedItem} title="Elimina solo el elemento seleccionado" className="flex items-center gap-1.5 rounded-md border border-red-500/30 bg-red-950/30 px-2.5 py-1 text-[11px] font-semibold text-red-300 transition hover:border-red-400 disabled:cursor-not-allowed disabled:opacity-40">🗑 Eliminar Seleccionado<kbd className="ml-1 rounded border border-red-500/20 px-1 text-[9px] text-red-300/60">Del</kbd></button>
+          {showAutomaticEffectToggle && <button type="button" role="switch" aria-checked={automaticEffectIntegration} onClick={() => onAutomaticEffectIntegrationChange(!automaticEffectIntegration)} className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${automaticEffectIntegration ? 'border-cyan-300/50 bg-cyan-400/10 text-cyan-100' : 'border-night-600 bg-night-800 text-gray-300 hover:border-cyan-400/40'}`}>⚡ Activar Efecto Automático</button>}
           {vfxMarks.length > 0 && <button onClick={onClearVfx} className="flex items-center gap-1.5 rounded-md border border-red-500/40 bg-red-950/40 px-2.5 py-1 text-[11px] font-medium text-red-300 transition hover:border-red-400"> <Trash2 className="h-3 w-3" />{language === 'es' ? 'Limpiar VFX' : 'Clear VFX'} ({vfxMarks.length})</button>}
           {hasVideo && <span className="font-mono text-[11px] text-gray-500">{videoName.length > 28 ? `…${videoName.slice(-26)}` : videoName}</span>}
         </div>

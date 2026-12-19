@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Volume2, ChevronLeft, ChevronRight, Type } from 'lucide-react';
+import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
-import { FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
-import type { StudioAudioEngineId, StudioAudioPresetId, StudioAudioSettings, WeaponId } from '../fx/sound';
+import { FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
+import type { StudioAudioEngineId, StudioAudioPresetId, StudioAudioSettings, WeaponBurstMode, WeaponId } from '../fx/sound';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
-  collapsed: boolean;
-  onToggleCollapsed: () => void;
+  activeTab: EffectsPanelTab;
   autoEditStyle: 'action' | 'zombie' | 'scifi';
   onAutoEditStyleChange: (style: 'action' | 'zombie' | 'scifi') => void;
   objectRemovalMode: 'brush' | 'rectangle';
@@ -24,11 +23,12 @@ interface EffectsPanelProps {
   activeOverlay: OverlayId;
   activeVfx: VfxId | null;
   activeWeapon: WeaponId;
+  activeBurstMode: WeaponBurstMode;
   activeFiringAngle: FiringAngle;
   selectedPresetId: string | null;
   motionTrackEnabled: boolean;
   automaticEffectIntegration: boolean;
-  hasSelectedVfxMark: boolean;
+  muzzleRelightingEnabled: boolean;
   chromaEnabled: boolean;
   chromaKeyColor: string;
   chromaPreset: 'green' | 'blue' | 'custom';
@@ -43,9 +43,10 @@ interface EffectsPanelProps {
   onPresetSelect: (preset: HollywoodVfxPreset | null) => void;
   onFaceTrackingRetry: () => void;
   onWeaponChange: (id: WeaponId) => void;
+  onBurstModeChange: (mode: WeaponBurstMode) => void;
   onFiringAngleChange: (angle: FiringAngle) => void;
   onMotionTrackChange: (enabled: boolean) => void;
-  onAutomaticEffectIntegrationChange: (enabled: boolean) => void;
+  onMuzzleRelightingChange: (enabled: boolean) => void;
   onChromaEnabledChange: (enabled: boolean) => void;
   onChromaPresetChange: (preset: 'green' | 'blue' | 'custom') => void;
   onChromaSimilarityChange: (value: number) => void;
@@ -61,10 +62,9 @@ interface EffectsPanelProps {
   selectedTitle: VfxTitle | null;
   onPlaceTitle: (title: VfxTitle) => void;
   onUpdateSelectedTitle: (patch: Partial<VfxTitle>) => void;
-  onCancelTitlePlacement: () => void;
 }
 
-type TabId = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio';
+export type EffectsPanelTab = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio';
 const INITIAL_TITLE: VfxTitle = {
   preset: 'lowerThird',
   text: 'TU NOMBRE',
@@ -84,8 +84,7 @@ const HOLLYWOOD_LUT_IDS: FilterId[] = [
 
 export default function EffectsPanel({
   language,
-  collapsed,
-  onToggleCollapsed,
+  activeTab,
   autoEditStyle,
   onAutoEditStyleChange,
   objectRemovalMode,
@@ -102,11 +101,12 @@ export default function EffectsPanel({
   activeOverlay,
   activeVfx,
   activeWeapon,
+  activeBurstMode,
   activeFiringAngle,
   selectedPresetId,
   motionTrackEnabled,
   automaticEffectIntegration,
-  hasSelectedVfxMark,
+  muzzleRelightingEnabled,
   chromaEnabled,
   chromaKeyColor,
   chromaPreset,
@@ -121,9 +121,10 @@ export default function EffectsPanel({
   onPresetSelect,
   onFaceTrackingRetry,
   onWeaponChange,
+  onBurstModeChange,
   onFiringAngleChange,
   onMotionTrackChange,
-  onAutomaticEffectIntegrationChange,
+  onMuzzleRelightingChange,
   onChromaEnabledChange,
   onChromaPresetChange,
   onChromaSimilarityChange,
@@ -139,9 +140,8 @@ export default function EffectsPanel({
   selectedTitle,
   onPlaceTitle,
   onUpdateSelectedTitle,
-  onCancelTitlePlacement,
 }: EffectsPanelProps) {
-  const [tab, setTab] = useState<TabId>('auto');
+  const tab = activeTab;
   const [presetQuery, setPresetQuery] = useState('');
   const [presetCategory, setPresetCategory] = useState<'all' | VfxPresetCategory>('all');
   const [presetLimit, setPresetLimit] = useState(36);
@@ -173,28 +173,8 @@ export default function EffectsPanel({
     });
   }, [presetCategory, presetQuery]);
 
-  if (collapsed) {
-    return (
-      <aside className="flex h-10 w-full flex-shrink-0 items-center justify-center border-b border-night-700 bg-night-900/70 md:h-full md:w-12 md:border-b-0 md:border-r">
-        <button type="button" onClick={onToggleCollapsed} aria-expanded={false} aria-label={language === 'es' ? 'Expandir panel de efectos' : 'Expand effects panel'} title={language === 'es' ? 'Expandir efectos' : 'Expand effects'} className="flex h-8 w-8 items-center justify-center rounded-md text-gray-400 transition hover:bg-night-800 hover:text-white">
-          <ChevronRight className="h-4 w-4" />
-        </button>
-      </aside>
-    );
-  }
-
   return (
-    <aside className="flex max-h-52 w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 md:max-h-none md:h-full md:w-72 md:border-b-0 md:border-r">
-      <div className="flex items-center gap-2 border-b border-night-700 px-4 py-3">
-        <Wand2 className="h-4 w-4 text-neon-violet" />
-        <h2 className="font-display text-sm font-semibold uppercase tracking-widest text-gray-300">
-          Efectos Automáticos
-        </h2>
-        <button type="button" onClick={onToggleCollapsed} aria-expanded={true} aria-label={language === 'es' ? 'Contraer panel de efectos' : 'Collapse effects panel'} title={language === 'es' ? 'Contraer efectos' : 'Collapse effects'} className="ml-auto flex h-7 w-7 items-center justify-center rounded-md text-gray-500 transition hover:bg-night-800 hover:text-white">
-          <ChevronLeft className="h-4 w-4" />
-        </button>
-      </div>
-
+    <div className="flex h-full min-h-0 w-full flex-col bg-night-900/70">
       {faceTrackingStatus !== 'idle' && (
         <div
           role="status"
@@ -230,83 +210,7 @@ export default function EffectsPanel({
         </div>
       )}
 
-      {/* Pestañas */}
-      <div className="flex gap-1 border-b border-night-700 px-2 py-2">
-        <button
-          onClick={() => { setTab('auto'); onCancelTitlePlacement(); }}
-          className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition ${
-            tab === 'auto'
-              ? 'bg-neon-purple/20 text-white'
-              : 'text-gray-400 hover:text-white'
-          }`}
-        >
-          <Sparkles className="h-3.5 w-3.5" /> {language === 'es' ? 'Filtros' : 'Filters'}
-        </button>
-        <button
-          onClick={() => { setTab('vfx'); onCancelTitlePlacement(); }}
-          className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition ${
-            tab === 'vfx'
-              ? 'bg-neon-blue/20 text-white'
-              : 'text-gray-400 hover:text-white'
-          }`}
-        >
-          <Swords className="h-3.5 w-3.5" /> VFX
-        </button>
-        <button
-          onClick={() => { setTab('titles'); onVfxChange(null); }}
-          aria-label={language === 'es' ? 'Títulos y Texto' : 'Titles and Text'}
-          aria-pressed={tab === 'titles'}
-          className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[10px] font-medium transition ${
-            tab === 'titles' ? 'bg-fuchsia-400/15 text-white' : 'text-gray-400 hover:text-white'
-          }`}
-        >
-          <Type className="h-3.5 w-3.5" /> {language === 'es' ? 'Títulos' : 'Titles'}
-        </button>
-        <button
-          onClick={() => { setTab('chroma'); onCancelTitlePlacement(); }}
-          className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition ${
-            tab === 'chroma'
-              ? 'bg-neon-cyan/20 text-white'
-              : 'text-gray-400 hover:text-white'
-          }`}
-        >
-          <Pipette className="h-3.5 w-3.5" /> {language === 'es' ? 'Chroma' : 'Keying'}
-        </button>
-        <button
-          onClick={() => { setTab('audio'); onCancelTitlePlacement(); }}
-          aria-pressed={tab === 'audio'}
-          className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition ${
-            tab === 'audio'
-              ? 'bg-emerald-400/15 text-white'
-              : 'text-gray-400 hover:text-white'
-          }`}
-        >
-          <Volume2 className="h-3.5 w-3.5" /> Studio
-        </button>
-      </div>
-
-      <div className="flex-1 space-y-6 overflow-y-auto p-4">
-        {(activeVfx !== null || hasSelectedVfxMark) && (
-          <button
-            type="button"
-            role="switch"
-            aria-checked={automaticEffectIntegration}
-            onClick={() => onAutomaticEffectIntegrationChange(!automaticEffectIntegration)}
-            className={`flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-3 text-left transition ${automaticEffectIntegration ? 'border-cyan-300/60 bg-gradient-to-r from-cyan-400/15 to-emerald-400/10 text-cyan-50 shadow-[0_0_22px_rgba(34,211,238,0.12)]' : 'border-night-600 bg-night-800/80 text-gray-300 hover:border-cyan-400/40'}`}
-          >
-            <span className="min-w-0">
-              <span className="block text-xs font-bold leading-snug">
-                ⚡ {language === 'es' ? 'Activar Efecto Automático (Seguimiento y Fusión Real)' : 'Enable Automatic Effects (Tracking and Real Blend)'}
-              </span>
-              <span className="mt-1 block text-[10px] leading-relaxed text-gray-400">
-                {language === 'es' ? 'Ancla el efecto a la superficie y mezcla sangre y heridas con la luz del video.' : 'Locks effects to the surface and blends blood and wounds with video lighting.'}
-              </span>
-            </span>
-            <span className={`relative h-5 w-9 flex-shrink-0 rounded-full transition ${automaticEffectIntegration ? 'bg-cyan-400' : 'bg-night-600'}`} aria-hidden="true">
-              <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${automaticEffectIntegration ? 'left-[18px]' : 'left-0.5'}`} />
-            </span>
-          </button>
-        )}
+      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-4">
         {tab === 'auto' && (
           <>
             <section className="rounded-lg border border-neon-violet/40 bg-gradient-to-br from-neon-purple/15 to-neon-blue/10 p-3">
@@ -670,6 +574,19 @@ export default function EffectsPanel({
 
         {tab === 'vfx' && (
           <section>
+            <div className="mb-4 rounded-lg border border-cyan-300/25 bg-gradient-to-br from-cyan-950/40 to-violet-950/30 p-3">
+              <div className="mb-2">
+                <h3 className="text-xs font-semibold uppercase tracking-widest text-cyan-100">After Effects · tiempo real</h3>
+                <p className="mt-1 text-[10px] text-gray-400">Un clic para activar; después coloca el efecto en la vista previa.</p>
+              </div>
+              <div className="space-y-1.5">
+                {REALTIME_AFTER_EFFECT_PRESETS.map((preset) => (
+                  <button key={preset.id} type="button" onClick={() => onPresetSelect(preset)} aria-pressed={selectedPresetId === preset.id} className={`w-full rounded-md border px-2.5 py-2 text-left transition ${selectedPresetId === preset.id ? 'border-cyan-200/70 bg-cyan-300/15 text-white' : 'border-night-700 bg-night-900/70 text-gray-300 hover:border-cyan-300/50 hover:text-white'}`}>
+                    <span className="flex items-center gap-2 text-[11px] font-medium"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: preset.color }} />{preset.name}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="mb-4 rounded-lg border border-neon-violet/30 bg-night-800/70 p-3">
               <div className="mb-2 flex items-start justify-between gap-2">
                 <div>
@@ -775,6 +692,10 @@ export default function EffectsPanel({
             )}
             {activeVfx === 'muzzle' && (
               <div className="mb-3 space-y-3">
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-amber-300/25 bg-amber-300/5 px-3 py-2.5 text-xs text-amber-50">
+                  <input type="checkbox" checked={muzzleRelightingEnabled} onChange={(event) => onMuzzleRelightingChange(event.target.checked)} className="mt-0.5 h-3.5 w-3.5 accent-amber-300" />
+                  <span><span className="block font-medium">💡 Reflejo de Fogonazo en Cara y Ropa</span><span className="mt-0.5 block text-[10px] text-amber-100/60">Iluminación cálida direccional durante el fogonazo.</span></span>
+                </label>
                 <label className="block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
                   <span className="flex items-center gap-2">
                     <span
@@ -793,6 +714,18 @@ export default function EffectsPanel({
                         {weapon.label}
                       </option>
                     ))}
+                  </select>
+                </label>
+                <label className="block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
+                  Ráfaga
+                  <select
+                    value={activeBurstMode}
+                    onChange={(event) => onBurstModeChange(event.target.value as WeaponBurstMode)}
+                    className="mt-1.5 w-full rounded-md border border-night-600 bg-night-800 px-3 py-2 text-sm font-medium normal-case tracking-normal text-white outline-none focus:border-neon-blue"
+                  >
+                    <option value="single">Disparo único</option>
+                    <option value="medium">Ráfaga media · 3 disparos</option>
+                    <option value="long">Ráfaga larga · 6 disparos</option>
                   </select>
                 </label>
                 <label className="block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
@@ -864,6 +797,6 @@ export default function EffectsPanel({
           </section>
         )}
       </div>
-    </aside>
+    </div>
   );
 }

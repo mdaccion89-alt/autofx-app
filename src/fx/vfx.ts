@@ -1,4 +1,4 @@
-import { playEnergyBladeHum, playExplosion, playGunshot, playLightningCrack, playPresetAccent, playShockwave, playSquibImpact, playTelekinesis, playTeleport, type WeaponId } from './sound';
+import { getBurstShotCount, getBurstShotInterval, playEnergyBladeHum, playExplosion, playGunshot, playLightningCrack, playPresetAccent, playShockwave, playSquibImpact, playTelekinesis, playTeleport, type WeaponBurstMode, type WeaponId } from './sound';
 
 export type VfxId =
   | 'muzzle'
@@ -26,6 +26,9 @@ export type VfxId =
   | 'laserBeam'
   | 'forcePush'
   | 'muzzleSmoke'
+  | 'cinemaBokeh'
+  | 'speedEcho'
+  | 'cloneScene'
   | 'objectRemoval'
   | 'title';
 
@@ -75,14 +78,19 @@ VFX_EFFECTS.push(
   { id: 'laserBeam', label: 'Laser Beam', hint: 'Energy core, bloom, and a seeded direction', duration: 0.8 },
   { id: 'forcePush', label: 'Force Push Wave', hint: 'Expanding pressure rings and radial dust', duration: 1.2 },
   { id: 'muzzleSmoke', label: 'Muzzle Smoke Trail', hint: 'Fine smoke drifting from the barrel', duration: 2.2 },
+  { id: 'cinemaBokeh', label: 'Enfoque Cine / Bokeh AI', hint: 'Aísla al sujeto y desenfoca el fondo con bokeh cinematográfico', duration: Infinity },
+  { id: 'speedEcho', label: 'Supervelocidad (Estela + Rayos)', hint: 'Estelas de movimiento con arcos eléctricos', duration: 2.4 },
+  { id: 'cloneScene', label: 'Clonar Persona (Doble en Escena)', hint: 'Duplica al sujeto con una máscara de bordes suaves', duration: Infinity },
 );
 
-const MOTION_TRACKABLE_VFX: VfxId[] = VFX_EFFECTS
-  .map((effect) => effect.id)
-  .filter((id) => id !== 'zombieEyes' && id !== 'greenVeins' && id !== 'faceWound' && id !== 'title' && id !== 'cameraShake');
+const MOTION_TRACKABLE_VFX = new Set<VfxId>([
+  'muzzle', 'teleport', 'impact', 'explosion', 'aura', 'telekinesis', 'squibHit',
+  'energyBlade', 'lightning', 'shockwave', 'lensFlare', 'shatteredGlass', 'flyingDebris',
+  'dustPlume', 'cinematicRain', 'embers', 'laserBeam', 'forcePush', 'muzzleSmoke',
+]);
 
 export function isMotionTrackableVfx(id: VfxId | null): boolean {
-  return id !== null && MOTION_TRACKABLE_VFX.includes(id);
+  return id !== null && MOTION_TRACKABLE_VFX.has(id);
 }
 
 export interface WeaponDef {
@@ -155,6 +163,12 @@ export interface HollywoodVfxPreset {
   color: string;
   tags: string[];
 }
+
+export const REALTIME_AFTER_EFFECT_PRESETS: HollywoodVfxPreset[] = [
+  { id: 'realtime-cinema-bokeh', category: 'atmosphere-action', effect: 'cinemaBokeh', name: 'Enfoque Cine / Bokeh AI', family: 'subject-bokeh', seed: 47001, intensity: 0.9, color: '#93c5fd', tags: ['bokeh', 'cinema', 'portrait'] },
+  { id: 'realtime-speed-echo', category: 'atmosphere-action', effect: 'speedEcho', name: 'Supervelocidad (Estela + Rayos)', family: 'speed-echo', seed: 47002, intensity: 0.9, color: '#67e8f9', tags: ['speed', 'echo', 'electric'] },
+  { id: 'realtime-clone-scene', category: 'atmosphere-action', effect: 'cloneScene', name: 'Clonar Persona (Doble en Escena)', family: 'split-clone', seed: 47003, intensity: 0.9, color: '#c4b5fd', tags: ['clone', 'split-screen', 'double'] },
+];
 
 const muzzleGeometries: Array<{ id: MuzzleGeometry['id']; label: string; color: string }> = [
   { id: 'starburst', label: 'Starburst', color: '#fbbf24' },
@@ -247,6 +261,7 @@ export const HOLLYWOOD_VFX_PRESETS: HollywoodVfxPreset[] = [
     color: family.color,
     tags: family.tags,
   }))),
+  ...REALTIME_AFTER_EFFECT_PRESETS,
 ];
 
 const hollywoodPresetIndex = new Map(HOLLYWOOD_VFX_PRESETS.map((preset) => [preset.id, preset]));
@@ -314,6 +329,8 @@ export interface VfxMark {
   faceOffsetY?: number;
   /** Weapon selected when this muzzle flash was placed. */
   weapon?: WeaponId;
+  /** Number of synchronized shots and shell ejections for this muzzle effect. */
+  burstMode?: WeaponBurstMode;
   /** Camera perspective used to shape the flash and eject shell casings. */
   firingAngle?: FiringAngle;
   /** Selected procedural preset from the generated library. */
@@ -505,6 +522,12 @@ export function vfxColor(id: VfxId): string {
       return '#22d3ee';
     case 'forcePush':
       return '#c4b5fd';
+    case 'cinemaBokeh':
+      return '#93c5fd';
+    case 'speedEcho':
+      return '#67e8f9';
+    case 'cloneScene':
+      return '#c4b5fd';
   }
 }
 
@@ -561,6 +584,9 @@ export function getVfxBounds(
     laserBeam: [Math.max(width, height), 70],
     forcePush: [360, 360],
     muzzleSmoke: [150, 220],
+    cinemaBokeh: [width, height],
+    speedEcho: [280, 240],
+    cloneScene: [width, height],
     objectRemoval: [120, 120],
     title: [640, 160],
   };
@@ -1155,10 +1181,10 @@ export function findScaleMotionMatch(
 }
 
 /** Plays the synthesized sound associated with a VFX mark, when one is defined. */
-export function playVfxSound(id: VfxId, weapon?: WeaponId, seed = 0, family = ''): void {
+export function playVfxSound(id: VfxId, weapon?: WeaponId, seed = 0, family = '', burstMode: WeaponBurstMode = 'single'): void {
   switch (id) {
     case 'muzzle':
-      playGunshot(weapon ?? 'pistol9mm', seed);
+      playGunshot(weapon ?? 'pistol9mm', seed, burstMode);
       break;
     case 'explosion':
       playExplosion(seed, family);
@@ -1388,6 +1414,7 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   const spillDuration = 0.055;
   const fade = 1 - elapsed / flashDuration;
   const weapon = mark.weapon ?? 'pistol9mm';
+  const plasmaVent = weapon === 'sciFiLaser' || weapon === 'sciFiPlasma';
   const rawAngle = mark.firingAngle ?? 'side';
   const angle = rawAngle === 'left' || rawAngle === 'right' ? 'side' : rawAngle === 'topDown' ? 'front' : rawAngle;
   const preset = getVfxPresetForMark(mark);
@@ -1409,10 +1436,10 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
     const warmth = ctx.createRadialGradient(lightX, mark.y, 0, lightX, mark.y, lightReach);
-    warmth.addColorStop(0, `rgba(255,236,190,${0.34 * spill})`);
-    warmth.addColorStop(0.16, `rgba(255,161,69,${0.2 * spill})`);
-    warmth.addColorStop(0.48, `rgba(221,75,28,${0.075 * spill})`);
-    warmth.addColorStop(1, 'rgba(255,80,20,0)');
+    warmth.addColorStop(0, plasmaVent ? `rgba(207,250,254,${0.3 * spill})` : `rgba(255,236,190,${0.34 * spill})`);
+    warmth.addColorStop(0.16, plasmaVent ? `rgba(34,211,238,${0.19 * spill})` : `rgba(255,161,69,${0.2 * spill})`);
+    warmth.addColorStop(0.48, plasmaVent ? `rgba(8,145,178,${0.07 * spill})` : `rgba(221,75,28,${0.075 * spill})`);
+    warmth.addColorStop(1, plasmaVent ? 'rgba(34,211,238,0)' : 'rgba(255,80,20,0)');
     ctx.fillStyle = warmth;
     ctx.fillRect(0, 0, width, height);
     ctx.restore();
@@ -1432,7 +1459,7 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   if (waveAlpha > 0) {
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    ctx.strokeStyle = `rgba(255,223,169,${waveAlpha})`;
+    ctx.strokeStyle = plasmaVent ? `rgba(165,243,252,${waveAlpha})` : `rgba(255,223,169,${waveAlpha})`;
     ctx.lineWidth = (angle === 'front' ? 2.4 : 1.8) * (1 - waveProgress * 0.55);
     ctx.beginPath();
     if (angle === 'front') {
@@ -1452,17 +1479,18 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   }
 
   const geometry = preset?.geometry ?? defaultGeometry;
-  drawPresetMuzzleGeometry(ctx, geometry, fade * (preset?.intensity ?? 1), '#ff9a2f', seed, angle, weapon);
+  drawPresetMuzzleGeometry(ctx, geometry, fade * (preset?.intensity ?? 1), plasmaVent ? '#67e8f9' : '#ff9a2f', seed, angle, weapon);
   ctx.restore();
 }
 
 function drawMuzzleSparks(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
   const life = 0.42;
-  if (elapsed >= life) return;
+  if (elapsed < 0 || elapsed >= life) return;
   const fade = 1 - elapsed / life;
   const rawAngle = mark.firingAngle ?? 'side';
   const forward = rawAngle === 'left' ? Math.PI : rawAngle === 'back' ? Math.PI * 0.82 : rawAngle === 'front' ? -Math.PI / 2 : 0;
   const intensity = getVfxPresetForMark(mark)?.intensity ?? 1;
+  const plasmaVent = mark.weapon === 'sciFiLaser' || mark.weapon === 'sciFiPlasma';
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
   for (let i = 0; i < 38; i += 1) {
@@ -1478,7 +1506,9 @@ function drawMuzzleSparks(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed:
     const trailTime = Math.max(0, elapsed - (0.018 + rnd(seed + 7) * 0.02));
     const trailX = mark.x + vx * trailTime;
     const trailY = mark.y + vy * trailTime + 0.5 * 680 * trailTime * trailTime;
-    ctx.strokeStyle = `rgba(255,${142 + Math.round(rnd(seed + 11) * 104)},${42 + Math.round(rnd(seed + 13) * 35)},${fade * 0.82})`;
+    ctx.strokeStyle = plasmaVent
+      ? `rgba(84,${210 + Math.round(rnd(seed + 11) * 45)},255,${fade * 0.86})`
+      : `rgba(255,${142 + Math.round(rnd(seed + 11) * 104)},${42 + Math.round(rnd(seed + 13) * 35)},${fade * 0.82})`;
     ctx.lineWidth = radius * 1.2;
     ctx.beginPath();
     ctx.moveTo(trailX, trailY);
@@ -1521,15 +1551,24 @@ function drawMuzzleSmoke(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   ctx.restore();
 }
 
+const RIFLE_CASING_WEAPONS = new Set<WeaponId>(['ar15', 'assaultRifle', 'ak47', 'sniper', 'sniper50', 'minigun']);
+
 function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, height: number): void {
   const weapon = mark.weapon ?? 'pistol9mm';
+  if (weapon === 'sciFiLaser' || weapon === 'sciFiPlasma' || weapon === 'flintlock') return;
   const rawAngle = mark.firingAngle ?? 'side';
   const angle = rawAngle === 'left' || rawAngle === 'right' ? 'side' : rawAngle === 'topDown' ? 'front' : rawAngle;
-  const count = WEAPONS.find((item) => item.id === weapon)?.casingCount ?? 1;
+  const count = getBurstShotCount(mark.burstMode);
+  const shotInterval = getBurstShotInterval(weapon);
+  const shotgunHull = weapon === 'shotgun';
+  const heavy50 = weapon === 'minigun' || weapon === 'sniper50';
+  const rifleCase = RIFLE_CASING_WEAPONS.has(weapon);
   const gravity = 1050;
   const groundY = height - 3;
 
   for (let i = 0; i < count; i += 1) {
+    const shotElapsed = elapsed - i * shotInterval;
+    if (shotElapsed < 0) continue;
     const seed = mark.id * 31 + i * 13;
     const direction = i % 2 === 0 ? 1 : -1;
     const perspectiveScale = angle === 'back' ? 0.72 : angle === 'front' ? 1.08 : 1;
@@ -1550,12 +1589,12 @@ function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed:
     let x: number;
     let y: number;
     let rotation: number;
-    if (elapsed <= impactTime) {
-      x = initialX + velocityX * elapsed;
-      y = initialY + velocityY * elapsed + 0.5 * gravity * elapsed * elapsed;
-      rotation = elapsed * ejectionDirection * (18 + rnd(seed + 4) * 12);
+    if (shotElapsed <= impactTime) {
+      x = initialX + velocityX * shotElapsed;
+      y = initialY + velocityY * shotElapsed + 0.5 * gravity * shotElapsed * shotElapsed;
+      rotation = shotElapsed * ejectionDirection * (18 + rnd(seed + 4) * 12);
     } else {
-      const afterImpact = elapsed - impactTime;
+      const afterImpact = shotElapsed - impactTime;
       const bounceTime = Math.min(afterImpact, reboundDuration);
       x = initialX + velocityX * impactTime + velocityX * 0.62 * bounceTime;
       if (afterImpact <= reboundDuration) {
@@ -1567,27 +1606,72 @@ function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed:
       rotation = impactTime * ejectionDirection * 22 + afterImpact * ejectionDirection * (28 + rnd(seed + 4) * 18);
     }
 
-    if (elapsed > 2.4 || x < -16 || x > ctx.canvas.width + 16 || y < -16 || y > height + 12) continue;
+    if (shotElapsed > 2.4 || x < -16 || x > ctx.canvas.width + 16 || y < -16 || y > height + 12) continue;
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(rotation);
     ctx.scale(perspectiveScale, perspectiveScale);
-    const length = 12 + rnd(seed + 5) * 3;
-    ctx.fillStyle = '#a66e16';
-    ctx.beginPath();
-    ctx.roundRect(-2.8, -length / 2, 5.6, length, 2.2);
-    ctx.fill();
-    ctx.fillStyle = '#f4ca70';
-    ctx.fillRect(-1.4, -length / 2 + 1, 1.35, length - 2);
-    ctx.fillStyle = '#d9a742';
-    ctx.fillRect(-3.2, -length / 2, 6.4, 2.4);
+    const length = shotgunHull ? 24 : heavy50 ? 22 : rifleCase ? 17 : 12 + rnd(seed + 5) * 2;
+    const radius = shotgunHull ? 4.1 : heavy50 ? 4.5 : rifleCase ? 3.2 : 2.7;
+    if (shotgunHull) {
+      ctx.fillStyle = '#991b3c';
+      ctx.beginPath();
+      ctx.roundRect(-radius, -length / 2 + 1, radius * 2, length - 2, radius * 0.65);
+      ctx.fill();
+      ctx.fillStyle = '#d4a447';
+      ctx.fillRect(-radius - 0.6, length / 2 - 4.2, radius * 2 + 1.2, 3.2);
+      ctx.strokeStyle = 'rgba(255,232,169,0.8)';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.moveTo(-radius + 0.8, length / 2 - 3.4);
+      ctx.lineTo(radius - 0.8, length / 2 - 3.4);
+      ctx.stroke();
+    } else if (rifleCase) {
+      ctx.beginPath();
+      ctx.moveTo(-radius, length / 2);
+      ctx.lineTo(-radius * 0.83, -length * 0.02);
+      ctx.lineTo(-radius * 0.5, -length * 0.27);
+      ctx.lineTo(-radius * 0.5, -length / 2);
+      ctx.lineTo(radius * 0.5, -length / 2);
+      ctx.lineTo(radius * 0.5, -length * 0.27);
+      ctx.lineTo(radius * 0.83, -length * 0.02);
+      ctx.lineTo(radius, length / 2);
+      ctx.closePath();
+      ctx.fillStyle = heavy50 ? '#92752d' : '#a66e16';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,225,142,0.52)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+      ctx.fillStyle = '#e0b957';
+      ctx.fillRect(-radius * 0.5, -length / 2, radius, length * 0.24);
+      ctx.fillStyle = '#d9a742';
+      ctx.fillRect(-radius * 1.12, length / 2 - 2.8, radius * 2.24, 2.8);
+      ctx.fillStyle = 'rgba(255,236,175,0.8)';
+      ctx.fillRect(-radius * 0.86, -length * 0.02, 0.85, length * 0.66);
+    } else {
+      ctx.fillStyle = '#a66e16';
+      ctx.beginPath();
+      ctx.roundRect(-radius, -length / 2, radius * 2, length, radius * 0.68);
+      ctx.fill();
+      ctx.fillStyle = '#f4ca70';
+      ctx.fillRect(-radius * 0.48, -length / 2 + 1, radius * 0.5, length - 2);
+      ctx.fillStyle = '#d9a742';
+      ctx.fillRect(-radius * 1.18, length / 2 - 2.5, radius * 2.36, 2.5);
+    }
     ctx.restore();
   }
 }
 
 function drawMuzzle(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
-  drawMuzzleFlash(ctx, mark, elapsed, width, height);
-  drawMuzzleSparks(ctx, mark, elapsed, width, height);
+  const weapon = mark.weapon ?? 'pistol9mm';
+  const shotCount = getBurstShotCount(mark.burstMode);
+  const shotInterval = getBurstShotInterval(weapon);
+  for (let shotIndex = 0; shotIndex < shotCount; shotIndex += 1) {
+    const shotElapsed = elapsed - shotIndex * shotInterval;
+    if (shotElapsed < 0 || shotElapsed >= 0.42) continue;
+    if (shotElapsed < 0.17) drawMuzzleFlash(ctx, mark, shotElapsed, width, height);
+    drawMuzzleSparks(ctx, mark, shotElapsed, width, height);
+  }
   drawMuzzleSmoke(ctx, mark, elapsed);
   drawShellCasings(ctx, mark, elapsed, height);
 }
@@ -2148,49 +2232,49 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
   const settled = elapsed >= 1.9;
   const stainCount = settled ? Math.min(8, particleBudget) : particleCount;
   for (let i = 0; i < stainCount; i += 1) {
+    const particle = particlePool[i];
     const seed = getMarkSeed(mark, i * 17 + 101);
     const direction = sprayAngle + (i / stainCount - 0.5) * spread + (rnd(seed) - 0.5) * 0.28;
     const speed = (family === 'mistBurst' ? 42 : 70) + rnd(seed + 3) * (family === 'arterialSpray' ? 330 : 245) / Math.max(0.7, viscosity);
-    const angle = direction;
-    const velocityX = Math.cos(angle) * speed;
-    const velocityY = Math.sin(angle) * speed - (family === 'nosebleed' || family === 'drippingBlood' ? 15 : 28);
+    particle.rotation = direction + Math.PI / 2;
+    particle.vx = Math.cos(direction) * speed;
+    particle.vy = Math.sin(direction) * speed - (family === 'nosebleed' || family === 'drippingBlood' ? 15 : 28);
     const flightTime = (family === 'mistBurst' ? 0.18 : 0.3) + rnd(seed + 7) * 0.95 * viscosity;
     const particleTime = Math.min(elapsed, flightTime);
-    const px = mark.x + velocityX * particleTime;
-    const py = mark.y + velocityY * particleTime + 0.5 * gravity * particleTime * particleTime;
-    const size = (family === 'mistBurst' ? 0.7 : 1.2) + rnd(seed + 11) * 3.8 * viscosity;
-    const rotation = angle + Math.PI / 2;
+    particle.x = mark.x + particle.vx * particleTime;
+    particle.y = mark.y + particle.vy * particleTime + 0.5 * gravity * particleTime * particleTime;
+    particle.radius = (family === 'mistBurst' ? 0.7 : 1.2) + rnd(seed + 11) * 3.8 * viscosity;
     const shade = 58 + Math.round(rnd(seed + 13) * 48);
 
     ctx.fillStyle = darkIchor ? `rgba(${shade}, ${76 + Math.round(rnd(seed + 19) * 50)}, 8, 0.9)` : `rgba(${shade}, 3, 18, 0.92)`;
     if (!settled && elapsed < flightTime) {
       const previousTime = Math.max(0, particleTime - 0.055);
-      const previousX = mark.x + velocityX * previousTime;
-      const previousY = mark.y + velocityY * previousTime + 0.5 * gravity * previousTime * previousTime;
+      const previousX = mark.x + particle.vx * previousTime;
+      const previousY = mark.y + particle.vy * previousTime + 0.5 * gravity * previousTime * previousTime;
       ctx.strokeStyle = darkIchor ? 'rgba(73,92,17,0.72)' : 'rgba(105, 4, 21, 0.74)';
-      ctx.lineWidth = size * 0.8;
+      ctx.lineWidth = particle.radius * 0.8;
       ctx.beginPath();
       ctx.moveTo(previousX, previousY);
-      ctx.lineTo(px, py);
+      ctx.lineTo(particle.x, particle.y);
       ctx.stroke();
     }
 
     ctx.beginPath();
-    ctx.ellipse(px, py, size * 1.35, size * 0.72, rotation, 0, Math.PI * 2);
+    ctx.ellipse(particle.x, particle.y, particle.radius * 1.35, particle.radius * 0.72, particle.rotation, 0, Math.PI * 2);
     ctx.fill();
     if (rnd(seed + 23) > 0.48) {
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
       ctx.fillStyle = darkIchor ? 'rgba(220,250,155,0.62)' : 'rgba(255,200,205,0.74)';
       ctx.beginPath();
-      ctx.ellipse(px - size * 0.28, py - size * 0.24, Math.max(0.35, size * 0.42), Math.max(0.22, size * 0.19), rotation, 0, Math.PI * 2);
+      ctx.ellipse(particle.x - particle.radius * 0.28, particle.y - particle.radius * 0.24, Math.max(0.35, particle.radius * 0.42), Math.max(0.22, particle.radius * 0.19), particle.rotation, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
     if (elapsed >= flightTime) {
       ctx.fillStyle = 'rgba(138, 10, 30, 0.48)';
       ctx.beginPath();
-      ctx.ellipse(px - size * 0.25, py - size * 0.18, size * 0.55, size * 0.24, rotation, 0, Math.PI * 2);
+      ctx.ellipse(particle.x - particle.radius * 0.25, particle.y - particle.radius * 0.18, particle.radius * 0.55, particle.radius * 0.24, particle.rotation, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -3217,9 +3301,124 @@ export interface VfxFrame {
   showSelection?: boolean;
   selectionTransform?: DOMMatrix;
   automaticEffectIntegration?: boolean;
+  subjectMask?: HTMLCanvasElement | null;
+  motionEchoBuffer?: MotionEchoBuffer | null;
+  faceLandmarks?: FaceLandmarkPoint[][];
+  muzzleRelightingEnabled?: boolean;
 }
 
 let realisticBlendCanvas: HTMLCanvasElement | null = null;
+const staticDecalCache = new Map<string, HTMLCanvasElement>();
+const STATIC_DECAL_CACHE_LIMIT = 160;
+
+interface PooledParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  rotation: number;
+  alpha: number;
+}
+
+// Fixed-capacity scratch objects are reused by the particle passes each frame.
+const particlePool: PooledParticle[] = Array.from({ length: 192 }, () => ({ x: 0, y: 0, vx: 0, vy: 0, radius: 0, rotation: 0, alpha: 0 }));
+
+export interface MotionEchoBuffer {
+  frames: HTMLCanvasElement[];
+  nextIndex: number;
+  count: number;
+  lastCaptureTime: number;
+  lastVideoTime: number;
+}
+
+export function createMotionEchoBuffer(): MotionEchoBuffer | null {
+  if (typeof document === 'undefined') return null;
+  const frames = Array.from({ length: 5 }, () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 360;
+    return canvas;
+  });
+  return { frames, nextIndex: 0, count: 0, lastCaptureTime: -Infinity, lastVideoTime: -Infinity };
+}
+
+export function captureMotionEchoFrame(buffer: MotionEchoBuffer | null, source: HTMLCanvasElement, videoTime: number): void {
+  if (!buffer) return;
+  if (videoTime < buffer.lastVideoTime - 0.04) {
+    buffer.nextIndex = 0;
+    buffer.count = 0;
+    buffer.lastCaptureTime = -Infinity;
+  }
+  buffer.lastVideoTime = videoTime;
+  if (videoTime - buffer.lastCaptureTime < 0.065) return;
+  const frame = buffer.frames[buffer.nextIndex];
+  const context = frame.getContext('2d');
+  if (!context) return;
+  context.clearRect(0, 0, frame.width, frame.height);
+  context.drawImage(source, 0, 0, frame.width, frame.height);
+  buffer.nextIndex = (buffer.nextIndex + 1) % buffer.frames.length;
+  buffer.count = Math.min(buffer.frames.length, buffer.count + 1);
+  buffer.lastCaptureTime = videoTime;
+}
+
+function drawStaticDecal(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  mark: VfxMark,
+  draw: (target: CanvasRenderingContext2D) => void,
+): void {
+  const extent = mark.vfx === 'bulletHole' ? 56 : 216;
+  const key = `${mark.id}:${mark.vfx}:${width}x${height}:${Math.round(mark.x)}:${Math.round(mark.y)}:${mark.presetId ?? ''}`;
+  let decal = staticDecalCache.get(key);
+  if (!decal) {
+    decal = document.createElement('canvas');
+    decal.width = extent * 2;
+    decal.height = extent * 2;
+    const decalCtx = decal.getContext('2d');
+    if (!decalCtx) return;
+    decalCtx.translate(extent - mark.x, extent - mark.y);
+    decalCtx.save();
+    decalCtx.globalAlpha = 0.18;
+    decalCtx.fillStyle = 'rgba(10, 5, 7, 0.8)';
+    decalCtx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+    decalCtx.shadowBlur = mark.vfx === 'bulletHole' ? 9 : 7;
+    decalCtx.beginPath();
+    decalCtx.ellipse(mark.x, mark.y + 2, mark.vfx === 'bulletHole' ? 10 : 15, mark.vfx === 'bulletHole' ? 6 : 9, 0, 0, Math.PI * 2);
+    decalCtx.fill();
+    decalCtx.restore();
+    draw(decalCtx);
+    decalCtx.save();
+    decalCtx.globalCompositeOperation = 'source-atop';
+    for (let grain = 0; grain < 28; grain += 1) {
+      const seed = mark.id * 37 + grain * 19 + 711;
+      const angle = rnd(seed) * Math.PI * 2;
+      const distance = 3 + rnd(seed + 2) * (mark.vfx === 'bulletHole' ? 12 : 22);
+      decalCtx.fillStyle = grain % 2 === 0 ? 'rgba(255, 224, 218, 0.12)' : 'rgba(14, 5, 7, 0.14)';
+      decalCtx.beginPath();
+      decalCtx.arc(mark.x + Math.cos(angle) * distance, mark.y + Math.sin(angle) * distance, 0.25 + rnd(seed + 4) * 0.7, 0, Math.PI * 2);
+      decalCtx.fill();
+    }
+    decalCtx.restore();
+    staticDecalCache.set(key, decal);
+    if (staticDecalCache.size > STATIC_DECAL_CACHE_LIMIT) {
+      const oldestKey = staticDecalCache.keys().next().value;
+      if (oldestKey !== undefined) staticDecalCache.delete(oldestKey);
+    }
+  } else {
+    staticDecalCache.delete(key);
+    staticDecalCache.set(key, decal);
+  }
+  ctx.save();
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.globalAlpha = 0.78;
+  ctx.drawImage(decal, mark.x - extent, mark.y - extent);
+  ctx.globalCompositeOperation = 'overlay';
+  ctx.globalAlpha = 0.16;
+  ctx.drawImage(decal, mark.x - extent, mark.y - extent);
+  ctx.restore();
+}
 
 /** Composites blood, wounds, and bullet holes through the clicked frame's light and texture. */
 function drawRealisticSurfaceMark(
@@ -3228,9 +3427,14 @@ function drawRealisticSurfaceMark(
   height: number,
   mark: VfxMark,
   draw: (target: CanvasRenderingContext2D) => void,
+  elapsed = 0,
 ): void {
   if (typeof document === 'undefined') {
     draw(ctx);
+    return;
+  }
+  if (mark.vfx === 'bulletHole' || (mark.vfx === 'blood' && elapsed >= 1.9)) {
+    drawStaticDecal(ctx, width, height, mark, draw);
     return;
   }
   realisticBlendCanvas ??= document.createElement('canvas');
@@ -3255,9 +3459,9 @@ function drawRealisticSurfaceMark(
   layerCtx.globalAlpha = 0.18;
   layerCtx.fillStyle = 'rgba(10, 5, 7, 0.8)';
   layerCtx.shadowColor = 'rgba(0, 0, 0, 0.5)';
-  layerCtx.shadowBlur = mark.vfx === 'bulletHole' ? 9 : 7;
+  layerCtx.shadowBlur = 7;
   layerCtx.beginPath();
-  layerCtx.ellipse(mark.x, mark.y + 2, mark.vfx === 'bulletHole' ? 10 : 15, mark.vfx === 'bulletHole' ? 6 : 9, 0, 0, Math.PI * 2);
+  layerCtx.ellipse(mark.x, mark.y + 2, 15, 9, 0, 0, Math.PI * 2);
   layerCtx.fill();
   layerCtx.restore();
 
@@ -3269,7 +3473,7 @@ function drawRealisticSurfaceMark(
   for (let grain = 0; grain < 28; grain += 1) {
     const seed = mark.id * 37 + grain * 19 + 711;
     const angle = rnd(seed) * Math.PI * 2;
-    const distance = 3 + rnd(seed + 2) * (mark.vfx === 'bulletHole' ? 12 : 22);
+    const distance = 3 + rnd(seed + 2) * 22;
     const radius = 0.25 + rnd(seed + 4) * 0.7;
     layerCtx.fillStyle = grain % 2 === 0 ? 'rgba(255, 224, 218, 0.12)' : 'rgba(14, 5, 7, 0.14)';
     layerCtx.beginPath();
@@ -3280,7 +3484,7 @@ function drawRealisticSurfaceMark(
 
   const transformedCenter = new DOMPoint(mark.x, mark.y).matrixTransform(transform);
   const transformScale = Math.max(Math.hypot(transform.a, transform.b), Math.hypot(transform.c, transform.d), 1);
-  const effectExtent = mark.vfx === 'squibHit' ? 360 : mark.vfx === 'blood' ? 200 : mark.vfx === 'bulletHole' ? 52 : 96;
+  const effectExtent = mark.vfx === 'squibHit' ? 360 : mark.vfx === 'blood' ? 200 : 96;
   const extent = effectExtent * transformScale;
   const cropX = Math.max(0, Math.floor(transformedCenter.x - extent));
   const cropY = Math.max(0, Math.floor(transformedCenter.y - extent));
@@ -3301,9 +3505,182 @@ function drawRealisticSurfaceMark(
   ctx.restore();
 }
 
+let cinemaSourceCanvas: HTMLCanvasElement | null = null;
+let cinemaBlurCanvas: HTMLCanvasElement | null = null;
+let cinemaSubjectCanvas: HTMLCanvasElement | null = null;
+
+function resizeCanvas(canvas: HTMLCanvasElement | null, width: number, height: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  canvas ??= document.createElement('canvas');
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  return canvas;
+}
+
+function copySourceFrame(ctx: CanvasRenderingContext2D, width: number, height: number): HTMLCanvasElement | null {
+  cinemaSourceCanvas = resizeCanvas(cinemaSourceCanvas, width, height);
+  const sourceContext = cinemaSourceCanvas?.getContext('2d');
+  if (!cinemaSourceCanvas || !sourceContext) return null;
+  sourceContext.setTransform(1, 0, 0, 1, 0, 0);
+  sourceContext.clearRect(0, 0, width, height);
+  sourceContext.drawImage(ctx.canvas, 0, 0);
+  return cinemaSourceCanvas;
+}
+
+function makeSubjectCutout(source: HTMLCanvasElement, subjectMask: HTMLCanvasElement, width: number, height: number): HTMLCanvasElement | null {
+  cinemaSubjectCanvas = resizeCanvas(cinemaSubjectCanvas, width, height);
+  const subjectContext = cinemaSubjectCanvas?.getContext('2d');
+  if (!cinemaSubjectCanvas || !subjectContext) return null;
+  subjectContext.setTransform(1, 0, 0, 1, 0, 0);
+  subjectContext.clearRect(0, 0, width, height);
+  subjectContext.drawImage(source, 0, 0, width, height);
+  subjectContext.globalCompositeOperation = 'destination-in';
+  subjectContext.filter = 'blur(1.2px)';
+  subjectContext.drawImage(subjectMask, 0, 0, width, height);
+  subjectContext.filter = 'none';
+  subjectContext.globalCompositeOperation = 'source-over';
+  return cinemaSubjectCanvas;
+}
+
+function drawCinemaBokeh(ctx: CanvasRenderingContext2D, width: number, height: number, subjectMask?: HTMLCanvasElement | null): void {
+  if (!subjectMask) return;
+  const source = copySourceFrame(ctx, width, height);
+  cinemaBlurCanvas = resizeCanvas(cinemaBlurCanvas, width, height);
+  const blurContext = cinemaBlurCanvas?.getContext('2d');
+  const subject = source ? makeSubjectCutout(source, subjectMask, width, height) : null;
+  if (!source || !blurContext || !cinemaBlurCanvas || !subject) return;
+  blurContext.setTransform(1, 0, 0, 1, 0, 0);
+  blurContext.clearRect(0, 0, width, height);
+  blurContext.filter = `blur(${Math.max(10, Math.min(26, width * 0.018))}px) saturate(1.12)`;
+  blurContext.drawImage(source, 0, 0);
+  blurContext.filter = 'none';
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  ctx.drawImage(cinemaBlurCanvas, 0, 0);
+  ctx.drawImage(subject, 0, 0);
+  // A gentle lens vignette keeps the segmented subject grounded in the softened scene.
+  const focus = ctx.createRadialGradient(width * 0.5, height * 0.52, Math.min(width, height) * 0.18, width * 0.5, height * 0.52, Math.max(width, height) * 0.72);
+  focus.addColorStop(0, 'rgba(10,18,30,0)');
+  focus.addColorStop(1, 'rgba(7,12,24,0.18)');
+  ctx.fillStyle = focus;
+  ctx.fillRect(0, 0, width, height);
+  ctx.restore();
+}
+
+function drawClonedSubject(ctx: CanvasRenderingContext2D, mark: VfxMark, width: number, height: number, subjectMask?: HTMLCanvasElement | null): void {
+  if (!subjectMask) return;
+  const source = copySourceFrame(ctx, width, height);
+  if (!source) return;
+  const subject = makeSubjectCutout(source, subjectMask, width, height);
+  if (!subject) return;
+  const offsetX = (mark.x < width * 0.5 ? 1 : -1) * width * 0.27;
+  const splitX = Math.max(0, Math.min(width, mark.x));
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 0.94;
+  ctx.drawImage(subject, offsetX, 0);
+  ctx.globalAlpha = 0.6;
+  ctx.globalCompositeOperation = 'screen';
+  ctx.fillStyle = '#c4b5fd';
+  ctx.shadowColor = '#a78bfa';
+  ctx.shadowBlur = 20;
+  ctx.fillRect(splitX - 1, 0, 2, height);
+  ctx.restore();
+}
+
+function drawSpeedEcho(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, buffer: MotionEchoBuffer | null | undefined, width: number, height: number): void {
+  if (buffer?.count) {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'screen';
+    ctx.filter = 'blur(1.2px)';
+    for (let age = Math.min(4, buffer.count) - 1; age >= 0; age -= 1) {
+      const index = (buffer.nextIndex - 1 - age + buffer.frames.length) % buffer.frames.length;
+      ctx.globalAlpha = 0.075 + (1 - age / 5) * 0.09;
+      ctx.drawImage(buffer.frames[index], 0, 0, width, height);
+    }
+    ctx.filter = 'none';
+    ctx.restore();
+  }
+  const fade = Math.max(0, 1 - elapsed / 2.4);
+  if (fade <= 0) return;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = fade * 0.8;
+  ctx.strokeStyle = '#67e8f9';
+  ctx.shadowColor = '#22d3ee';
+  ctx.shadowBlur = 16;
+  ctx.lineWidth = 2.4;
+  const seed = getMarkSeed(mark, 9203);
+  for (let arc = 0; arc < 3; arc += 1) {
+    const endX = Math.max(0, Math.min(width, mark.x - 32 - arc * 24));
+    const endY = mark.y + (arc - 1) * 42 + Math.sin(elapsed * 20 + arc) * 8;
+    ctx.beginPath();
+    ctx.moveTo(mark.x, mark.y + (arc - 1) * 15);
+    for (let step = 1; step <= 7; step += 1) {
+      const t = step / 7;
+      const x = mark.x + (endX - mark.x) * t;
+      const y = mark.y + (endY - mark.y) * t + (rnd(seed + arc * 31 + step * 7) - 0.5) * 32;
+      ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawMuzzleRelighting(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number, faces: FaceLandmarkPoint[][]): void {
+  const shotCount = getBurstShotCount(mark.burstMode);
+  const interval = getBurstShotInterval(mark.weapon ?? 'pistol9mm');
+  const shotIndex = Math.max(0, Math.min(shotCount - 1, Math.round(elapsed / interval)));
+  const shotAge = Math.abs(elapsed - shotIndex * interval);
+  const strength = Math.max(0, 1 - shotAge / 0.22);
+  if (strength <= 0 || (elapsed > (shotCount - 1) * interval + 0.22)) return;
+  const angleByDirection: Record<FiringAngle, number> = { front: -Math.PI / 2, side: 0, left: Math.PI, right: 0, back: Math.PI / 2, topDown: Math.PI / 2 };
+  const angle = angleByDirection[mark.firingAngle ?? 'right'];
+  const lightX = mark.x + Math.cos(angle) * 110;
+  const lightY = mark.y + Math.sin(angle) * 110;
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = 0.52 * strength;
+  const glow = ctx.createRadialGradient(mark.x, mark.y, 2, lightX, lightY, 250);
+  glow.addColorStop(0, 'rgba(255,245,198,0.88)');
+  glow.addColorStop(0.32, 'rgba(255,166,74,0.42)');
+  glow.addColorStop(1, 'rgba(255,104,34,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.ellipse(lightX, lightY, 250, 150, angle, 0, Math.PI * 2);
+  ctx.fill();
+  for (const face of faces) {
+    if (!face.length) continue;
+    let left = width; let right = 0; let top = height; let bottom = 0;
+    for (const point of face) {
+      left = Math.min(left, point.x); right = Math.max(right, point.x);
+      top = Math.min(top, point.y); bottom = Math.max(bottom, point.y);
+    }
+    const centerX = (left + right) * 0.5;
+    const centerY = (top + bottom) * 0.5;
+    if (Math.hypot(centerX - mark.x, centerY - mark.y) > 280) continue;
+    const faceGlow = ctx.createRadialGradient(centerX, centerY, 1, centerX, centerY, Math.max(36, (right - left) * 0.72));
+    faceGlow.addColorStop(0, 'rgba(255,219,150,0.46)');
+    faceGlow.addColorStop(0.58, 'rgba(255,128,52,0.18)');
+    faceGlow.addColorStop(1, 'rgba(255,90,30,0)');
+    ctx.fillStyle = faceGlow;
+    ctx.beginPath();
+    ctx.ellipse(centerX, centerY, Math.max(30, (right - left) * 0.7), Math.max(36, (bottom - top) * 0.65), 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, selectionTransform } = frame;
+  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
   // The trajectories are derived from the playhead time and allocate no particle objects.
   // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
   let bloodParticleBudget = 120;
@@ -3331,6 +3708,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'muzzle':
         if (e <= 2.4) {
           drawMuzzle(ctx, m, e, width, height);
+          if (frame.muzzleRelightingEnabled) drawMuzzleRelighting(ctx, m, e, width, height, faceLandmarks);
           const heavyWeapon = m.weapon === 'assaultRifle' || m.weapon === 'shotgun' || m.weapon === 'sniper';
           const pairedFlare = marks.some((candidate) => candidate.vfx === 'lensFlare' && Math.abs(candidate.time - m.time) < 0.12 && Math.hypot(candidate.x - m.x, candidate.y - m.y) < 80);
           if (heavyWeapon && !pairedFlare && e <= 0.82) drawLensFlare(ctx, { ...m, vfx: 'lensFlare' }, e, width, height);
@@ -3363,10 +3741,19 @@ export function drawVfxMarks(frame: VfxFrame): void {
         if (realisticBlend) {
           drawRealisticSurfaceMark(ctx, width, height, m, (target) => {
             bloodParticleBudget -= drawCinematicBlood(target, m, e, bloodParticleBudget);
-          });
+          }, e);
         } else {
           bloodParticleBudget -= drawCinematicBlood(ctx, m, e, bloodParticleBudget);
         }
+        break;
+      case 'cinemaBokeh':
+        drawCinemaBokeh(ctx, width, height, subjectMask);
+        break;
+      case 'speedEcho':
+        if (e <= 2.4) drawSpeedEcho(ctx, m, e, motionEchoBuffer, width, height);
+        break;
+      case 'cloneScene':
+        drawClonedSubject(ctx, m, width, height, subjectMask);
         break;
       case 'objectRemoval':
         break;

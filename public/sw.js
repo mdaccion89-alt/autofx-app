@@ -1,5 +1,14 @@
-const CACHE_NAME = 'autofx-shell-v1';
-const STATIC_PATHS = ['/manifest.json', '/icons/autofx-192.svg', '/icons/autofx-512.svg'];
+const CACHE_NAME = 'autofx-shell-v2';
+const STATIC_PATHS = [
+  'manifest.json',
+  'icons/autofx-192.svg',
+  'icons/autofx-512.svg',
+  'models/selfie_segmenter.tflite',
+  'mediapipe/wasm/vision_wasm_internal.js',
+  'mediapipe/wasm/vision_wasm_internal.wasm',
+  'mediapipe/wasm/vision_wasm_module_internal.js',
+  'mediapipe/wasm/vision_wasm_module_internal.wasm',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -19,7 +28,8 @@ self.addEventListener('install', (event) => {
       );
 
       await cache.put('/', shellResponse);
-      await cache.addAll([...STATIC_PATHS, ...appAssets]);
+      const staticAssets = STATIC_PATHS.map((path) => new URL(path, self.registration.scope).href);
+      await cache.addAll([...staticAssets, ...appAssets]);
       await self.skipWaiting();
     })(),
   );
@@ -56,7 +66,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (['script', 'style', 'image', 'font', 'manifest'].includes(request.destination)) {
+  const isVisionAsset = url.pathname.includes('/models/') || url.pathname.includes('/mediapipe/wasm/');
+  if (['script', 'style', 'image', 'font', 'manifest'].includes(request.destination) || isVisionAsset) {
     event.respondWith(
       caches.match(request).then(async (cached) => {
         if (cached) return cached;
