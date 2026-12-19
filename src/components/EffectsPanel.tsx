@@ -9,6 +9,7 @@ interface EffectsPanelProps {
   hasVideo: boolean;
   autoEditBusy: boolean;
   autoEditMessage: string;
+  autoEditProgress: number;
   faceTrackingStatus: 'idle' | 'loading' | 'ready' | 'error';
   faceTrackingError: string | null;
   activeFilter: FilterId;
@@ -44,12 +45,17 @@ interface EffectsPanelProps {
 }
 
 type TabId = 'auto' | 'vfx' | 'chroma';
+const HOLLYWOOD_LUT_IDS: FilterId[] = [
+  'tealOrange', 'matrixGreen', 'neonNoir', 'madMaxDesert', 'horrorCold', 'vintage35',
+  'cyberpunk', 'noir', 'kodak2383', 'bleachBypass', 'goldenHour', 'arcticThriller',
+];
 
 export default function EffectsPanel({
   language,
   hasVideo,
   autoEditBusy,
   autoEditMessage,
+  autoEditProgress,
   faceTrackingStatus,
   faceTrackingError,
   activeFilter,
@@ -190,14 +196,25 @@ export default function EffectsPanel({
               <p className="mt-2 text-[11px] leading-relaxed text-gray-400">
                 Detecta picos de acción, disparos y rostros para sincronizar efectos automáticamente.
               </p>
-              {autoEditMessage && <p role="status" className="mt-2 text-[11px] text-cyan-200">{autoEditMessage}</p>}
+              {autoEditBusy && (
+                <div className="mt-3" role="status" aria-live="polite" aria-label={language === 'es' ? 'Progreso del Editor Automático' : 'Auto Editor progress'}>
+                  <div className="mb-1 flex items-center justify-between text-[10px] text-cyan-100/80">
+                    <span>{autoEditMessage || (language === 'es' ? 'Analizando video…' : 'Analyzing video…')}</span>
+                    <span className="font-mono tabular-nums">{Math.round(autoEditProgress)}%</span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-night-950" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(autoEditProgress)}>
+                    <div className="h-full rounded-full bg-gradient-to-r from-neon-purple to-neon-cyan transition-[width] duration-200" style={{ width: `${Math.max(0, Math.min(100, autoEditProgress))}%` }} />
+                  </div>
+                </div>
+              )}
+              {!autoEditBusy && autoEditMessage && <p role="status" className="mt-2 text-[11px] text-cyan-200">{autoEditMessage}</p>}
             </section>
             <section>
               <h3 className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-neon-cyan">
                 <Film className="h-3.5 w-3.5" /> Filtros rápidos
               </h3>
               <div className="space-y-1.5">
-                {FILTERS.map((f) => {
+                {FILTERS.filter((filter) => !HOLLYWOOD_LUT_IDS.includes(filter.id)).map((f) => {
                   const active = f.id === activeFilter;
                   return (
                     <button
@@ -211,6 +228,27 @@ export default function EffectsPanel({
                     >
                       <span className="block text-sm font-medium">{f.label}</span>
                       <span className="block text-[11px] text-gray-500">{f.hint}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+            <section>
+              <h3 className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-neon-violet">
+                <Film className="h-3.5 w-3.5" /> Hollywood Cinema LUTs · 12
+              </h3>
+              <div className="space-y-1.5">
+                {FILTERS.filter((filter) => HOLLYWOOD_LUT_IDS.includes(filter.id)).map((filter) => {
+                  const active = filter.id === activeFilter;
+                  return (
+                    <button
+                      key={filter.id}
+                      type="button"
+                      onClick={() => onFilterChange(filter.id)}
+                      className={`w-full rounded-lg border px-3 py-2.5 text-left transition ${active ? 'border-neon-violet bg-neon-violet/15 text-white shadow-neon-sm' : 'border-night-600 bg-night-800/60 text-gray-300 hover:border-neon-violet/50 hover:text-white'}`}
+                    >
+                      <span className="block text-sm font-medium">{filter.label}</span>
+                      <span className="block text-[11px] text-gray-500">{filter.hint}</span>
                     </button>
                   );
                 })}

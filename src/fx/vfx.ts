@@ -2442,6 +2442,36 @@ function drawFaceWound(
   ctx.restore();
 }
 
+function createApproximateFaceLandmarks(mark: VfxMark, width: number, height: number): FaceLandmarkPoint[] {
+  const faceWidth = Math.max(42, Math.min(width * 0.11, height * 0.22));
+  const faceHeight = faceWidth * 1.28;
+  const landmarks = Array.from({ length: 478 }, (_, index) => {
+    const angle = (index / 478) * Math.PI * 2;
+    const radius = 0.78 + rnd(index * 47 + mark.id * 3) * 0.2;
+    return {
+      x: Math.max(0, Math.min(1, (mark.x + Math.cos(angle) * faceWidth * 0.48 * radius) / width)),
+      y: Math.max(0, Math.min(1, (mark.y + Math.sin(angle) * faceHeight * 0.48 * radius) / height)),
+    };
+  });
+  const set = (index: number, x: number, y: number) => {
+    landmarks[index] = {
+      x: Math.max(0, Math.min(1, (mark.x + faceWidth * x) / width)),
+      y: Math.max(0, Math.min(1, (mark.y + faceWidth * y) / height)),
+    };
+  };
+
+  set(10, 0, -0.53); set(109, -0.36, -0.43); set(67, -0.39, -0.3); set(103, -0.44, -0.12); set(54, -0.44, 0.08); set(21, -0.38, 0.27);
+  set(338, 0.36, -0.43); set(297, 0.39, -0.3); set(332, 0.44, -0.12); set(284, 0.44, 0.08); set(251, 0.38, 0.27);
+  set(50, -0.45, -0.04); set(101, -0.42, 0.02); set(118, -0.4, 0.12); set(205, -0.34, 0.25); set(187, -0.26, 0.4); set(123, -0.12, 0.5);
+  set(280, 0.45, -0.04); set(330, 0.42, 0.02); set(347, 0.4, 0.12); set(425, 0.34, 0.25); set(411, 0.26, 0.4); set(352, 0.12, 0.5);
+  set(108, -0.3, -0.34); set(69, -0.25, -0.27); set(104, -0.18, -0.28); set(337, 0.3, -0.34); set(299, 0.25, -0.27); set(333, 0.18, -0.28);
+  set(117, -0.34, 0.03); set(111, -0.29, 0.16); set(116, -0.2, 0.27); set(346, 0.34, 0.03); set(340, 0.29, 0.16); set(345, 0.2, 0.27);
+
+  set(33, -0.31, -0.085); set(133, -0.08, -0.085); set(159, -0.27, -0.12); set(145, -0.27, -0.05); set(468, -0.195, -0.085);
+  set(362, 0.08, -0.085); set(263, 0.31, -0.085); set(386, 0.27, -0.12); set(374, 0.27, -0.05); set(473, 0.195, -0.085);
+  return landmarks;
+}
+
 function drawFaceVfx(
   ctx: CanvasRenderingContext2D,
   mark: VfxMark,
@@ -2750,11 +2780,12 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'zombieEyes':
       case 'greenVeins':
       case 'faceWound': {
-        const target = faceTargets?.get(m.id);
-        if (target) {
-          ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
-          drawFaceVfx(ctx, m, e, width, height, target);
-        }
+        const target = faceTargets?.get(m.id) ?? {
+          landmarks: createApproximateFaceLandmarks(m, width, height),
+          landmarkIndex: m.faceAnchor?.landmarkIndex ?? 205,
+        };
+        ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
+        drawFaceVfx(ctx, m, e, width, height, target);
         break;
       }
       case 'energyBlade':

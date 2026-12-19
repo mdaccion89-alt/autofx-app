@@ -308,6 +308,7 @@ interface MotionAnalysisFrame {
   x: number;
   y: number;
   faces: FaceLandmarkPoint[][];
+  person?: { faceX: number; faceY: number; torsoX: number; torsoY: number };
 }
 
 interface TimedPeak {
@@ -508,8 +509,74 @@ function pickTimedPeaks(values: TimedPeak[], threshold: number, minimumSpacing: 
   return selected.sort((a, b) => a.time - b.time);
 }
 
+function buildFallbackActionIntervals(segments: VideoSegment[], duration: number): TimedPeak[] {
+  const intervals: TimedPeak[] = [];
+  const activeSegments = segments.length > 0 ? segments : [{ id: 0, start: 0, end: duration }];
+  const totalLength = activeSegments.reduce((sum, segment) => sum + Math.max(0, segment.end - segment.start), 0);
+  const step = Math.max(1.15, Math.min(4.2, totalLength / 4));
+  for (const segment of activeSegments) {
+    const length = Math.max(0, segment.end - segment.start);
+    if (length <= 0) continue;
+    if (length < 0.7) {
+      intervals.push({ time: segment.start + length / 2, strength: 0.003 });
+      continue;
+    }
+    const inset = Math.min(0.28, length * 0.16);
+    for (let time = segment.start + inset; time < segment.end - inset * 0.5; time += step) {
+      intervals.push({ time, strength: 0.003 });
+      if (intervals.length >= 8) return intervals;
+    }
+    if (intervals.every((event) => event.time < segment.start || event.time >= segment.end)) {
+      intervals.push({ time: segment.start + length * 0.5, strength: 0.003 });
+    }
+  }
+  return intervals.sort((a, b) => a.time - b.time).slice(0, 8);
+}
+
+function estimateSkinAnchors(frame: ImageData): MotionAnalysisFrame['person'] {
+  const { data, width, height } = frame;
+  let minX = width;
+  let minY = height;
+  let maxX = 0;
+  let maxY = 0;
+  let count = 0;
+  let weightedX = 0;
+  let weightedY = 0;
+  for (let y = 0; y < height; y += 2) {
+    for (let x = 0; x < width; x += 2) {
+      const offset = (y * width + x) * 4;
+      const red = data[offset] ?? 0;
+      const green = data[offset + 1] ?? 0;
+      const blue = data[offset + 2] ?? 0;
+      const skinLike = red > 58 && green > 30 && blue > 14 && red - green > 8 && green - blue > 4 && red / Math.max(1, green) < 1.72;
+      if (!skinLike) continue;
+      count += 1;
+      weightedX += x;
+      weightedY += y;
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
+  }
+  if (count < 12) return undefined;
+  const centerX = weightedX / count;
+  const centerY = weightedY / count;
+  const regionHeight = Math.max(8, maxY - minY);
+  return {
+    faceX: centerX,
+    faceY: minY + regionHeight * 0.24,
+    torsoX: centerX,
+    torsoY: Math.min(height - 1, Math.max(centerY + regionHeight * 0.48, minY + regionHeight * 0.72)),
+  };
+}
+
 async function analyzeAudioPeaks(file: File, videoUrl: string, duration: number): Promise<TimedPeak[]> {
   if (typeof window === 'undefined' || typeof window.AudioContext === 'undefined') return [];
+  // Decoding a video blob into RAM is expensive and usually fails; sample its audio track as media instead.
+  if (!file.type.startsWith('audio/') || file.size > 64 * 1024 * 1024) {
+    return analyzeMediaElementAudioPeaks(videoUrl, duration);
+  }
   const context = new window.AudioContext();
   try {
     const buffer = await context.decodeAudioData(await file.arrayBuffer());
@@ -714,6 +781,8 @@ export default function App() {
   const [projectError, setProjectError] = useState<string | null>(null);
   const [isAutoEditing, setIsAutoEditing] = useState(false);
   const [autoEditMessage, setAutoEditMessage] = useState('');
+  const [autoEditProgress, setAutoEditProgress] = useState(0);
+  const [autoEditToast, setAutoEditToast] = useState('');
   const [faceTrackingStatus, setFaceTrackingStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [faceTrackingError, setFaceTrackingError] = useState<string | null>(null);
   const [exportResolution, setExportResolution] = useState<ExportResolution>(() => {
@@ -743,6 +812,7 @@ export default function App() {
   const [selectedVfxMarkId, setSelectedVfxMarkId] = useState<number | null>(null);
   const [pendingTelekinesis, setPendingTelekinesis] = useState<VfxTelekinesisSource | null>(null);
   const vfxIdCounter = useRef(0);
+  const autoEditToastTimerRef = useRef<number | null>(null);
   const segmentIdCounter = useRef(0);
   const audioClipIdCounter = useRef(0);
   const segmentsRef = useRef(segments);
@@ -868,6 +938,7 @@ export default function App() {
   const soundedMarkIdsRef = useRef(new Set<number>());
 
   useEffect(() => () => {
+    if (autoEditToastTimerRef.current !== null) window.clearTimeout(autoEditToastTimerRef.current);
     if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     projectMediaRef.current.forEach((item) => URL.revokeObjectURL(item.url));
     const media = chromaBackgroundMediaRef.current;
@@ -1808,6 +1879,9 @@ export default function App() {
     if (!sourceVideo || !sourceVideo.src || !sourceFile || !currentCanvas || sourceDuration <= 0 || isAutoEditing) return;
 
     setIsAutoEditing(true);
+    setAutoEditProgress(2);
+    setAutoEditToast('');
+    if (autoEditToastTimerRef.current !== null) window.clearTimeout(autoEditToastTimerRef.current);
     setAutoEditMessage('Preparando el análisis facial y de audio…');
     const audioPeaksPromise = analyzeAudioPeaks(sourceFile, sourceVideo.currentSrc || sourceVideo.src, sourceDuration);
     let scanner: HTMLVideoElement | null = null;
@@ -1815,7 +1889,9 @@ export default function App() {
       let landmarker: FaceLandmarker | null = null;
       try {
         landmarker = await ensureFaceLandmarker();
+        setAutoEditProgress(12);
       } catch {
+        setAutoEditProgress(8);
         setAutoEditMessage('Análisis facial no disponible; analizando acción y audio…');
       }
 
@@ -1854,8 +1930,10 @@ export default function App() {
       const bodyTrackerContext = bodyTrackerCanvas.getContext('2d', { willReadFrequently: true });
       if (!bodyTrackerContext) throw new Error('Could not create body tracking canvas.');
 
-      const includedSegments = segmentsRef.current.length > 0
-        ? segmentsRef.current
+      const validTimelineSegments = segmentsRef.current.filter((segment) =>
+        Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.start >= 0 && segment.end > segment.start);
+      const includedSegments = validTimelineSegments.length > 0
+        ? validTimelineSegments
         : [{ id: 0, start: 0, end: sourceDuration }];
       const includedDuration = includedSegments.reduce((sum, segment) => sum + segment.end - segment.start, 0);
       const sampleInterval = Math.max(0.35, includedDuration / 150);
@@ -1885,8 +1963,9 @@ export default function App() {
           scanWidth,
           scanHeight,
         ))) ?? [];
-        samples.push({ time, energy: motion.energy, x: motion.x, y: motion.y, faces });
+        samples.push({ time, energy: motion.energy, x: motion.x, y: motion.y, faces, person: estimateSkinAnchors(frame) });
         if (index % 5 === 0 || index === scanTimes.length - 1) {
+          setAutoEditProgress(12 + ((index + 1) / Math.max(1, scanTimes.length)) * 66);
           setAutoEditMessage(`Analizando movimiento y rostros: ${index + 1}/${scanTimes.length} fotogramas`);
           await new Promise((resolve) => window.setTimeout(resolve, 0));
         }
@@ -1894,13 +1973,14 @@ export default function App() {
 
       const audioPeaks = (await audioPeaksPromise).filter((peak) =>
         includedSegments.some((segment) => peak.time >= segment.start && peak.time < segment.end));
+      setAutoEditProgress(82);
       const averageMotion = samples.reduce((sum, sample) => sum + sample.energy, 0) / Math.max(1, samples.length);
-      const motionThreshold = Math.max(0.018, averageMotion * 1.45);
+      const motionThreshold = Math.max(0.003, averageMotion * 1.35);
       const motionPeaks = pickTimedPeaks(
         samples.map((sample) => ({ time: sample.time, strength: sample.energy })),
         motionThreshold,
-        0.6,
-        7,
+        0.65,
+        8,
       );
       const actionEvents: TimedPeak[] = [];
       for (const peak of audioPeaks) {
@@ -1912,7 +1992,29 @@ export default function App() {
         if (actionEvents.some((event) => Math.abs(event.time - peak.time) < 0.42)) continue;
         actionEvents.push({ time: peak.time, strength: peak.strength * 2 });
       }
-      const selectedEvents = pickTimedPeaks(actionEvents, 0, 0.72, 6);
+      let selectedEvents = pickTimedPeaks(actionEvents, 0, 0.72, 8);
+      let fallbackIntervalCount = 0;
+      if (audioPeaks.length === 0 || selectedEvents.length < 2) {
+        const fallbackIntervals = buildFallbackActionIntervals(includedSegments, includedDuration);
+        const targetMinimum = Math.min(3, fallbackIntervals.length);
+        for (const fallback of fallbackIntervals) {
+          if (selectedEvents.every((event) => Math.abs(event.time - fallback.time) >= 0.8)) {
+            selectedEvents.push(fallback);
+            fallbackIntervalCount += 1;
+          }
+          if (fallbackIntervalCount >= targetMinimum || selectedEvents.length >= 8) break;
+        }
+        selectedEvents = selectedEvents.sort((a, b) => a.time - b.time).slice(0, 8);
+      }
+      if (selectedEvents.length === 0) {
+        selectedEvents = buildFallbackActionIntervals(includedSegments, includedDuration);
+        fallbackIntervalCount = selectedEvents.length;
+      }
+      if (selectedEvents.length === 0 && includedSegments.length > 0) {
+        const firstSegment = includedSegments[0];
+        selectedEvents = [{ time: firstSegment.start + (firstSegment.end - firstSegment.start) / 2, strength: 0.003 }];
+        fallbackIntervalCount = 1;
+      }
       const generatedMarks: VfxMark[] = [];
       const addAutomaticMark = (vfx: VfxId, time: number, x: number, y: number, faceAnchor?: VfxMark['faceAnchor']) => {
         const mark: VfxMark = {
@@ -1924,6 +2026,7 @@ export default function App() {
           ...(vfx === 'muzzle' ? { weapon: activeWeapon, firingAngle: activeFiringAngle } : {}),
           ...(vfx === 'energyBlade' ? { motionTrack: true } : {}),
           ...(vfx === 'squibHit' ? { motionTrack: true } : {}),
+          ...(vfx === 'zombieEyes' || vfx === 'greenVeins' ? { motionTrack: true } : {}),
           ...(vfx === 'squibHit'
             ? {
                 burstX: Math.max(0, Math.min(currentCanvas.width, x)),
@@ -1943,6 +2046,22 @@ export default function App() {
         return mark;
       };
 
+      const attachMotionTracker = async (mark: VfxMark, time: number) => {
+        try {
+          await seekVideoTo(scanner!, time);
+          bodyTrackerContext.clearRect(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
+          drawVideoCoverFrame(bodyTrackerContext, scanner!, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
+          const frame = bodyTrackerContext.getImageData(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
+          const template = captureMotionTemplate(frame, mark.x, mark.y);
+          if (!template) return false;
+          motionTrackersRef.current.set(mark.id, { template, x: mark.x, y: mark.y, lastVideoTime: time, scale: 1 });
+          trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       let muzzleCount = 0;
       let bloodCount = 0;
       let bulletHoleCount = 0;
@@ -1952,6 +2071,7 @@ export default function App() {
       let lensFlareCount = 0;
       let cameraShakeCount = 0;
       for (const [index, event] of selectedEvents.entries()) {
+        setAutoEditProgress(84 + ((index + 1) / selectedEvents.length) * 12);
         const sample = samples.reduce((nearest, candidate) =>
           Math.abs(candidate.time - event.time) < Math.abs(nearest.time - event.time) ? candidate : nearest, samples[0]);
         if (!sample) continue;
@@ -1960,12 +2080,12 @@ export default function App() {
         addAutomaticMark('muzzle', event.time, x, y);
         muzzleCount += 1;
         const nearbyPeak = audioPeaks.find((peak) => Math.abs(peak.time - event.time) < 0.18);
-        const heavyGunshot = ['assaultRifle', 'shotgun', 'sniper'].includes(activeWeapon) || (nearbyPeak?.strength ?? 0) >= 0.2;
+        const heavyGunshot = ['assaultRifle', 'ar15', 'ak47', 'minigun', 'shotgun', 'sniper', 'sniper50'].includes(activeWeapon) || (nearbyPeak?.strength ?? 0) >= 0.2;
         if (index === 0 || sample.energy >= motionThreshold * 1.55) {
           addAutomaticMark('lightning', event.time, x, y);
           lightningCount += 1;
         }
-        if (heavyGunshot) {
+        if (heavyGunshot || index === 0) {
           addAutomaticMark('shockwave', event.time, x, y);
           addAutomaticMark('lensFlare', event.time, x, y);
           addAutomaticMark('cameraShake', event.time, x, y);
@@ -1973,7 +2093,7 @@ export default function App() {
           lensFlareCount += 1;
           cameraShakeCount += 1;
         }
-        if (sample.energy >= motionThreshold || index === 0) {
+        if (sample.energy >= motionThreshold || index === 0 || index % 2 === 0) {
           addAutomaticMark('blood', event.time, x, y);
           bloodCount += 1;
         }
@@ -1983,8 +2103,8 @@ export default function App() {
         }
         if (index % 2 === 0) {
           const face = sample.faces[0];
-          let bodyX = x;
-          let bodyY = y;
+          let bodyX = sample.person ? sample.person.torsoX * currentCanvas.width / scanWidth : x;
+          let bodyY = sample.person ? sample.person.torsoY * currentCanvas.height / scanHeight : Math.min(currentCanvas.height - 8, y + currentCanvas.height * 0.12);
           if (face && face.length > 0) {
             const minX = Math.min(...face.map((point) => point.x));
             const maxX = Math.max(...face.map((point) => point.x));
@@ -1993,20 +2113,7 @@ export default function App() {
             bodyY = Math.min(currentCanvas.height - 8, (maxY + Math.max(0.12, (maxY - Math.min(...face.map((point) => point.y)) ) * 1.6)) * currentCanvas.height);
           }
           const squibMark = addAutomaticMark('squibHit', event.time, bodyX, bodyY);
-          await seekVideoTo(scanner, event.time);
-          bodyTrackerContext.clearRect(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
-          drawVideoCoverFrame(bodyTrackerContext, scanner, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
-          const template = captureMotionTemplate(bodyTrackerContext.getImageData(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height), squibMark.x, squibMark.y);
-          if (template) {
-            motionTrackersRef.current.set(squibMark.id, {
-              template,
-              x: squibMark.x,
-              y: squibMark.y,
-              lastVideoTime: event.time,
-              scale: 1,
-            });
-            trackedPositionsRef.current.set(squibMark.id, { x: squibMark.x, y: squibMark.y });
-          }
+          await attachMotionTracker(squibMark, event.time);
           squibHitCount += 1;
         }
       }
@@ -2019,19 +2126,7 @@ export default function App() {
         const bladeX = bladeSample.x * currentCanvas.width / scanWidth;
         const bladeY = bladeSample.y * currentCanvas.height / scanHeight;
         const bladeMark = addAutomaticMark('energyBlade', bladeSample.time, bladeX, bladeY);
-        await seekVideoTo(scanner, bladeSample.time);
-        bodyTrackerContext.clearRect(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
-        drawVideoCoverFrame(bodyTrackerContext, scanner, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
-        const bladeTemplate = captureMotionTemplate(bodyTrackerContext.getImageData(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height), bladeX, bladeY);
-        if (bladeTemplate) {
-          motionTrackersRef.current.set(bladeMark.id, {
-            template: bladeTemplate,
-            x: bladeX,
-            y: bladeY,
-            lastVideoTime: bladeSample.time,
-          });
-          trackedPositionsRef.current.set(bladeMark.id, { x: bladeX, y: bladeY });
-        }
+        await attachMotionTracker(bladeMark, bladeSample.time);
         energyBladeCount = 1;
       }
 
@@ -2040,6 +2135,7 @@ export default function App() {
         .sort((a, b) => (b.energy + (audioPeaks.some((peak) => Math.abs(peak.time - b.time) < 0.25) ? 0.2 : 0)) -
           (a.energy + (audioPeaks.some((peak) => Math.abs(peak.time - a.time) < 0.25) ? 0.2 : 0)))[0];
       let faceEffectCount = 0;
+      let faceFallbackUsed = false;
       if (faceSample) {
         const anchor = createFaceVfxAnchor(faceSample.faces, scanWidth / 2, scanHeight / 2, scanWidth, scanHeight);
         const faceX = anchor.faceX * currentCanvas.width;
@@ -2063,22 +2159,73 @@ export default function App() {
           );
           faceEffectCount += 1;
         }
+      } else {
+        // Skin-color bounds are a cheap fallback when FaceLandmarker cannot see a low-contrast face.
+        const estimatedFaceSample = [...samples]
+          .filter((sample) => sample.person)
+          .sort((a, b) => b.energy - a.energy)[0] ?? samples[Math.floor(samples.length / 2)];
+        if (estimatedFaceSample) {
+          const headX = (estimatedFaceSample.person?.faceX ?? estimatedFaceSample.x) * currentCanvas.width / scanWidth;
+          const headY = Math.max(16, ((estimatedFaceSample.person?.faceY ?? estimatedFaceSample.y - scanHeight * 0.18) * currentCanvas.height) / scanHeight);
+          const eyesMark = addAutomaticMark('zombieEyes', estimatedFaceSample.time, headX, headY);
+          const veinsMark = addAutomaticMark('greenVeins', estimatedFaceSample.time, headX, headY);
+          const woundMark = addAutomaticMark('faceWound', estimatedFaceSample.time, headX + currentCanvas.width * 0.055, headY + currentCanvas.height * 0.035);
+          await attachMotionTracker(eyesMark, estimatedFaceSample.time);
+          await attachMotionTracker(veinsMark, estimatedFaceSample.time);
+          await attachMotionTracker(woundMark, estimatedFaceSample.time);
+          faceEffectCount += 3;
+          faceFallbackUsed = true;
+        }
       }
 
       if (generatedMarks.length === 0) {
-        setAutoEditMessage('No se encontraron picos de acción o audio para marcar.');
+        setAutoEditMessage(language === 'es' ? 'No se encontraron fotogramas válidos para analizar.' : 'No valid video frames were available to analyze.');
+        setAutoEditProgress(0);
         return;
       }
       if (sourceFileRef.current !== sourceFile) return;
+      setAutoEditProgress(97);
+
+      const applySlowMotionMoment = (time: number): boolean => {
+        const active = segmentsRef.current.length > 0 ? segmentsRef.current : includedSegments;
+        const target = active.find((segment) => time >= segment.start && time < segment.end);
+        if (!target) return false;
+        const length = target.end - target.start;
+        if (length < 0.16) return false;
+        const windowLength = Math.min(1.25, length);
+        const slowStart = Math.max(target.start, Math.min(target.end - windowLength, time - windowLength / 2));
+        const slowEnd = slowStart + windowLength;
+        const nextSegments = active.flatMap((segment) => {
+          if (segment.id !== target.id) return [segment];
+          const parts: VideoSegment[] = [];
+          if (slowStart - segment.start > 0.08) parts.push({ ...segment, id: ++segmentIdCounter.current, end: slowStart });
+          parts.push({ ...segment, start: slowStart, end: slowEnd, speed: 0.5 });
+          if (segment.end - slowEnd > 0.08) parts.push({ ...segment, id: ++segmentIdCounter.current, start: slowEnd });
+          return parts;
+        }).sort((a, b) => a.start - b.start);
+        segmentsRef.current = nextSegments;
+        setSegments(nextSegments);
+        return true;
+      };
+      const strongestEvent = selectedEvents.reduce<TimedPeak | null>(
+        (best, event) => !best || event.strength > best.strength ? event : best,
+        null,
+      );
+      const slowMotionCount = strongestEvent ? Number(applySlowMotionMoment(strongestEvent.time)) : 0;
       setVfxMarks((previous) => [...previous, ...generatedMarks]);
       setSelectedVfxMarkId(null);
       soundedMarkIdsRef.current.clear();
       lastSoundTimeRef.current = null;
-      setAutoEditMessage(
-        `Listo: ${muzzleCount} fogonazos, ${bloodCount} salpicaduras, ${bulletHoleCount} impactos, ${squibHitCount} impactos en cuerpo, ${faceEffectCount} efectos faciales, ${energyBladeCount} sable(s), ${lightningCount} rayos, ${shockwaveCount} ondas, ${lensFlareCount} destellos y ${cameraShakeCount} temblores${faceEffectCount === 0 ? ' (no se detectaron rostros)' : ''}.`,
-      );
+      const summary = language === 'es'
+        ? `Editor listo: ${generatedMarks.length} efectos (${muzzleCount} fogonazos, ${squibHitCount} impactos de cuerpo, ${bloodCount} salpicaduras, ${faceEffectCount} efectos faciales, ${cameraShakeCount} temblores), ${slowMotionCount} momento(s) a 0.5x${fallbackIntervalCount > 0 ? ` · ${fallbackIntervalCount} intervalos de respaldo` : ''}${faceFallbackUsed ? ' · rostro estimado y seguido por movimiento' : ''}.`
+        : `Auto Edit complete: ${generatedMarks.length} effects (${muzzleCount} muzzle flashes, ${squibHitCount} body hits, ${bloodCount} blood splatters, ${faceEffectCount} face effects, ${cameraShakeCount} shakes), ${slowMotionCount} 0.5x moment(s)${fallbackIntervalCount > 0 ? ` · ${fallbackIntervalCount} fallback intervals` : ''}${faceFallbackUsed ? ' · estimated face tracked by motion' : ''}.`;
+      setAutoEditMessage(summary);
+      setAutoEditToast(summary);
+      setAutoEditProgress(100);
+      autoEditToastTimerRef.current = window.setTimeout(() => setAutoEditToast(''), 9000);
     } catch {
-      setAutoEditMessage('No se pudo analizar el video. Prueba con otro archivo o vuelve a intentarlo.');
+      setAutoEditMessage(language === 'es' ? 'No se pudo analizar este video. Revisa el archivo e inténtalo de nuevo.' : 'Could not analyze this video. Check the file and try again.');
+      setAutoEditProgress(0);
     } finally {
       if (scanner) {
         scanner.pause();
@@ -2087,7 +2234,7 @@ export default function App() {
       }
       setIsAutoEditing(false);
     }
-  }, [activeFiringAngle, activeWeapon, duration, ensureFaceLandmarker, isAutoEditing]);
+  }, [activeFiringAngle, activeWeapon, duration, ensureFaceLandmarker, isAutoEditing, language]);
 
   /* ---------- Marcas VFX ---------- */
   const addVfxMark = useCallback(
@@ -3085,6 +3232,13 @@ export default function App() {
         updateReady={updateReady}
         onRestartAndUpdate={() => void window.autoFxUpdater?.restartAndInstall()}
       />
+      {autoEditToast && (
+        <div role="status" aria-live="polite" className="fixed right-4 top-16 z-[80] flex max-w-[min(92vw,34rem)] items-start gap-3 rounded-xl border border-neon-cyan/40 bg-night-900/95 px-4 py-3 text-xs text-cyan-50 shadow-2xl backdrop-blur">
+          <Check className="mt-0.5 h-4 w-4 flex-shrink-0 text-neon-cyan" />
+          <p className="min-w-0 flex-1 leading-relaxed">{autoEditToast}</p>
+          <button type="button" onClick={() => setAutoEditToast('')} aria-label={language === 'es' ? 'Cerrar resumen' : 'Dismiss summary'} className="rounded p-0.5 text-gray-500 transition hover:bg-white/10 hover:text-white"><X className="h-3.5 w-3.5" /></button>
+        </div>
+      )}
 
       <input
         ref={fileInputRef}
@@ -3217,6 +3371,7 @@ export default function App() {
           hasVideo={hasVideo && !!duration}
           autoEditBusy={isAutoEditing}
           autoEditMessage={autoEditMessage}
+          autoEditProgress={autoEditProgress}
           faceTrackingStatus={faceTrackingStatus}
           faceTrackingError={faceTrackingError}
           activeFilter={activeFilter}

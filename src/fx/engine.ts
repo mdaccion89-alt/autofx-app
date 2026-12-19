@@ -16,10 +16,102 @@ type OverlayRender = (frame: FxFrame) => void;
 
 const FILTER_CSS: Record<Exclude<FilterId, 'none'>, string> = {
   cinematic: 'contrast(1.25) saturate(0.85) brightness(0.92) hue-rotate(-8deg)',
+  tealOrange: 'contrast(1.18) saturate(1.18) brightness(0.98) sepia(0.12)',
+  matrixGreen: 'contrast(1.22) saturate(1.3) brightness(0.88) hue-rotate(82deg)',
+  neonNoir: 'contrast(1.32) saturate(1.28) brightness(0.86) hue-rotate(265deg)',
+  madMaxDesert: 'contrast(1.3) saturate(1.2) sepia(0.32) hue-rotate(-8deg) brightness(1.02)',
+  horrorCold: 'contrast(1.18) saturate(0.48) brightness(0.91) hue-rotate(188deg)',
+  vintage35: 'contrast(0.96) saturate(0.82) sepia(0.28) brightness(1.03)',
   cyberpunk: 'saturate(2.1) contrast(1.2) hue-rotate(285deg) brightness(1.05)',
   noir: 'grayscale(1) contrast(1.65) brightness(0.95)',
+  kodak2383: 'contrast(1.14) saturate(1.05) sepia(0.15) brightness(0.98)',
+  bleachBypass: 'contrast(1.38) saturate(0.42) brightness(0.92)',
+  goldenHour: 'contrast(1.08) saturate(1.2) sepia(0.22) brightness(1.07)',
+  arcticThriller: 'contrast(1.18) saturate(0.84) brightness(0.96) hue-rotate(178deg)',
   vhs: 'saturate(1.4) contrast(1.1) sepia(0.25) hue-rotate(300deg) blur(0.4px)',
 };
+
+interface GradeWash {
+  color: string;
+  blend: GlobalCompositeOperation;
+  region: 'full' | 'shadows' | 'highlights';
+}
+
+const GRADE_WASHES: Partial<Record<FilterId, GradeWash[]>> = {
+  tealOrange: [
+    { color: 'rgba(0, 83, 91, 0.24)', blend: 'multiply', region: 'shadows' },
+    { color: 'rgba(255, 142, 66, 0.17)', blend: 'soft-light', region: 'highlights' },
+  ],
+  matrixGreen: [
+    { color: 'rgba(0, 63, 21, 0.28)', blend: 'multiply', region: 'full' },
+    { color: 'rgba(34, 255, 89, 0.12)', blend: 'screen', region: 'highlights' },
+  ],
+  neonNoir: [
+    { color: 'rgba(7, 17, 49, 0.3)', blend: 'multiply', region: 'shadows' },
+    { color: 'rgba(196, 40, 137, 0.18)', blend: 'screen', region: 'highlights' },
+  ],
+  madMaxDesert: [
+    { color: 'rgba(115, 47, 11, 0.2)', blend: 'multiply', region: 'shadows' },
+    { color: 'rgba(255, 173, 61, 0.2)', blend: 'soft-light', region: 'highlights' },
+  ],
+  horrorCold: [
+    { color: 'rgba(16, 45, 78, 0.3)', blend: 'multiply', region: 'full' },
+    { color: 'rgba(147, 194, 220, 0.09)', blend: 'screen', region: 'highlights' },
+  ],
+  vintage35: [
+    { color: 'rgba(125, 72, 33, 0.18)', blend: 'soft-light', region: 'full' },
+    { color: 'rgba(255, 215, 155, 0.1)', blend: 'screen', region: 'highlights' },
+  ],
+  cyberpunk: [
+    { color: 'rgba(33, 26, 85, 0.18)', blend: 'multiply', region: 'shadows' },
+    { color: 'rgba(255, 30, 155, 0.12)', blend: 'screen', region: 'highlights' },
+  ],
+  kodak2383: [
+    { color: 'rgba(91, 54, 22, 0.16)', blend: 'multiply', region: 'shadows' },
+    { color: 'rgba(255, 198, 126, 0.18)', blend: 'soft-light', region: 'highlights' },
+  ],
+  bleachBypass: [
+    { color: 'rgba(13, 21, 31, 0.23)', blend: 'multiply', region: 'shadows' },
+    { color: 'rgba(219, 230, 236, 0.13)', blend: 'soft-light', region: 'highlights' },
+  ],
+  goldenHour: [
+    { color: 'rgba(137, 62, 18, 0.13)', blend: 'multiply', region: 'shadows' },
+    { color: 'rgba(255, 177, 61, 0.26)', blend: 'screen', region: 'highlights' },
+  ],
+  arcticThriller: [
+    { color: 'rgba(18, 57, 91, 0.24)', blend: 'multiply', region: 'shadows' },
+    { color: 'rgba(128, 218, 243, 0.14)', blend: 'screen', region: 'highlights' },
+  ],
+};
+
+function applyGradeWash(ctx: CanvasRenderingContext2D, width: number, height: number, filter: FilterId): void {
+  const washes = GRADE_WASHES[filter];
+  if (!washes) return;
+  for (const wash of washes) {
+    ctx.save();
+    ctx.globalCompositeOperation = wash.blend;
+    if (wash.region === 'full') {
+      ctx.fillStyle = wash.color;
+    } else {
+      const [red = '0', green = '0', blue = '0', opacityText = '0'] = wash.color.slice(5, -1).split(',').map((channel) => channel.trim());
+      const opacity = Number(opacityText) || 0;
+      const colorAt = (factor: number) => `rgba(${red}, ${green}, ${blue}, ${opacity * factor})`;
+      const gradient = ctx.createLinearGradient(0, 0, 0, height);
+      if (wash.region === 'shadows') {
+        gradient.addColorStop(0, colorAt(0));
+        gradient.addColorStop(0.44, colorAt(0.22));
+        gradient.addColorStop(1, wash.color);
+      } else {
+        gradient.addColorStop(0, wash.color);
+        gradient.addColorStop(0.58, colorAt(0.24));
+        gradient.addColorStop(1, colorAt(0));
+      }
+      ctx.fillStyle = gradient;
+    }
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
+}
 
 export function applyFilter(frame: FxFrame, filter: FilterId): void {
   const { ctx, video, width, height } = frame;
@@ -44,6 +136,8 @@ export function applyFilter(frame: FxFrame, filter: FilterId): void {
   }
   ctx.drawImage(video, sx, sy, sw, sh, 0, 0, width, height);
   ctx.restore();
+
+  applyGradeWash(ctx, width, height, filter);
 
   if (filter === 'vhs') drawVhsOverlay(frame);
   if (filter === 'cinematic') drawCinematicBars(frame);
