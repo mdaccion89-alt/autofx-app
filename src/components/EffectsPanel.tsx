@@ -1,7 +1,7 @@
-import { useState } from 'react';
-import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
-import { FIRING_ANGLES, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type VfxId, vfxColor } from '../fx/vfx';
+import { FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, vfxColor } from '../fx/vfx';
 import type { WeaponId } from '../fx/sound';
 
 interface EffectsPanelProps {
@@ -16,6 +16,7 @@ interface EffectsPanelProps {
   activeVfx: VfxId | null;
   activeWeapon: WeaponId;
   activeFiringAngle: FiringAngle;
+  selectedPresetId: string | null;
   motionTrackEnabled: boolean;
   chromaEnabled: boolean;
   chromaKeyColor: string;
@@ -27,6 +28,7 @@ interface EffectsPanelProps {
   onFilterChange: (id: FilterId) => void;
   onOverlayChange: (id: OverlayId) => void;
   onVfxChange: (id: VfxId | null) => void;
+  onPresetSelect: (preset: HollywoodVfxPreset | null) => void;
   onFaceTrackingRetry: () => void;
   onWeaponChange: (id: WeaponId) => void;
   onFiringAngleChange: (angle: FiringAngle) => void;
@@ -55,6 +57,7 @@ export default function EffectsPanel({
   activeVfx,
   activeWeapon,
   activeFiringAngle,
+  selectedPresetId,
   motionTrackEnabled,
   chromaEnabled,
   chromaKeyColor,
@@ -66,6 +69,7 @@ export default function EffectsPanel({
   onFilterChange,
   onOverlayChange,
   onVfxChange,
+  onPresetSelect,
   onFaceTrackingRetry,
   onWeaponChange,
   onFiringAngleChange,
@@ -80,6 +84,17 @@ export default function EffectsPanel({
   onAutoEdit,
 }: EffectsPanelProps) {
   const [tab, setTab] = useState<TabId>('auto');
+  const [presetQuery, setPresetQuery] = useState('');
+  const [presetCategory, setPresetCategory] = useState<'all' | VfxPresetCategory>('all');
+  const [presetLimit, setPresetLimit] = useState(36);
+  const filteredPresets = useMemo(() => {
+    const query = presetQuery.trim().toLowerCase();
+    return HOLLYWOOD_VFX_PRESETS.filter((preset) => {
+      if (presetCategory !== 'all' && preset.category !== presetCategory) return false;
+      if (!query) return true;
+      return `${preset.name} ${preset.family} ${preset.tags.join(' ')} ${preset.weapon ?? ''}`.toLowerCase().includes(query);
+    });
+  }, [presetCategory, presetQuery]);
 
   return (
     <aside className="flex max-h-52 w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 md:max-h-none md:h-full md:w-72 md:border-b-0 md:border-r">
@@ -343,6 +358,69 @@ export default function EffectsPanel({
 
         {tab === 'vfx' && (
           <section>
+            <div className="mb-4 rounded-lg border border-neon-violet/30 bg-night-800/70 p-3">
+              <div className="mb-2 flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-widest text-neon-violet">Hollywood VFX Library</h3>
+                  <p className="mt-1 text-[10px] leading-relaxed text-gray-500">{HOLLYWOOD_VFX_PRESET_COUNTS.total} procedural presets · seeded variations, no footage assets</p>
+                </div>
+                <span className="rounded-full bg-neon-violet/15 px-2 py-1 text-[10px] font-semibold text-violet-200">{filteredPresets.length}</span>
+              </div>
+              <label className="mb-2 flex items-center gap-2 rounded-md border border-night-600 bg-night-900 px-2.5 py-2">
+                <Search className="h-3.5 w-3.5 flex-shrink-0 text-gray-500" />
+                <input
+                  type="search"
+                  value={presetQuery}
+                  onChange={(event) => { setPresetQuery(event.target.value); setPresetLimit(36); }}
+                  placeholder={language === 'es' ? 'Buscar presets, armas, estilos…' : 'Search presets, weapons, styles…'}
+                  className="min-w-0 flex-1 bg-transparent text-xs text-white outline-none placeholder:text-gray-600"
+                  aria-label={language === 'es' ? 'Buscar presets VFX' : 'Search VFX presets'}
+                />
+              </label>
+              <select
+                value={presetCategory}
+                onChange={(event) => { setPresetCategory(event.target.value as 'all' | VfxPresetCategory); setPresetLimit(36); }}
+                className="mb-2 w-full rounded-md border border-night-600 bg-night-900 px-2.5 py-2 text-xs text-gray-200 outline-none focus:border-neon-violet"
+                aria-label={language === 'es' ? 'Categoría de presets' : 'Preset category'}
+              >
+                <option value="all">{language === 'es' ? `Todas las categorías · ${HOLLYWOOD_VFX_PRESET_COUNTS.total}` : `All categories · ${HOLLYWOOD_VFX_PRESET_COUNTS.total}`}</option>
+                <option value="muzzle-explosion">{language === 'es' ? `Armas y explosiones · ${HOLLYWOOD_VFX_PRESET_COUNTS.muzzle + HOLLYWOOD_VFX_PRESET_COUNTS.explosion}` : `Weapons & explosions · ${HOLLYWOOD_VFX_PRESET_COUNTS.muzzle + HOLLYWOOD_VFX_PRESET_COUNTS.explosion}`}</option>
+                <option value="blood-gore">{language === 'es' ? `Sangre y heridas · ${HOLLYWOOD_VFX_PRESET_COUNTS.blood}` : `Blood & wounds · ${HOLLYWOOD_VFX_PRESET_COUNTS.blood}`}</option>
+                <option value="atmosphere-action">{language === 'es' ? `Atmósfera y acción · ${HOLLYWOOD_VFX_PRESET_COUNTS.atmosphere}` : `Atmosphere & action · ${HOLLYWOOD_VFX_PRESET_COUNTS.atmosphere}`}</option>
+              </select>
+              <div className="mb-2 flex flex-wrap gap-1">
+                {[['Muzzle', HOLLYWOOD_VFX_PRESET_COUNTS.muzzle], ['Explosions', HOLLYWOOD_VFX_PRESET_COUNTS.explosion], ['Blood', HOLLYWOOD_VFX_PRESET_COUNTS.blood], ['Action', HOLLYWOOD_VFX_PRESET_COUNTS.atmosphere]].map(([label, count]) => (
+                  <span key={label} className="rounded bg-night-900 px-1.5 py-1 text-[9px] text-gray-500">{label} {count}</span>
+                ))}
+              </div>
+              <div className="max-h-72 space-y-1 overflow-y-auto pr-0.5">
+                {filteredPresets.slice(0, presetLimit).map((preset) => {
+                  const active = selectedPresetId === preset.id;
+                  return (
+                    <button
+                      type="button"
+                      key={preset.id}
+                      title={`${preset.name} · seed ${preset.seed}`}
+                      onClick={() => onPresetSelect(preset)}
+                      className={`w-full rounded-md border px-2.5 py-2 text-left transition ${active ? 'border-neon-violet bg-neon-violet/15 text-white' : 'border-night-700 bg-night-900/70 text-gray-300 hover:border-neon-violet/50 hover:text-white'}`}
+                    >
+                      <span className="flex items-center gap-2 text-[11px] font-medium">
+                        <span className="h-2 w-2 flex-shrink-0 rounded-full" style={{ backgroundColor: preset.color }} />
+                        <span className="min-w-0 flex-1 truncate">{preset.name}</span>
+                        {preset.weapon && <span className="rounded bg-night-800 px-1 py-0.5 text-[9px] text-gray-500">{preset.firingAngle}</span>}
+                      </span>
+                      <span className="mt-1 block truncate text-[9px] text-gray-600">{preset.category === 'muzzle-explosion' ? 'Weapons & explosions' : preset.category === 'blood-gore' ? 'Blood & gore' : 'Atmosphere & action'} · seed {preset.seed}</span>
+                    </button>
+                  );
+                })}
+                {filteredPresets.length === 0 && <p className="px-2 py-5 text-center text-[11px] text-gray-500">{language === 'es' ? 'No se encontraron presets.' : 'No presets found.'}</p>}
+              </div>
+              {filteredPresets.length > presetLimit && (
+                <button type="button" onClick={() => setPresetLimit((limit) => limit + 36)} className="mt-2 w-full rounded-md border border-night-600 px-2 py-1.5 text-[10px] font-medium text-gray-400 hover:border-neon-violet/50 hover:text-white">
+                  {language === 'es' ? `Cargar 36 más (${filteredPresets.length - presetLimit} restantes)` : `Load 36 more (${filteredPresets.length - presetLimit} remaining)`}
+                </button>
+              )}
+            </div>
             <p className="mb-3 rounded-md border border-neon-blue/30 bg-neon-blue/10 px-3 py-2 text-[11px] leading-relaxed text-blue-200">
               {activeVfx === 'telekinesis'
                 ? 'Haz clic sobre el objeto y luego sobre su destino. La barra espaciadora usa el centro del video en cada paso.'
@@ -418,7 +496,10 @@ export default function EffectsPanel({
                 return (
                   <button
                     key={v.id}
-                    onClick={() => onVfxChange(active ? null : v.id)}
+                    onClick={() => {
+                      onPresetSelect(null);
+                      onVfxChange(active ? null : v.id);
+                    }}
                     className={`w-full rounded-lg border px-3 py-2.5 text-left transition ${
                       active
                         ? 'border-neon-blue bg-neon-blue/15 text-white shadow-neon-blue'

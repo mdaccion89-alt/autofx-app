@@ -25,10 +25,12 @@ export default function PlayerControls({
       <button
         onClick={onTogglePlay}
         disabled={duration === 0}
-        className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-neon-purple to-neon-blue text-white shadow-neon-sm transition enabled:hover:scale-105 disabled:opacity-40"
+        title={language === 'es' ? 'Reproducir / Pausar (Espacio)' : 'Play / Pause (Space)'}
+        className="relative flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-neon-purple to-neon-blue text-white shadow-neon-sm transition enabled:hover:scale-105 disabled:opacity-40"
         aria-label={isPlaying ? (language === 'es' ? 'Pausar' : 'Pause') : (language === 'es' ? 'Reproducir' : 'Play')}
       >
         {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="ml-0.5 h-4 w-4" />}
+        <kbd className="absolute -bottom-2 -right-2 rounded border border-night-600 bg-night-900 px-1 text-[8px] leading-3 text-gray-400">Space</kbd>
       </button>
 
       <span className="w-12 flex-shrink-0 text-right font-mono text-xs text-gray-400">

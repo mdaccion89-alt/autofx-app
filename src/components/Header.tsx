@@ -81,12 +81,13 @@ export default function Header({
           type="button"
           onClick={onSaveProject}
           disabled={!canSaveProject || isProjectBusy}
-          title={language === 'es' ? 'Guardar Proyecto' : 'Save Project'}
+          title={language === 'es' ? 'Guardar Proyecto (Ctrl+S)' : 'Save Project (Ctrl+S)'}
           aria-label={language === 'es' ? 'Guardar Proyecto' : 'Save Project'}
           className="flex items-center gap-2 rounded-lg border border-night-600 bg-night-800 px-3 py-2 text-sm font-medium text-gray-200 transition hover:border-neon-cyan/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-40 md:px-4"
         >
           <Save className="h-4 w-4" />
           <span className="hidden sm:inline">{language === 'es' ? 'Guardar Proyecto' : 'Save Project'}</span>
+          <kbd className="hidden rounded border border-night-600 px-1 py-0.5 text-[9px] text-gray-500 xl:inline">Ctrl+S</kbd>
         </button>
         <button
           type="button"
