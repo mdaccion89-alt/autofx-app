@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
-import { Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, RefreshCw, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard, ChevronLeft, ChevronRight } from 'lucide-react';
 import Header from './components/Header';
 import EffectsPanel from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
@@ -12,6 +12,7 @@ import {
   captureMotionTemplate,
   captureTelekinesisPatch,
   applyChromaKey,
+  applyObjectRemovalMask,
   createFaceVfxAnchor,
   createMotionLuma,
   drawVfxMarks,
@@ -37,6 +38,8 @@ import {
   type VfxId,
   type VfxMark,
   type VfxTelekinesisSource,
+  type ObjectRemovalSelection,
+  type VfxTitle,
 } from './fx/vfx';
 import {
   connectMediaElementAudio,
@@ -188,6 +191,25 @@ interface DraggingMark {
   faceOffsetStartY: number;
 }
 
+interface ObjectRemovalDraft {
+  pointerId: number;
+  selection: ObjectRemovalSelection;
+}
+
+function usesMotionTracking(mark: VfxMark): boolean {
+  return mark.vfx === 'squibHit' || (mark.vfx === 'objectRemoval' && mark.motionTrack === true);
+}
+
+function mapVideoPointToRender(x: number, y: number, transform: DOMMatrix): { x: number; y: number } {
+  const point = new DOMPoint(x, y).matrixTransform(transform);
+  return { x: point.x, y: point.y };
+}
+
+function mapRenderPointToVideo(x: number, y: number, transform: DOMMatrix): { x: number; y: number } {
+  const point = new DOMPoint(x, y).matrixTransform(transform.inverse());
+  return { x: point.x, y: point.y };
+}
+
 interface EditHistorySnapshot {
   segments: VideoSegment[];
   audioTrack: TimelineAudioTrack | null;
@@ -232,6 +254,22 @@ function getEditElapsed(sourceTime: number, segments: VideoSegment[]): number {
     return elapsed;
   }
   return elapsed;
+}
+
+function getSourceTimeFromEdit(editTime: number, segments: VideoSegment[]): number {
+  if (segments.length === 0) return Math.max(0, editTime);
+  let remaining = Math.max(0, editTime);
+  for (const segment of segments) {
+    const speed = getSegmentSpeed(segment);
+    const segmentDuration = getSegmentEditDuration(segment);
+    if (remaining <= segmentDuration) {
+      const sourceTime = segment.reverse ? segment.end - remaining * speed : segment.start + remaining * speed;
+      return Math.max(segment.start, Math.min(segment.end, sourceTime));
+    }
+    remaining -= segmentDuration;
+  }
+  const last = segments[segments.length - 1];
+  return last.reverse ? last.start : last.end;
 }
 
 function drawExportFrame(source: HTMLCanvasElement, target: HTMLCanvasElement): void {
@@ -745,6 +783,7 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewStageRef = useRef<HTMLDivElement | null>(null);
+  const renderTransformRef = useRef(new DOMMatrix());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaBinInputRef = useRef<HTMLInputElement | null>(null);
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -769,10 +808,14 @@ export default function App() {
   const faceInterpolationStepRef = useRef(0);
   const faceTrackersRef = useRef(new Map<number, { faceX: number; faceY: number; landmarkIndex: number }>());
   const latestFaceTargetsRef = useRef(new Map<number, FaceVfxTarget>());
+  const objectRemovalDraftRef = useRef<ObjectRemovalDraft | null>(null);
+  const titlePlacementArmedRef = useRef(false);
+  const pendingTitleRef = useRef<VfxTitle | null>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const exportFileHandleRef = useRef<ExportFileHandle | null>(null);
   const rafRef = useRef<number>(0);
+  const renderDirtyRef = useRef(true);
   const startTimeRef = useRef<number>(0);
   const exportStateRef = useRef<ExportState | null>(null);
   const projectMediaRef = useRef<ProjectMediaItem[]>([]);
@@ -792,6 +835,8 @@ export default function App() {
 
   const [hasVideo, setHasVideo] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<AutoFxUpdateStatus>({ state: 'idle', progress: 0 });
+  const [updateModalDismissed, setUpdateModalDismissed] = useState(false);
   const [projectAspectRatio, setProjectAspectRatio] = useState<ProjectAspectRatio>('16:9');
   const [isAspectRatioModalOpen, setIsAspectRatioModalOpen] = useState(true);
   const [hasSelectedProjectFormat, setHasSelectedProjectFormat] = useState(false);
@@ -839,6 +884,10 @@ export default function App() {
   });
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeVfx, setActiveVfx] = useState<VfxId | null>(null);
+  const [titlePlacementArmed, setTitlePlacementArmed] = useState(false);
+  const [objectRemovalMode, setObjectRemovalMode] = useState<'brush' | 'rectangle'>('brush');
+  const [objectRemovalBrushSize, setObjectRemovalBrushSize] = useState(34);
+  const [objectRemovalDraft, setObjectRemovalDraft] = useState<ObjectRemovalDraft | null>(null);
   const [activeWeapon, setActiveWeapon] = useState<WeaponId>('pistol9mm');
   const [activeFiringAngle, setActiveFiringAngle] = useState<FiringAngle>('right');
   const [activeHollywoodPreset, setActiveHollywoodPreset] = useState<HollywoodVfxPreset | null>(null);
@@ -876,6 +925,7 @@ export default function App() {
   });
   const [audioTrack, setAudioTrack] = useState<TimelineAudioTrack | null>(null);
   const [selectedVfxMarkId, setSelectedVfxMarkId] = useState<number | null>(null);
+  titlePlacementArmedRef.current = titlePlacementArmed;
   const [pendingTelekinesis, setPendingTelekinesis] = useState<VfxTelekinesisSource | null>(null);
   const vfxIdCounter = useRef(0);
   const autoEditToastTimerRef = useRef<number | null>(null);
@@ -975,9 +1025,14 @@ export default function App() {
 
   useEffect(() => {
     const updater = window.autoFxUpdater;
-    const unsubscribe = updater?.onUpdateReady(() => setUpdateReady(true));
+    const applyStatus = (status: AutoFxUpdateStatus) => {
+      setUpdateStatus(status);
+      setUpdateReady(status.state === 'ready');
+      if (status.state === 'checking' || status.state === 'ready') setUpdateModalDismissed(false);
+    };
+    const unsubscribe = updater?.onUpdateState(applyStatus);
     void updater?.getUpdateStatus().then((status) => {
-      if (status) setUpdateReady(true);
+      if (status) applyStatus(status);
     }).catch(() => {});
     return () => unsubscribe?.();
   }, []);
@@ -1178,10 +1233,16 @@ export default function App() {
     if (!canvas || !video) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    let lastRenderedVideoTime = Number.NaN;
 
     const render = () => {
       rafRef.current = requestAnimationFrame(render);
       if (video.readyState < 2) return;
+      const frameTime = video.currentTime;
+      const renderContinuously = !video.paused || playbackActiveRef.current || isExportingRef.current;
+      if (!renderDirtyRef.current && !renderContinuously && Math.abs(frameTime - lastRenderedVideoTime) < 0.001) return;
+      renderDirtyRef.current = false;
+      lastRenderedVideoTime = frameTime;
 
       const projectCanvasSize = PROJECT_CANVAS_SIZES[projectAspectRatioRef.current];
       if (canvas.width !== projectCanvasSize.width || canvas.height !== projectCanvasSize.height) {
@@ -1340,13 +1401,16 @@ export default function App() {
       if (rewound) {
         soundedMarkIdsRef.current.clear();
         for (const mark of marksRef.current) {
-          if (mark.vfx !== 'squibHit') continue;
+          if (!usesMotionTracking(mark)) continue;
           const tracker = motionTrackersRef.current.get(mark.id);
           if (!tracker) continue;
           tracker.lastVideoTime = time;
           if (time < mark.time) {
-            tracker.x = mark.x;
-            tracker.y = mark.y;
+            const origin = mark.vfx === 'objectRemoval'
+              ? mapVideoPointToRender(mark.x, mark.y, renderTransformRef.current)
+              : { x: mark.x, y: mark.y };
+            tracker.x = origin.x;
+            tracker.y = origin.y;
             tracker.scale = 1;
             trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
           }
@@ -1373,7 +1437,7 @@ export default function App() {
       lastSoundTimeRef.current = time;
 
       const frameMarks = marksRef.current.map((mark) => {
-        const position = mark.vfx === 'squibHit' ? trackedPositionsRef.current.get(mark.id) : undefined;
+        const position = usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined;
         const trackingScale = mark.vfx === 'squibHit' ? motionTrackersRef.current.get(mark.id)?.scale ?? 1 : 1;
         if (!position && trackingScale === 1) return mark;
         const x = position?.x ?? mark.x;
@@ -1394,11 +1458,34 @@ export default function App() {
                 },
               }
             : {}),
+          ...(mark.objectRemoval
+            ? {
+                objectRemoval: {
+                  ...mark.objectRemoval,
+                  points: mark.objectRemoval.points.map((point) => ({ x: point.x + deltaX, y: point.y + deltaY })),
+                },
+              }
+            : {}),
         };
       });
 
       const cam = computeCameraTransform(overlayRef.current, time, shakeRef.current);
       const vfxCam = getVfxCamera(frameMarks, time);
+      const previousRenderTransform = renderTransformRef.current;
+      const renderTransform = new DOMMatrix()
+        .translate(w / 2 + cam.offsetX + vfxCam.shakeX, h / 2 + cam.offsetY + vfxCam.shakeY)
+        .scale(cam.scale * vfxCam.zoom, cam.scale * vfxCam.zoom)
+        .translate(-w / 2, -h / 2);
+      for (const mark of marksRef.current) {
+        if (mark.vfx !== 'objectRemoval') continue;
+        const tracker = motionTrackersRef.current.get(mark.id);
+        if (!tracker) continue;
+        const videoPosition = mapRenderPointToVideo(tracker.x, tracker.y, previousRenderTransform);
+        const renderPosition = mapVideoPointToRender(videoPosition.x, videoPosition.y, renderTransform);
+        tracker.x = renderPosition.x;
+        tracker.y = renderPosition.y;
+      }
+      renderTransformRef.current = renderTransform;
 
       const chromaActive = chromaEnabledRef.current || chromaEyedropperActiveRef.current;
       let foregroundCanvas: HTMLCanvasElement | null = null;
@@ -1444,7 +1531,7 @@ export default function App() {
       }
 
       const shouldTrack = marksRef.current.some(
-        (mark) => mark.vfx === 'squibHit' && motionTrackersRef.current.has(mark.id),
+        (mark) => usesMotionTracking(mark) && motionTrackersRef.current.has(mark.id),
       );
       let trackingFrame = latestTrackingFrameRef.current;
       if (shouldTrack && (!trackingFrame || trackingFrame.time !== time)) {
@@ -1457,7 +1544,7 @@ export default function App() {
         if (recalibrateTrackersRef.current) {
           for (const mark of marksRef.current) {
             const tracker = motionTrackersRef.current.get(mark.id);
-            if (mark.vfx !== 'squibHit' || !tracker || time < mark.time) continue;
+            if (!usesMotionTracking(mark) || !tracker || time < mark.time) continue;
             tracker.template = captureMotionTemplate(image, tracker.x, tracker.y) ?? tracker.template;
             tracker.scale = 1;
           }
@@ -1467,12 +1554,15 @@ export default function App() {
         if (playbackActiveRef.current && motionTrackersRef.current.size > 0) {
           const luma = createMotionLuma(image);
           for (const mark of marksRef.current) {
-            if (mark.vfx !== 'squibHit') continue;
+            if (!usesMotionTracking(mark)) continue;
             const tracker = motionTrackersRef.current.get(mark.id);
             if (!tracker || draggingMarkRef.current?.id === mark.id) continue;
             if (time < mark.time) {
-              tracker.x = mark.x;
-              tracker.y = mark.y;
+              const origin = mark.vfx === 'objectRemoval'
+                ? mapVideoPointToRender(mark.x, mark.y, renderTransform)
+                : { x: mark.x, y: mark.y };
+              tracker.x = origin.x;
+              tracker.y = origin.y;
               tracker.scale = 1;
               tracker.lastVideoTime = time;
               trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
@@ -1480,20 +1570,36 @@ export default function App() {
             }
             if (Math.abs(time - tracker.lastVideoTime) <= 0.0001) continue;
 
-            const match = mark.vfx === 'squibHit'
+            const isSquib = mark.vfx === 'squibHit';
+            const match = isSquib
               ? findScaleMotionMatch(luma, w, h, tracker.template, tracker.x, tracker.y, tracker.scale ?? 1, 45)
               : findMotionMatch(luma, w, h, tracker.template, tracker.x, tracker.y, 45);
-            if (match && match.sad <= (mark.vfx === 'squibHit' ? 66 : 58)) {
+            if (match && match.sad <= (isSquib ? 66 : 58)) {
               tracker.x = match.x;
               tracker.y = match.y;
               if (mark.vfx === 'squibHit' && 'scale' in match && typeof match.scale === 'number') {
                 tracker.scale = Math.max(0.55, Math.min(2, (tracker.scale ?? 1) * 0.62 + match.scale * 0.38));
               }
-              trackedPositionsRef.current.set(mark.id, { x: match.x, y: match.y });
+              const position = mark.vfx === 'objectRemoval'
+                ? mapRenderPointToVideo(match.x, match.y, renderTransform)
+                : { x: match.x, y: match.y };
+              trackedPositionsRef.current.set(mark.id, position);
             }
             tracker.lastVideoTime = time;
           }
         }
+      }
+
+      for (const mark of marksRef.current) {
+        if (mark.vfx !== 'objectRemoval' || !mark.objectRemoval) continue;
+        const position = mark.motionTrack ? trackedPositionsRef.current.get(mark.id) : undefined;
+        applyObjectRemovalMask(
+          ctx,
+          mark,
+          renderTransform,
+          (position?.x ?? mark.x) - mark.x,
+          (position?.y ?? mark.y) - mark.y,
+        );
       }
 
       // Marcas VFX se dibujan sin la transformación de cámara, en coordenadas del video
@@ -1531,7 +1637,7 @@ export default function App() {
         width: w,
         height: h,
         marks: frameMarks.map((mark) => {
-          const position = mark.vfx === 'squibHit' ? trackedPositionsRef.current.get(mark.id) : undefined;
+        const position = usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined;
           if (!position || (position.x === mark.x && position.y === mark.y)) return mark;
           const deltaX = position.x - mark.x;
           const deltaY = position.y - mark.y;
@@ -1555,6 +1661,7 @@ export default function App() {
         pendingTelekinesis: pendingTelekinesisRef.current,
         selectedMarkId: selectedVfxMarkIdRef.current,
         showSelection: !isExportingRef.current,
+        selectionTransform: renderTransform,
       });
       const exportState = exportStateRef.current;
       if (exportState) drawExportFrame(canvas, exportState.canvas);
@@ -1573,6 +1680,48 @@ export default function App() {
           previewContext.imageSmoothingQuality = 'high';
           previewContext.clearRect(0, 0, previewWidth, previewHeight);
           previewContext.drawImage(canvas, 0, 0, previewWidth, previewHeight);
+          const draft = objectRemovalDraftRef.current;
+          if (draft && !isExportingRef.current) {
+            const previewTransform = new DOMMatrix([
+              previewScale * renderTransform.a,
+              previewScale * renderTransform.b,
+              previewScale * renderTransform.c,
+              previewScale * renderTransform.d,
+              previewScale * renderTransform.e,
+              previewScale * renderTransform.f,
+            ]);
+            previewContext.save();
+            previewContext.setTransform(previewTransform);
+            previewContext.strokeStyle = '#34d399';
+            previewContext.fillStyle = 'rgba(52,211,153,0.12)';
+            previewContext.lineWidth = 2;
+            previewContext.setLineDash([8, 5]);
+            previewContext.beginPath();
+            if (draft.selection.mode === 'rectangle' && draft.selection.points.length >= 2) {
+              const first = draft.selection.points[0];
+              const second = draft.selection.points[1];
+              previewContext.rect(first.x, first.y, second.x - first.x, second.y - first.y);
+            } else {
+              previewContext.lineWidth = draft.selection.radius * 2;
+              previewContext.lineCap = 'round';
+              previewContext.lineJoin = 'round';
+              previewContext.moveTo(draft.selection.points[0].x, draft.selection.points[0].y);
+              if (draft.selection.points.length === 1) {
+                previewContext.arc(draft.selection.points[0].x, draft.selection.points[0].y, draft.selection.radius, 0, Math.PI * 2);
+                previewContext.fill();
+              } else {
+                for (let index = 1; index < draft.selection.points.length; index += 1) {
+                  previewContext.lineTo(draft.selection.points[index].x, draft.selection.points[index].y);
+                }
+                previewContext.stroke();
+              }
+            }
+            previewContext.setLineDash([]);
+            previewContext.strokeStyle = '#d1fae5';
+            previewContext.lineWidth = 2;
+            previewContext.stroke();
+            previewContext.restore();
+          }
         }
       }
     };
@@ -1710,6 +1859,7 @@ export default function App() {
     motionTrackersRef.current.clear();
     trackedPositionsRef.current.clear();
     faceTrackersRef.current.clear();
+    renderTransformRef.current = new DOMMatrix();
     faceLandmarksRef.current = [];
     faceInterpolationFromRef.current = [];
     faceInterpolationToRef.current = [];
@@ -1776,6 +1926,15 @@ export default function App() {
     const normalized = inside ? clamped : next?.start ?? previous?.end ?? clamped;
     video.currentTime = normalized;
     setCurrentTime(normalized);
+  };
+
+  const seekFromTimeline = (time: number) => {
+    if (playbackActiveRef.current) stopTimelinePlayback();
+    seek(time);
+  };
+
+  const seekFromEditTimeline = (editTime: number) => {
+    seekFromTimeline(getSourceTimeFromEdit(editTime, segmentsRef.current));
   };
 
   const splitAtPlayhead = () => {
@@ -1916,6 +2075,27 @@ export default function App() {
   const moveVfxMark = (id: number, time: number) => {
     const nextTime = Math.max(0, Math.min(duration, time));
     setVfxMarks((previous) => previous.map((mark) => mark.id === id ? { ...mark, time: nextTime } : mark));
+  };
+
+  const moveTitleMark = (id: number, time: number) => {
+    setVfxMarks((previous) => previous.map((mark) => {
+      if (mark.id !== id || mark.vfx !== 'title' || !mark.title) return mark;
+      const nextTime = Math.max(0, Math.min(Math.max(0, duration - 0.2), time));
+      return { ...mark, time: nextTime, title: { ...mark.title, duration: Math.min(mark.title.duration, Math.max(0.2, duration - nextTime)) } };
+    }));
+  };
+
+  const trimTitleMark = (id: number, edge: 'start' | 'end', time: number) => {
+    setVfxMarks((previous) => previous.map((mark) => {
+      if (mark.id !== id || mark.vfx !== 'title' || !mark.title) return mark;
+      const oldEnd = mark.time + mark.title.duration;
+      if (edge === 'start') {
+        const nextTime = Math.max(0, Math.min(oldEnd - 0.2, time));
+        return { ...mark, time: nextTime, title: { ...mark.title, duration: oldEnd - nextTime } };
+      }
+      const nextEnd = Math.max(mark.time + 0.2, Math.min(duration, time));
+      return { ...mark, title: { ...mark.title, duration: nextEnd - mark.time } };
+    }));
   };
 
   const handleAudioSelect = (file: File) => {
@@ -2373,9 +2553,11 @@ export default function App() {
 
   /* ---------- Marcas VFX ---------- */
   const addVfxMark = useCallback(
-    (x: number, y: number) => {
+    (x: number, y: number, objectRemoval?: ObjectRemovalSelection) => {
       const video = videoRef.current;
       if (!video || !video.src || !activeVfx) return;
+      if (activeVfx === 'objectRemoval' && !objectRemoval) return;
+      if (activeVfx === 'title') return;
       const rect = previewCanvasRef.current?.getBoundingClientRect();
       if (!rect) return;
       const canvas = canvasRef.current!;
@@ -2384,11 +2566,14 @@ export default function App() {
       const cy = ((y - rect.top) / rect.height) * canvas.height;
       const normalizedX = Math.max(0, Math.min(canvas.width, cx));
       const normalizedY = Math.max(0, Math.min(canvas.height, cy));
-      const shouldMotionTrack = activeVfx === 'squibHit' && isMotionTrackableVfx(activeVfx);
+      const shouldMotionTrack = (activeVfx === 'squibHit' && isMotionTrackableVfx(activeVfx))
+        || (activeVfx === 'objectRemoval' && motionTrackEnabled && isMotionTrackableVfx(activeVfx));
       let trackingFrame = (chromaEnabledRef.current || chromaEyedropperActiveRef.current)
-        ? latestPreKeyFrameRef.current?.image
-        : latestTrackingFrameRef.current?.image;
-      trackingFrame ??= latestTrackingFrameRef.current?.image;
+        ? latestPreKeyFrameRef.current?.time === video.currentTime ? latestPreKeyFrameRef.current.image : undefined
+        : latestTrackingFrameRef.current?.time === video.currentTime ? latestTrackingFrameRef.current.image : undefined;
+      trackingFrame ??= latestTrackingFrameRef.current?.time === video.currentTime
+        ? latestTrackingFrameRef.current.image
+        : undefined;
       if (shouldMotionTrack && !trackingFrame) {
         try {
           trackingFrame = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
@@ -2397,7 +2582,12 @@ export default function App() {
         }
       }
       const motionTemplate = shouldMotionTrack && trackingFrame
-        ? captureMotionTemplate(trackingFrame, normalizedX, normalizedY)
+        ? (() => {
+            const templatePoint = activeVfx === 'objectRemoval'
+              ? mapVideoPointToRender(normalizedX, normalizedY, renderTransformRef.current)
+              : { x: normalizedX, y: normalizedY };
+            return captureMotionTemplate(trackingFrame, templatePoint.x, templatePoint.y);
+          })()
         : null;
 
       if (activeVfx === 'telekinesis' && !pendingTelekinesis) {
@@ -2430,8 +2620,9 @@ export default function App() {
         ...(activeVfx === 'muzzle' ? { weapon: activeWeapon } : {}),
         ...(activeVfx === 'muzzle' ? { firingAngle: activeFiringAngle } : {}),
         ...(activeHollywoodPreset ? { presetId: activeHollywoodPreset.id } : {}),
-          ...(activeVfx === 'squibHit' ? { burstX: normalizedX, burstY: normalizedY } : {}),
-        ...(markMotionTemplate || activeVfx === 'squibHit' ? { motionTrack: true } : {}),
+        ...(activeVfx === 'squibHit' ? { burstX: normalizedX, burstY: normalizedY } : {}),
+        ...(objectRemoval ? { objectRemoval } : {}),
+        ...(markMotionTemplate || activeVfx === 'squibHit' || (activeVfx === 'objectRemoval' && motionTrackEnabled) ? { motionTrack: true } : {}),
         ...(faceAnchor ? { faceAnchor } : {}),
         ...(telekinesisSource
           ? {
@@ -2454,10 +2645,13 @@ export default function App() {
         });
       }
       if (markMotionTemplate) {
+        const trackerPoint = activeVfx === 'objectRemoval'
+          ? mapVideoPointToRender(mark.x, mark.y, renderTransformRef.current)
+          : { x: mark.x, y: mark.y };
         motionTrackersRef.current.set(mark.id, {
           template: markMotionTemplate,
-          x: mark.x,
-          y: mark.y,
+          x: trackerPoint.x,
+          y: trackerPoint.y,
           lastVideoTime: video.currentTime,
           ...(activeVfx === 'squibHit' ? { scale: 1 } : {}),
         });
@@ -2491,6 +2685,17 @@ export default function App() {
     };
   };
 
+  const canvasPointWithoutCamera = (clientX: number, clientY: number): { x: number; y: number } | null => {
+    const displayed = canvasPoint(clientX, clientY);
+    if (!displayed) return null;
+    const source = new DOMPoint(displayed.x, displayed.y).matrixTransform(renderTransformRef.current.inverse());
+    const canvas = canvasRef.current;
+    return canvas ? {
+      x: Math.max(0, Math.min(canvas.width, source.x)),
+      y: Math.max(0, Math.min(canvas.height, source.y)),
+    } : null;
+  };
+
   const findMarkAtPoint = (x: number, y: number): { mark: VfxMark; mode: 'move' | 'resize' } | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
@@ -2498,8 +2703,8 @@ export default function App() {
     const selected = marksRef.current.find((mark) => mark.id === selectedVfxMarkIdRef.current);
     const toScreenX = (canvasX: number) => (canvasX / canvas.width) * rect.width;
     const toScreenY = (canvasY: number) => (canvasY / canvas.height) * rect.height;
-    if (selected) {
-      const position = (selected.vfx === 'squibHit' ? trackedPositionsRef.current.get(selected.id) : undefined) ?? selected;
+    if (selected && selected.vfx !== 'objectRemoval') {
+      const position = (usesMotionTracking(selected) ? trackedPositionsRef.current.get(selected.id) : undefined) ?? selected;
       const positioned = { ...selected, x: position.x, y: position.y };
       const bounds = getVfxBounds(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(selected.id));
       const handleRadius = 14;
@@ -2518,7 +2723,7 @@ export default function App() {
 
     for (let i = marksRef.current.length - 1; i >= 0; i -= 1) {
       const mark = marksRef.current[i];
-      const position = (mark.vfx === 'squibHit' ? trackedPositionsRef.current.get(mark.id) : undefined) ?? mark;
+      const position = (usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined) ?? mark;
       const positioned = { ...mark, x: position.x, y: position.y };
       const bounds = getVfxBounds(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(mark.id));
       const insideBounds = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
@@ -2531,13 +2736,13 @@ export default function App() {
 
   const beginMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
     if (chromaEyedropperActiveRef.current || isAutoEditing || isExporting || event.button !== 0) return;
-    const point = canvasPoint(event.clientX, event.clientY);
+    const point = canvasPointWithoutCamera(event.clientX, event.clientY);
     if (!point) return;
     const hit = findMarkAtPoint(point.x, point.y);
     if (!hit) return;
     const { mark, mode } = hit;
 
-    const position = (mark.vfx === 'squibHit' ? trackedPositionsRef.current.get(mark.id) : undefined) ?? mark;
+    const position = (usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined) ?? mark;
     draggingMarkRef.current = {
       id: mark.id,
       pointerId: event.pointerId,
@@ -2557,10 +2762,18 @@ export default function App() {
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
+  const armTitlePlacement = (title: VfxTitle) => {
+    pendingTitleRef.current = { ...title };
+    titlePlacementArmedRef.current = true;
+    setTitlePlacementArmed(true);
+    setActiveVfx(null);
+    setSelectedVfxMarkId(null);
+  };
+
   const updateMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const drag = draggingMarkRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-    const point = canvasPoint(event.clientX, event.clientY);
+    const point = canvasPointWithoutCamera(event.clientX, event.clientY);
     if (!point) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -2576,8 +2789,12 @@ export default function App() {
     trackedPositionsRef.current.set(drag.id, { x, y });
     const tracker = motionTrackersRef.current.get(drag.id);
     if (tracker) {
-      tracker.x = x;
-      tracker.y = y;
+      const mark = marksRef.current.find((candidate) => candidate.id === drag.id);
+      const trackerPoint = mark?.vfx === 'objectRemoval'
+        ? mapVideoPointToRender(x, y, renderTransformRef.current)
+        : { x, y };
+      tracker.x = trackerPoint.x;
+      tracker.y = trackerPoint.y;
     }
     setVfxMarks((previous) => previous.map((mark) => {
       if (mark.id !== drag.id) return mark;
@@ -2590,6 +2807,17 @@ export default function App() {
         ...(mark.vfx === 'squibHit' ? { burstX: x, burstY: y } : {}),
         ...(isFaceVfx(mark.vfx)
           ? { faceOffsetX: drag.faceOffsetStartX + deltaX, faceOffsetY: drag.faceOffsetStartY + deltaY }
+          : {}),
+        ...(mark.objectRemoval
+          ? {
+              objectRemoval: {
+                ...mark.objectRemoval,
+                points: mark.objectRemoval.points.map((selectionPoint) => ({
+                  x: selectionPoint.x + x - mark.x,
+                  y: selectionPoint.y + y - mark.y,
+                })),
+              },
+            }
           : {}),
         ...(mark.telekinesis
           ? {
@@ -2608,7 +2836,7 @@ export default function App() {
     const drag = draggingMarkRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     updateMarkDrag(event);
-    const point = canvasPoint(event.clientX, event.clientY);
+    const point = canvasPointWithoutCamera(event.clientX, event.clientY);
     const tracker = drag.mode === 'move' ? motionTrackersRef.current.get(drag.id) : null;
     const frame = latestTrackingFrameRef.current?.image;
     if (tracker && point && frame) {
@@ -2616,9 +2844,13 @@ export default function App() {
       if (canvas) {
         const x = Math.max(0, Math.min(canvas.width, drag.markStartX + point.x - drag.pointerStartX));
         const y = Math.max(0, Math.min(canvas.height, drag.markStartY + point.y - drag.pointerStartY));
-        tracker.template = captureMotionTemplate(frame, x, y) ?? tracker.template;
-        tracker.x = x;
-        tracker.y = y;
+        const mark = marksRef.current.find((candidate) => candidate.id === drag.id);
+        const trackerPoint = mark?.vfx === 'objectRemoval'
+          ? mapVideoPointToRender(x, y, renderTransformRef.current)
+          : { x, y };
+        tracker.template = captureMotionTemplate(frame, trackerPoint.x, trackerPoint.y) ?? tracker.template;
+        tracker.x = trackerPoint.x;
+        tracker.y = trackerPoint.y;
         tracker.lastVideoTime = videoRef.current?.currentTime ?? tracker.lastVideoTime;
         trackedPositionsRef.current.set(drag.id, { x, y });
       }
@@ -2628,6 +2860,133 @@ export default function App() {
     window.setTimeout(() => {
       suppressCanvasClickRef.current = false;
     }, 50);
+  };
+
+  const handleCanvasPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (titlePlacementArmedRef.current) {
+      if (isAutoEditing || isExporting || event.button !== 0) return;
+      const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+      const video = videoRef.current;
+      const title = pendingTitleRef.current;
+      if (!point || !video || !title || !hasVideo) return;
+      const availableDuration = Math.max(0.2, (Number.isFinite(video.duration) ? video.duration : duration) - video.currentTime);
+      const mark: VfxMark = {
+        id: ++vfxIdCounter.current,
+        vfx: 'title',
+        x: point.x,
+        y: point.y,
+        time: video.currentTime,
+        scale: 1,
+        title: { ...title, duration: Math.max(0.2, Math.min(title.duration, availableDuration)) },
+      };
+      setVfxMarks((previous) => [...previous, mark]);
+      setSelectedVfxMarkId(mark.id);
+      pendingTitleRef.current = null;
+      titlePlacementArmedRef.current = false;
+      setTitlePlacementArmed(false);
+      setActiveVfx(null);
+      draggingMarkRef.current = {
+        id: mark.id,
+        pointerId: event.pointerId,
+        mode: 'move',
+        pointerStartX: point.x,
+        pointerStartY: point.y,
+        markStartX: point.x,
+        markStartY: point.y,
+        markStartScale: 1,
+        pointerStartDistance: 1,
+        faceOffsetStartX: 0,
+        faceOffsetStartY: 0,
+      };
+      suppressCanvasClickRef.current = true;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+    if (activeVfxRef.current !== 'objectRemoval') {
+      beginMarkDrag(event);
+      return;
+    }
+    if (isAutoEditing || isExporting || event.button !== 0) return;
+    const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+    if (!point) return;
+    event.preventDefault();
+    const selection: ObjectRemovalSelection = {
+      mode: objectRemovalMode,
+      points: objectRemovalMode === 'brush' ? [point] : [point, point],
+      radius: objectRemovalBrushSize / 2,
+      feather: Math.max(3, objectRemovalBrushSize * 0.12),
+    };
+    const draft = { pointerId: event.pointerId, selection };
+    objectRemovalDraftRef.current = draft;
+    setObjectRemovalDraft(draft);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const handleCanvasPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const draft = objectRemovalDraftRef.current;
+    if (!draft || draft.pointerId !== event.pointerId) {
+      updateMarkDrag(event);
+      return;
+    }
+    const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+    if (!point) return;
+    let points: Array<{ x: number; y: number }>;
+    if (draft.selection.mode === 'rectangle') {
+      points = [draft.selection.points[0], point];
+    } else {
+      const previous = draft.selection.points[draft.selection.points.length - 1];
+      points = Math.hypot(point.x - previous.x, point.y - previous.y) >= 3
+        ? [...draft.selection.points, point]
+        : draft.selection.points;
+    }
+    const nextDraft = { ...draft, selection: { ...draft.selection, points } };
+    objectRemovalDraftRef.current = nextDraft;
+    setObjectRemovalDraft(nextDraft);
+  };
+
+  const handleCanvasPointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const draft = objectRemovalDraftRef.current;
+    if (!draft || draft.pointerId !== event.pointerId) {
+      finishMarkDrag(event);
+      return;
+    }
+    const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+    let selection = draft.selection;
+    if (point) {
+      selection = selection.mode === 'rectangle'
+        ? { ...selection, points: [selection.points[0], point] }
+        : { ...selection, points: [...selection.points, point] };
+    }
+    objectRemovalDraftRef.current = null;
+    setObjectRemovalDraft(null);
+    if (selection.mode === 'rectangle') {
+      if (selection.points.length < 2 || Math.abs(selection.points[1].x - selection.points[0].x) < 4 || Math.abs(selection.points[1].y - selection.points[0].y) < 4) return;
+    }
+    const minX = Math.min(...selection.points.map((item) => item.x));
+    const maxX = Math.max(...selection.points.map((item) => item.x));
+    const minY = Math.min(...selection.points.map((item) => item.y));
+    const maxY = Math.max(...selection.points.map((item) => item.y));
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+    const canvas = canvasRef.current;
+    const preview = previewCanvasRef.current;
+    const rect = preview?.getBoundingClientRect();
+    if (!canvas || !rect || rect.width <= 0 || rect.height <= 0) return;
+    const clientX = rect.left + centerX / canvas.width * rect.width;
+    const clientY = rect.top + centerY / canvas.height * rect.height;
+    addVfxMark(clientX, clientY, selection);
+    suppressCanvasClickRef.current = true;
+    window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+  };
+
+  const handleCanvasPointerCancel = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (objectRemovalDraftRef.current?.pointerId === event.pointerId) {
+      objectRemovalDraftRef.current = null;
+      setObjectRemovalDraft(null);
+      return;
+    }
+    finishMarkDrag(event);
   };
 
   const setChromaPresetValue = (preset: 'green' | 'blue' | 'custom') => {
@@ -2965,10 +3324,13 @@ export default function App() {
           selectedVfxMarkId,
           audioTrack: audioTrack ? { ...audioTrack } : null,
           ...(audioAsset ? { audio: audioAsset } : {}),
-          motionTrackers: Array.from(motionTrackersRef.current, ([id, tracker]): AutoFxProject['state']['motionTrackers'][number] => [id, {
-            ...tracker,
-            template: Array.from(tracker.template),
-          }]),
+          motionTrackers: Array.from(motionTrackersRef.current, ([id, tracker]): AutoFxProject['state']['motionTrackers'][number] => {
+            const mark = marksRef.current.find((candidate) => candidate.id === id);
+            const position = mark?.vfx === 'objectRemoval'
+              ? mapRenderPointToVideo(tracker.x, tracker.y, renderTransformRef.current)
+              : { x: tracker.x, y: tracker.y };
+            return [id, { ...tracker, ...position, template: Array.from(tracker.template) }];
+          }),
           trackedPositions: Array.from(trackedPositionsRef.current),
           faceTrackers: Array.from(faceTrackersRef.current),
           ...(pendingSource ? { pendingTelekinesis: pendingSource } : {}),
@@ -3173,11 +3535,14 @@ export default function App() {
       latestTrackingFrameRef.current = null;
       const firstStart = getSegmentEntrySourceTime(currentSegments[0], 1);
       for (const mark of marksRef.current) {
-        if (mark.vfx !== 'squibHit') continue;
+        if (!usesMotionTracking(mark)) continue;
         const tracker = motionTrackersRef.current.get(mark.id);
         if (!tracker) continue;
-        tracker.x = mark.x;
-        tracker.y = mark.y;
+        const origin = mark.vfx === 'objectRemoval'
+          ? mapVideoPointToRender(mark.x, mark.y, renderTransformRef.current)
+          : { x: mark.x, y: mark.y };
+        tracker.x = origin.x;
+        tracker.y = origin.y;
         tracker.scale = 1;
         tracker.lastVideoTime = firstStart;
         trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
@@ -3326,7 +3691,13 @@ export default function App() {
           chromaSimilarity, chromaEdgeSmoothness, chromaBackgroundName, chromaEyedropperActive,
           exportResolution, exportFrameRate, exportQuality, exportFileName, vfxMarks: savedMarks,
           segments, selectedSegmentId, selectedAudioClipId, selectedVfxMarkId, audioTrack: audioTrack ? { ...audioTrack } : null,
-          motionTrackers: Array.from(motionTrackersRef.current, ([id, tracker]) => [id, { ...tracker, template: Array.from(tracker.template) }]),
+          motionTrackers: Array.from(motionTrackersRef.current, ([id, tracker]) => {
+            const mark = marksRef.current.find((candidate) => candidate.id === id);
+            const position = mark?.vfx === 'objectRemoval'
+              ? mapRenderPointToVideo(tracker.x, tracker.y, renderTransformRef.current)
+              : { x: tracker.x, y: tracker.y };
+            return [id, { ...tracker, ...position, template: Array.from(tracker.template) }];
+          }),
           trackedPositions: Array.from(trackedPositionsRef.current),
           faceTrackers: Array.from(faceTrackersRef.current),
           ...(pendingSource ? { pendingTelekinesis: pendingSource } : {}),
@@ -3371,6 +3742,11 @@ export default function App() {
 
   const estimatedExportBytes = ((EXPORT_QUALITY_BITRATES[exportQuality] + 256_000) * editDuration) / 8;
   const hasSaveFilePicker = typeof window !== 'undefined' && typeof (window as WindowWithSavePicker).showSaveFilePicker === 'function';
+  const showLiveUpdateModal = updateStatus.state !== 'idle' && !updateModalDismissed;
+
+  useEffect(() => {
+    renderDirtyRef.current = true;
+  }, [activeFilter, activeOverlay, chromaBackgroundName, chromaEdgeSmoothness, chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaSimilarity, hasVideo, isExporting, objectRemovalDraft, pendingTelekinesis, previewPlaybackQuality, projectAspectRatio, selectedVfxMarkId, segments, shakeIntensity, vfxMarks]);
 
   return (
     <div className="flex h-full flex-col bg-night-950 font-body">
@@ -3603,10 +3979,27 @@ export default function App() {
           onChromaBackgroundClear={handleChromaBackgroundClear}
           onStudioAudioEngineChange={changeStudioAudioEngine}
           onStudioAudioPresetChange={changeStudioAudioPreset}
+          objectRemovalMode={objectRemovalMode}
+          objectRemovalBrushSize={objectRemovalBrushSize}
+          onObjectRemovalModeChange={setObjectRemovalMode}
+          onObjectRemovalBrushSizeChange={setObjectRemovalBrushSize}
+          titlePlacementArmed={titlePlacementArmed}
+          selectedTitleId={vfxMarks.find((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')?.id ?? null}
+          selectedTitle={vfxMarks.find((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')?.title ?? null}
+          onPlaceTitle={armTitlePlacement}
+          onUpdateSelectedTitle={(patch) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title' && mark.title ? { ...mark, title: { ...mark.title, ...patch } } : mark))}
+          onCancelTitlePlacement={() => {
+            titlePlacementArmedRef.current = false;
+            pendingTitleRef.current = null;
+            setTitlePlacementArmed(false);
+          }}
           onVfxChange={(id) => {
+            titlePlacementArmedRef.current = false;
+            pendingTitleRef.current = null;
+            setTitlePlacementArmed(false);
             setActiveVfx(id);
             setActiveHollywoodPreset(null);
-            setSelectedVfxMarkId(null);
+            if (id !== null || !vfxMarks.some((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')) setSelectedVfxMarkId(null);
             setPendingTelekinesis(null);
           }}
           onFaceTrackingRetry={() => void ensureFaceLandmarker().catch(() => {})}
@@ -3638,10 +4031,10 @@ export default function App() {
                 ref={previewCanvasRef}
                 width={1280}
                 height={720}
-                onPointerDown={beginMarkDrag}
-                onPointerMove={updateMarkDrag}
-                onPointerUp={finishMarkDrag}
-                onPointerCancel={finishMarkDrag}
+                onPointerDown={handleCanvasPointerDown}
+                onPointerMove={handleCanvasPointerMove}
+                onPointerUp={handleCanvasPointerUp}
+                onPointerCancel={handleCanvasPointerCancel}
                 onClick={(e) => {
                   if (suppressCanvasClickRef.current) {
                     suppressCanvasClickRef.current = false;
@@ -3652,11 +4045,11 @@ export default function App() {
                     return;
                   }
                   if (isAutoEditing || isExporting) return;
-                  if (activeVfx) addVfxMark(e.clientX, e.clientY);
+                  if (activeVfx && activeVfx !== 'objectRemoval' && activeVfx !== 'title') addVfxMark(e.clientX, e.clientY);
                 }}
                 className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
                   hasVideo ? 'block' : 'hidden'
-                } touch-none ${selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
+                } touch-none ${objectRemovalDraft || titlePlacementArmed ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
               />
               {isPreviewDragOver && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-black/45 text-sm font-semibold text-cyan-100">Suelta para cargar en la vista previa</div>}
               <button type="button" onClick={toggleFullscreen} disabled={!hasVideo} title={language === 'es' ? 'Pantalla Completa (F)' : 'Fullscreen (F)'} aria-label={language === 'es' ? 'Pantalla Completa' : 'Fullscreen'} className="absolute right-3 top-3 z-20 flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-2 text-xs text-white/80 backdrop-blur transition hover:border-white/40 hover:bg-black/80 hover:text-white disabled:hidden">
@@ -3719,6 +4112,10 @@ export default function App() {
             onSegmentReverseChange={changeSegmentReverse}
             onOpenShortcuts={() => setIsShortcutsOpen(true)}
             onMoveVfxMark={moveVfxMark}
+            onMoveTitleMark={moveTitleMark}
+            onTrimTitleMark={trimTitleMark}
+            onSeek={seekFromTimeline}
+            onSeekEditTime={seekFromEditTimeline}
             audioTrack={audioTrack}
             onAudioSelect={handleAudioSelect}
             onAudioRemove={removeAudioTrack}
@@ -3995,6 +4392,44 @@ export default function App() {
                 {isExporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                 {isExporting ? 'Exportando…' : 'Exportar Video'}
               </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {showLiveUpdateModal && (
+        <div className="fixed inset-0 z-[180] flex items-center justify-center bg-black/75 p-4 backdrop-blur-md">
+          <section role="dialog" aria-modal="true" aria-labelledby="live-update-title" className="relative w-full max-w-md overflow-hidden rounded-2xl border border-fuchsia-300/25 bg-[#0b0b12] shadow-[0_24px_100px_rgba(139,92,246,0.22)]">
+            <div className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-br from-fuchsia-500/15 via-violet-500/10 to-transparent" />
+            <button type="button" onClick={() => setUpdateModalDismissed(true)} aria-label={language === 'es' ? 'Cerrar aviso de actualización' : 'Dismiss update notice'} className="absolute right-3 top-3 z-10 rounded-lg border border-white/10 bg-white/5 p-2 text-gray-400 transition hover:bg-white/10 hover:text-white"><X className="h-4 w-4" /></button>
+            <div className="relative p-6 sm:p-7">
+              <div className="mb-5 flex items-center gap-3">
+                <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-fuchsia-300/25 bg-fuchsia-400/10 text-fuchsia-200">
+                  {updateStatus.state === 'ready' ? <Check className="h-5 w-5" /> : <Loader2 className="h-5 w-5 animate-spin" />}
+                </div>
+                <div>
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-fuchsia-200/75">AutoFX · Live Update</p>
+                  <h2 id="live-update-title" className="mt-1 text-lg font-semibold text-white">Actualización en vivo</h2>
+                </div>
+              </div>
+              <p role="status" aria-live="polite" className="text-sm font-medium text-gray-200">
+                {updateStatus.state === 'checking'
+                  ? language === 'es' ? 'Buscando nueva versión…' : 'Checking for a new version…'
+                  : updateStatus.state === 'downloading'
+                    ? language === 'es' ? 'Descargando actualización…' : 'Downloading update…'
+                    : language === 'es' ? `Actualización ${updateStatus.version ? `v${updateStatus.version} ` : ''}lista para instalar` : `Update ${updateStatus.version ? `v${updateStatus.version} ` : ''}is ready to install`}
+              </p>
+              {updateStatus.state === 'downloading' && updateStatus.version && <p className="mt-1 text-xs text-gray-500">Versión {updateStatus.version}</p>}
+              <div className="mt-5" role="progressbar" aria-label={language === 'es' ? 'Progreso de descarga de actualización' : 'Update download progress'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={updateStatus.state === 'checking' ? 0 : Math.round(updateStatus.progress)}>
+                <div className="mb-2 flex items-center justify-between text-[10px] text-gray-500">
+                  <span>{updateStatus.state === 'checking' ? (language === 'es' ? 'Comprobando disponibilidad' : 'Checking availability') : language === 'es' ? 'Progreso de descarga' : 'Download progress'}</span>
+                  <span className="font-mono text-fuchsia-200">{updateStatus.state === 'checking' ? '—' : `${Math.round(updateStatus.progress)}%`}</span>
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-white/8 ring-1 ring-inset ring-white/5">
+                  <div className={`h-full rounded-full bg-gradient-to-r from-fuchsia-500 via-violet-400 to-cyan-300 shadow-[0_0_18px_rgba(217,70,239,0.45)] transition-[width] duration-300 ${updateStatus.state === 'checking' ? 'w-1/3 animate-pulse' : ''}`} style={updateStatus.state === 'checking' ? undefined : { width: `${Math.max(0, Math.min(100, updateStatus.progress))}%` }} />
+                </div>
+              </div>
+              {updateStatus.state === 'ready' && <button type="button" onClick={() => void window.autoFxUpdater?.restartAndInstall()} className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-fuchsia-600 to-violet-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-950/40 transition hover:from-fuchsia-500 hover:to-violet-500"><RefreshCw className="h-4 w-4" />Reiniciar y Actualizar Ahora</button>}
+              {updateStatus.state !== 'ready' && <p className="mt-4 text-center text-[10px] text-gray-600">{language === 'es' ? 'La descarga se realiza en segundo plano.' : 'The update downloads in the background.'}</p>}
             </div>
           </section>
         </div>

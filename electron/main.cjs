@@ -20,16 +20,43 @@ protocol.registerSchemesAsPrivileged([
 const devServerUrl = process.env.VITE_DEV_SERVER_URL || 'http://127.0.0.1:5173';
 const updateCheckInterval = 5 * 60 * 1000;
 let downloadedUpdateInfo = null;
+let updateStatus = { state: 'idle', progress: 0 };
+
+function publishUpdateStatus(nextStatus) {
+  updateStatus = { ...updateStatus, ...nextStatus };
+  for (const window of BrowserWindow.getAllWindows()) {
+    window.webContents.send('autofx:update-state', updateStatus);
+  }
+}
 
 autoUpdater.autoDownload = true;
 autoUpdater.autoInstallOnAppQuit = true;
+autoUpdater.on('checking-for-update', () => {
+  publishUpdateStatus({ state: 'checking', progress: 0, version: undefined, transferred: undefined, total: undefined });
+});
+autoUpdater.on('update-available', (info) => {
+  publishUpdateStatus({ state: 'downloading', progress: 0, version: info.version });
+});
+autoUpdater.on('download-progress', (progress) => {
+  publishUpdateStatus({
+    state: 'downloading',
+    progress: Math.max(0, Math.min(100, progress.percent ?? 0)),
+    transferred: progress.transferred,
+    total: progress.total,
+  });
+});
+autoUpdater.on('update-not-available', () => {
+  publishUpdateStatus({ state: 'idle', progress: 0, version: undefined, transferred: undefined, total: undefined });
+});
 autoUpdater.on('update-downloaded', (info) => {
   downloadedUpdateInfo = { version: info.version };
+  publishUpdateStatus({ state: 'ready', progress: 100, version: info.version });
   for (const window of BrowserWindow.getAllWindows()) {
     window.webContents.send('autofx:update-ready', downloadedUpdateInfo);
   }
 });
 autoUpdater.on('error', () => {
+  publishUpdateStatus({ state: 'idle', progress: 0, version: undefined, transferred: undefined, total: undefined });
   // Update checks are best-effort; keep startup quiet when offline or a release is unavailable.
 });
 
@@ -43,7 +70,7 @@ ipcMain.handle('autofx:restart-and-install', () => {
   autoUpdater.quitAndInstall(false, true);
   return true;
 });
-ipcMain.handle('autofx:get-update-status', () => downloadedUpdateInfo);
+ipcMain.handle('autofx:get-update-status', () => updateStatus);
 
 function createMainWindow() {
   const window = new BrowserWindow({

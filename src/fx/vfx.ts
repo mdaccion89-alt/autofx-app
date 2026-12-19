@@ -25,7 +25,9 @@ export type VfxId =
   | 'embers'
   | 'laserBeam'
   | 'forcePush'
-  | 'muzzleSmoke';
+  | 'muzzleSmoke'
+  | 'objectRemoval'
+  | 'title';
 
 export interface VfxDef {
   id: VfxId;
@@ -43,6 +45,7 @@ export const VFX_EFFECTS: VfxDef[] = [
   { id: 'explosion', label: 'Explosión de Fuego y Humo', hint: 'Bola de fuego, chispas y sacudida · 1.2 s', duration: 1.2 },
   { id: 'aura', label: 'Aura de Energía / Poder', hint: 'Rayos y llamas continuos en el punto', duration: Infinity },
   { id: 'telekinesis', label: 'Telequinesis: Atracción', hint: 'Selecciona el objeto y después su destino · 1.8 s', duration: 1.8 },
+  { id: 'objectRemoval', label: 'Borrador Mágico de Objetos (Object Removal)', hint: 'Rellena una región seleccionada con textura limpia del video', duration: Infinity },
   { id: 'blood', label: 'Sangre Cinemática', hint: 'Salpicadura de 40 partículas con manchas persistentes', duration: 1.1 },
   { id: 'squibHit', label: 'Impacto en Cuerpo (Squib Hit)', hint: 'Impacto con niebla de sangre, herida húmeda y seguimiento del torso', duration: Infinity },
 ];
@@ -53,7 +56,9 @@ VFX_EFFECTS.push(
   { id: 'faceWound', label: 'Agujero de Bala en Rostro', hint: 'Herida oscura con sangre que gotea desde el punto facial', duration: Infinity },
 );
 
-const MOTION_TRACKABLE_VFX: VfxId[] = ['squibHit'];
+VFX_EFFECTS.push({ id: 'title', label: 'Títulos y Texto', hint: 'Títulos animados, subtítulos y créditos editables', duration: 4.5 });
+
+const MOTION_TRACKABLE_VFX: VfxId[] = ['squibHit', 'objectRemoval'];
 
 VFX_EFFECTS.push(
   { id: 'energyBlade', label: 'Sable de Luz / Energy Blade', hint: 'Núcleo brillante, estela de movimiento y zumbido de energía', duration: 2.8 },
@@ -320,6 +325,34 @@ export interface VfxMark {
   telekinesis?: VfxTelekinesis;
   /** Face mesh identity and nearest clicked landmark, in normalized coordinates. */
   faceAnchor?: FaceVfxAnchor;
+  /** Region erased from each video frame using surrounding texture synthesis. */
+  objectRemoval?: ObjectRemovalSelection;
+  /** Editable text overlay rendered on the title track. */
+  title?: VfxTitle;
+}
+
+export type VfxTitlePreset = 'lowerThird' | 'viralSubtitle' | 'cinematic' | 'credits';
+export type VfxTitleFontStyle = 'clean' | 'neon' | 'threeD' | 'outline';
+export type VfxTitleAnimation = 'typewriter' | 'fade' | 'pop' | 'slide';
+
+export interface VfxTitle {
+  preset: VfxTitlePreset;
+  text: string;
+  subtitle: string;
+  fontStyle: VfxTitleFontStyle;
+  color: string;
+  accentColor: string;
+  animation: VfxTitleAnimation;
+  fontSize: number;
+  shadow: boolean;
+  duration: number;
+}
+
+export interface ObjectRemovalSelection {
+  mode: 'brush' | 'rectangle';
+  points: Array<{ x: number; y: number }>;
+  radius: number;
+  feather: number;
 }
 
 export function isFaceVfx(id: VfxId | null): boolean {
@@ -456,6 +489,10 @@ export function vfxColor(id: VfxId): string {
     case 'dustPlume':
     case 'muzzleSmoke':
       return '#9ca3af';
+    case 'objectRemoval':
+      return '#34d399';
+    case 'title':
+      return '#e879f9';
     case 'cinematicRain':
       return '#60a5fa';
     case 'embers':
@@ -520,6 +557,8 @@ export function getVfxBounds(
     laserBeam: [Math.max(width, height), 70],
     forcePush: [360, 360],
     muzzleSmoke: [150, 220],
+    objectRemoval: [120, 120],
+    title: [640, 160],
   };
   let bounds: VfxBounds;
   if (faceTarget && isFaceVfx(mark.vfx) && faceTarget.landmarks.length > 0) {
@@ -541,6 +580,34 @@ export function getVfxBounds(
       right: Math.max(mark.x, mark.telekinesis.targetX) + radius,
       bottom: Math.max(mark.y, mark.telekinesis.targetY) + radius,
     };
+  } else if (mark.vfx === 'objectRemoval' && mark.objectRemoval?.points.length) {
+    const selection = mark.objectRemoval;
+    const padding = selection.mode === 'brush' ? selection.radius : 0;
+    bounds = {
+      left: Math.min(...selection.points.map((point) => point.x)) - padding,
+      top: Math.min(...selection.points.map((point) => point.y)) - padding,
+      right: Math.max(...selection.points.map((point) => point.x)) + padding,
+      bottom: Math.max(...selection.points.map((point) => point.y)) + padding,
+    };
+  } else if (mark.vfx === 'title' && mark.title) {
+    const title = mark.title;
+    const longestLine = Math.max(1, ...title.text.split(/\n/).map((line) => line.length));
+    const fontSize = Math.max(12, title.fontSize);
+    const boxWidth = title.preset === 'viralSubtitle'
+      ? Math.min(width * 0.9, Math.max(360, longestLine * fontSize * 0.68 + 48))
+      : title.preset === 'credits'
+        ? Math.min(width * 0.82, Math.max(420, longestLine * fontSize * 0.62 + 24))
+        : Math.min(width * 0.88, Math.max(220, longestLine * fontSize * 0.7 + (title.preset === 'lowerThird' ? 92 : 44)));
+    const lineCount = Math.max(1, title.text.split(/\n/).length);
+    const boxHeight = title.preset === 'credits'
+      ? Math.min(height * 0.72, Math.max(250, lineCount * fontSize * 1.55))
+      : Math.max(fontSize * (lineCount + (title.subtitle ? 1 : 0)) * 1.45 + 24, title.preset === 'lowerThird' ? 96 : 74);
+    bounds = {
+      left: mark.x - boxWidth / 2,
+      top: mark.y - boxHeight / 2,
+      right: mark.x + boxWidth / 2,
+      bottom: mark.y + boxHeight / 2,
+    };
   } else {
     const [boxWidth, boxHeight] = fallbackSize[mark.vfx];
     bounds = {
@@ -558,6 +625,252 @@ export function getVfxBounds(
     right: mark.x + (bounds.right - mark.x) * scale + (mark.faceOffsetX ?? 0) * scale,
     bottom: mark.y + (bounds.bottom - mark.y) * scale + (mark.faceOffsetY ?? 0) * scale,
   };
+}
+
+interface ObjectRemovalCanvases {
+  mask: HTMLCanvasElement;
+  feathered: HTMLCanvasElement;
+  previousBounds: { left: number; top: number; right: number; bottom: number } | null;
+  sourcePixels: Uint8ClampedArray;
+}
+
+const objectRemovalCanvases = new WeakMap<HTMLCanvasElement, ObjectRemovalCanvases>();
+
+/**
+ * Fills a selected video region from clean surrounding patches. Eight donor
+ * directions are scored against the visible boundary, then feathered into the
+ * original frame so seams do not become a hard cutout.
+ */
+export function applyObjectRemovalMask(
+  ctx: CanvasRenderingContext2D,
+  mark: VfxMark,
+  transform: DOMMatrix,
+  offsetX = 0,
+  offsetY = 0,
+): void {
+  const selection = mark.objectRemoval;
+  const width = ctx.canvas.width;
+  const height = ctx.canvas.height;
+  if (!selection?.points.length || width < 2 || height < 2) return;
+
+  const points = selection.points.map((point) => new DOMPoint(point.x + offsetX, point.y + offsetY).matrixTransform(transform));
+  const transformScale = Math.max(0.1, Math.hypot(transform.a, transform.b));
+  const radius = selection.mode === 'brush' ? Math.max(2, selection.radius * transformScale) : 0;
+  const feather = Math.max(2, selection.feather * transformScale);
+  const rawBounds = {
+    left: Math.min(...points.map((point) => point.x)) - radius,
+    top: Math.min(...points.map((point) => point.y)) - radius,
+    right: Math.max(...points.map((point) => point.x)) + radius,
+    bottom: Math.max(...points.map((point) => point.y)) + radius,
+  };
+  const bounds = {
+    left: Math.max(0, rawBounds.left - feather * 3),
+    top: Math.max(0, rawBounds.top - feather * 3),
+    right: Math.min(width, rawBounds.right + feather * 3),
+    bottom: Math.min(height, rawBounds.bottom + feather * 3),
+  };
+  if (bounds.right - bounds.left < 2 || bounds.bottom - bounds.top < 2) return;
+
+  let canvases = objectRemovalCanvases.get(ctx.canvas);
+  if (!canvases) {
+    const mask = document.createElement('canvas');
+    const feathered = document.createElement('canvas');
+    canvases = { mask, feathered, previousBounds: null, sourcePixels: new Uint8ClampedArray(0) };
+    objectRemovalCanvases.set(ctx.canvas, canvases);
+  }
+  for (const canvas of [canvases.mask, canvases.feathered]) {
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+      canvases.previousBounds = null;
+    }
+  }
+  const maskCtx = canvases.mask.getContext('2d');
+  const featherCtx = canvases.feathered.getContext('2d');
+  if (!maskCtx || !featherCtx) return;
+
+  maskCtx.setTransform(1, 0, 0, 1, 0, 0);
+  const previousBounds = canvases.previousBounds;
+  const clearLeft = Math.max(0, Math.floor(Math.min(bounds.left, previousBounds?.left ?? bounds.left)));
+  const clearTop = Math.max(0, Math.floor(Math.min(bounds.top, previousBounds?.top ?? bounds.top)));
+  const clearRight = Math.min(width, Math.ceil(Math.max(bounds.right, previousBounds?.right ?? bounds.right)));
+  const clearBottom = Math.min(height, Math.ceil(Math.max(bounds.bottom, previousBounds?.bottom ?? bounds.bottom)));
+  maskCtx.clearRect(clearLeft, clearTop, clearRight - clearLeft, clearBottom - clearTop);
+  featherCtx.setTransform(1, 0, 0, 1, 0, 0);
+  featherCtx.clearRect(clearLeft, clearTop, clearRight - clearLeft, clearBottom - clearTop);
+  canvases.previousBounds = bounds;
+  maskCtx.setTransform(1, 0, 0, 1, 0, 0);
+  maskCtx.fillStyle = '#fff';
+  maskCtx.strokeStyle = '#fff';
+  maskCtx.lineCap = 'round';
+  maskCtx.lineJoin = 'round';
+  if (selection.mode === 'rectangle' && points.length >= 2) {
+    const left = Math.min(points[0].x, points[1].x);
+    const top = Math.min(points[0].y, points[1].y);
+    maskCtx.fillRect(left, top, Math.max(1, Math.abs(points[1].x - points[0].x)), Math.max(1, Math.abs(points[1].y - points[0].y)));
+  } else {
+    maskCtx.lineWidth = radius * 2;
+    maskCtx.beginPath();
+    maskCtx.moveTo(points[0].x, points[0].y);
+    if (points.length === 1) {
+      maskCtx.arc(points[0].x, points[0].y, radius, 0, Math.PI * 2);
+      maskCtx.fill();
+    } else {
+      for (let index = 1; index < points.length; index += 1) maskCtx.lineTo(points[index].x, points[index].y);
+      maskCtx.stroke();
+    }
+  }
+
+  featherCtx.filter = `blur(${feather}px)`;
+  featherCtx.drawImage(canvases.mask, clearLeft, clearTop, clearRight - clearLeft, clearBottom - clearTop, clearLeft, clearTop, clearRight - clearLeft, clearBottom - clearTop);
+  featherCtx.filter = 'none';
+
+  const maxDimension = Math.max(rawBounds.right - rawBounds.left, rawBounds.bottom - rawBounds.top);
+  const padding = Math.ceil(maxDimension + feather * 3 + 8);
+  const left = Math.max(0, Math.floor(bounds.left - padding));
+  const top = Math.max(0, Math.floor(bounds.top - padding));
+  const right = Math.min(width, Math.ceil(bounds.right + padding));
+  const bottom = Math.min(height, Math.ceil(bounds.bottom + padding));
+  const patchWidth = right - left;
+  const patchHeight = bottom - top;
+  if (patchWidth < 2 || patchHeight < 2) return;
+
+  const source = ctx.getImageData(left, top, patchWidth, patchHeight);
+  if (canvases.sourcePixels.length !== source.data.length) canvases.sourcePixels = new Uint8ClampedArray(source.data.length);
+  const sourcePixels = canvases.sourcePixels;
+  sourcePixels.set(source.data);
+  const maskPixels = maskCtx.getImageData(left, top, patchWidth, patchHeight).data;
+  const featherPixels = featherCtx.getImageData(left, top, patchWidth, patchHeight).data;
+  const boxWidth = Math.max(4, rawBounds.right - rawBounds.left);
+  const boxHeight = Math.max(4, rawBounds.bottom - rawBounds.top);
+  const localLeft = Math.max(0, Math.floor(rawBounds.left - left));
+  const localTop = Math.max(0, Math.floor(rawBounds.top - top));
+  const localRight = Math.min(patchWidth - 1, Math.ceil(rawBounds.right - left));
+  const localBottom = Math.min(patchHeight - 1, Math.ceil(rawBounds.bottom - top));
+  const directions: Array<[number, number]> = [
+    [-1, 0], [1, 0], [0, -1], [0, 1],
+    [-1, -1], [1, -1], [-1, 1], [1, 1],
+  ];
+  const neighbors: Array<[number, number]> = [[-2, 0], [2, 0], [0, -2], [0, 2]];
+  const boxCenterX = (rawBounds.left + rawBounds.right) / 2 - left;
+  const boxCenterY = (rawBounds.top + rawBounds.bottom) / 2 - top;
+
+  for (let y = localTop; y <= localBottom; y += 1) {
+    for (let x = localLeft; x <= localRight; x += 1) {
+      const pixelIndex = (y * patchWidth + x) * 4;
+      const featherAlpha = featherPixels[pixelIndex + 3] / 255;
+      if (featherAlpha <= 0.015) continue;
+
+      let bestIndex = -1;
+      let bestScore = Number.POSITIVE_INFINITY;
+      const leftDistance = x - (rawBounds.left - left);
+      const rightDistance = (rawBounds.right - left) - x;
+      const topDistance = y - (rawBounds.top - top);
+      const bottomDistance = (rawBounds.bottom - top) - y;
+      const isCore = maskPixels[pixelIndex + 3] > 32;
+      let hasOpenNeighbor = false;
+      if (isCore) {
+        for (const [neighborX, neighborY] of neighbors) {
+          const contextX = x + neighborX;
+          const contextY = y + neighborY;
+          if (contextX < 0 || contextX >= patchWidth || contextY < 0 || contextY >= patchHeight) continue;
+          if (maskPixels[(contextY * patchWidth + contextX) * 4 + 3] <= 32) {
+            hasOpenNeighbor = true;
+            break;
+          }
+        }
+      }
+      if (isCore && !hasOpenNeighbor) {
+        let directionX = -1;
+        let directionY = 0;
+        let nearestDistance = leftDistance;
+        if (rightDistance < nearestDistance) { directionX = 1; directionY = 0; nearestDistance = rightDistance; }
+        if (topDistance < nearestDistance) { directionX = 0; directionY = -1; nearestDistance = topDistance; }
+        if (bottomDistance < nearestDistance) { directionX = 0; directionY = 1; }
+        const donorX = Math.round(x + directionX * (boxWidth + 4));
+        const donorY = Math.round(y + directionY * (boxHeight + 4));
+        if (donorX >= 0 && donorX < patchWidth && donorY >= 0 && donorY < patchHeight) {
+          const donorIndex = (donorY * patchWidth + donorX) * 4;
+          if (maskPixels[donorIndex + 3] <= 32) bestIndex = donorIndex;
+        }
+      }
+
+      if (bestIndex < 0) for (const [directionX, directionY] of directions) {
+        const donorX = Math.round(x + directionX * (boxWidth + 4));
+        const donorY = Math.round(y + directionY * (boxHeight + 4));
+        if (donorX < 0 || donorX >= patchWidth || donorY < 0 || donorY >= patchHeight) continue;
+        const donorIndex = (donorY * patchWidth + donorX) * 4;
+        if (maskPixels[donorIndex + 3] > 32) continue;
+
+        let score = Math.max(0, -((x - boxCenterX) * directionX + (y - boxCenterY) * directionY)) * 0.2;
+        let comparisons = 0;
+        for (const [neighborX, neighborY] of neighbors) {
+          const contextX = x + neighborX;
+          const contextY = y + neighborY;
+          const sampleX = donorX + neighborX;
+          const sampleY = donorY + neighborY;
+          if (contextX < 0 || contextX >= patchWidth || contextY < 0 || contextY >= patchHeight) continue;
+          if (sampleX < 0 || sampleX >= patchWidth || sampleY < 0 || sampleY >= patchHeight) continue;
+          const contextIndex = (contextY * patchWidth + contextX) * 4;
+          const sampleIndex = (sampleY * patchWidth + sampleX) * 4;
+          if (maskPixels[contextIndex + 3] > 32 || maskPixels[sampleIndex + 3] > 32) continue;
+          score += Math.abs(sourcePixels[contextIndex] - sourcePixels[sampleIndex])
+            + Math.abs(sourcePixels[contextIndex + 1] - sourcePixels[sampleIndex + 1])
+            + Math.abs(sourcePixels[contextIndex + 2] - sourcePixels[sampleIndex + 2]);
+          comparisons += 1;
+        }
+        score = comparisons > 0 ? score / comparisons : score + 30;
+        if (score < bestScore) {
+          bestScore = score;
+          bestIndex = donorIndex;
+        }
+      }
+      if (bestIndex < 0) continue;
+
+      const keepAlpha = 1 - featherAlpha;
+      for (let channel = 0; channel < 4; channel += 1) {
+        source.data[pixelIndex + channel] = sourcePixels[pixelIndex + channel] * keepAlpha
+          + sourcePixels[bestIndex + channel] * featherAlpha;
+      }
+    }
+  }
+  ctx.putImageData(source, left, top);
+}
+
+function drawObjectRemovalOutline(ctx: CanvasRenderingContext2D, mark: VfxMark, transform?: DOMMatrix): void {
+  const selection = mark.objectRemoval;
+  if (!selection?.points.length) return;
+  ctx.save();
+  if (transform) ctx.transform(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f);
+  ctx.strokeStyle = '#34d399';
+  ctx.fillStyle = 'rgba(52,211,153,0.12)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([8, 5]);
+  ctx.beginPath();
+  if (selection.mode === 'rectangle' && selection.points.length >= 2) {
+    const first = selection.points[0];
+    const second = selection.points[1];
+    ctx.rect(first.x, first.y, second.x - first.x, second.y - first.y);
+  } else {
+    ctx.lineWidth = selection.radius * 2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.moveTo(selection.points[0].x, selection.points[0].y);
+    if (selection.points.length === 1) {
+      ctx.arc(selection.points[0].x, selection.points[0].y, selection.radius, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      for (let index = 1; index < selection.points.length; index += 1) {
+        ctx.lineTo(selection.points[index].x, selection.points[index].y);
+      }
+      ctx.stroke();
+    }
+  }
+  ctx.setLineDash([]);
+  ctx.strokeStyle = '#d1fae5';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
 }
 
 export interface MotionMatch {
@@ -878,6 +1191,8 @@ export function playVfxSound(id: VfxId, weapon?: WeaponId, seed = 0, family = ''
       break;
     case 'impact':
     case 'aura':
+    case 'objectRemoval':
+    case 'title':
     case 'bulletHole':
     case 'zombieEyes':
     case 'greenVeins':
@@ -2723,6 +3038,166 @@ function drawLensFlare(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: nu
   ctx.restore();
 }
 
+function wrapTitleWords(ctx: CanvasRenderingContext2D, words: Array<{ text: string; index: number }>, maxWidth: number): Array<Array<{ text: string; index: number }>> {
+  const lines: Array<Array<{ text: string; index: number }>> = [];
+  let line: Array<{ text: string; index: number }> = [];
+  let lineWidth = 0;
+  for (const word of words) {
+    const wordWidth = ctx.measureText(word.text).width;
+    const nextWidth = lineWidth + (line.length > 0 ? ctx.measureText(' ').width : 0) + wordWidth;
+    if (line.length > 0 && nextWidth > maxWidth) {
+      lines.push(line);
+      line = [];
+      lineWidth = 0;
+    }
+    lineWidth += (line.length > 0 ? ctx.measureText(' ').width : 0) + wordWidth;
+    line.push(word);
+  }
+  if (line.length > 0) lines.push(line);
+  return lines;
+}
+
+function drawTitleMark(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+  const title = mark.title;
+  if (!title) return;
+  const duration = Math.max(0.2, title.duration);
+  const progress = Math.max(0, Math.min(1, elapsed / duration));
+  const entrance = Math.min(1, elapsed / 0.32);
+  const exit = Math.min(1, (duration - elapsed) / 0.3);
+  const alpha = title.animation === 'fade' ? entrance * exit : Math.min(entrance, exit);
+  const popScale = title.animation === 'pop' ? 0.72 + 0.28 * (1 - (1 - entrance) ** 3) : 1;
+  const slideY = title.animation === 'slide' ? (1 - entrance) * 34 : 0;
+  const fontSize = Math.max(12, title.fontSize);
+  const fontFamily = title.preset === 'cinematic' || title.preset === 'credits' ? 'Georgia, serif' : 'Arial, sans-serif';
+  const weight = title.preset === 'cinematic' ? '600' : '700';
+  const font = `${weight} ${fontSize}px ${fontFamily}`;
+  const maxChars = Math.max(1, ...title.text.split('\n').map((line) => line.length));
+  const maxWidth = title.preset === 'viralSubtitle'
+    ? Math.min(width * 0.86, Math.max(320, maxChars * fontSize * 0.65))
+    : Math.min(width * 0.8, Math.max(360, maxChars * fontSize * 0.68));
+
+  ctx.save();
+  ctx.globalAlpha *= Math.max(0, Math.min(1, alpha));
+  ctx.translate(mark.x, mark.y + slideY);
+  ctx.scale(popScale, popScale);
+  ctx.translate(-mark.x, -mark.y);
+  ctx.textBaseline = 'middle';
+  ctx.font = font;
+  ctx.lineJoin = 'round';
+  ctx.shadowColor = title.shadow ? (title.fontStyle === 'neon' ? title.accentColor : 'rgba(0,0,0,0.85)') : 'transparent';
+  ctx.shadowBlur = title.shadow ? (title.fontStyle === 'neon' ? 22 : 10) : 0;
+  ctx.shadowOffsetY = title.shadow && title.fontStyle !== 'neon' ? 4 : 0;
+
+  const drawStyled = (text: string, x: number, y: number, color = title.color) => {
+    if (title.fontStyle === 'outline') {
+      ctx.lineWidth = Math.max(2, fontSize * 0.07);
+      ctx.strokeStyle = title.accentColor;
+      ctx.strokeText(text, x, y);
+      ctx.fillStyle = color;
+      ctx.fillText(text, x, y);
+    } else if (title.fontStyle === 'threeD') {
+      ctx.fillStyle = 'rgba(5,8,18,0.95)';
+      ctx.fillText(text, x + Math.max(3, fontSize * 0.07), y + Math.max(4, fontSize * 0.1));
+      ctx.fillStyle = color;
+      ctx.fillText(text, x, y);
+    } else {
+      ctx.fillStyle = color;
+      ctx.fillText(text, x, y);
+    }
+  };
+
+  if (title.preset === 'lowerThird') {
+    const boxWidth = Math.min(width * 0.86, Math.max(260, maxChars * fontSize * 0.68 + 92));
+    const boxHeight = Math.max(88, fontSize * 2.05 + (title.subtitle ? 26 : 0));
+    const left = mark.x - boxWidth / 2;
+    const top = mark.y - boxHeight / 2;
+    ctx.shadowColor = title.shadow ? 'rgba(0,0,0,0.7)' : 'transparent';
+    ctx.shadowBlur = title.shadow ? 12 : 0;
+    ctx.fillStyle = 'rgba(8,12,24,0.82)';
+    ctx.fillRect(left, top, boxWidth, boxHeight);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = title.accentColor;
+    ctx.fillRect(left, top, 7, boxHeight);
+    ctx.textAlign = 'left';
+    ctx.font = font;
+    const titleY = top + (title.subtitle ? boxHeight * 0.43 : boxHeight * 0.52);
+    const visibleText = title.animation === 'typewriter'
+      ? title.text.slice(0, Math.ceil(title.text.length * Math.min(1, elapsed / Math.min(1.8, duration * 0.55))))
+      : title.text;
+    drawStyled(visibleText, left + 24, titleY);
+    if (title.subtitle) {
+      ctx.font = `500 ${Math.max(12, fontSize * 0.42)}px Arial, sans-serif`;
+      ctx.fillStyle = title.accentColor;
+      ctx.fillText(title.subtitle, left + 24, top + boxHeight * 0.78);
+    }
+  } else if (title.preset === 'viralSubtitle') {
+    const visibleText = title.animation === 'typewriter'
+      ? title.text.slice(0, Math.ceil(title.text.length * Math.min(1, elapsed / Math.min(1.8, duration * 0.55))))
+      : title.text;
+    const words = visibleText.trim().split(/\s+/).filter(Boolean).map((text, index) => ({ text, index }));
+    const wrapped = wrapTitleWords(ctx, words, maxWidth);
+    const lineHeight = fontSize * 1.22;
+    const firstY = mark.y - ((wrapped.length - 1) * lineHeight) / 2;
+    const activeWord = Math.min(words.length - 1, Math.floor(progress * Math.max(1, words.length)));
+    ctx.textAlign = 'left';
+    wrapped.forEach((line, lineIndex) => {
+      const lineWidth = line.reduce((sum, word, index) => sum + ctx.measureText(word.text).width + (index ? ctx.measureText(' ').width : 0), 0);
+      let x = mark.x - lineWidth / 2;
+      const y = firstY + lineIndex * lineHeight;
+      for (const word of line) {
+        const wordWidth = ctx.measureText(word.text).width;
+        if (word.index === activeWord) {
+          ctx.save();
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = 'rgba(4,8,18,0.76)';
+          ctx.fillRect(x - 6, y - fontSize * 0.56, wordWidth + 12, fontSize * 1.12);
+          ctx.restore();
+          drawStyled(word.text, x, y, title.accentColor);
+        } else drawStyled(word.text, x, y);
+        x += wordWidth + ctx.measureText(' ').width;
+      }
+    });
+    if (title.subtitle) {
+      ctx.textAlign = 'center';
+      ctx.font = `600 ${Math.max(12, fontSize * 0.36)}px Arial, sans-serif`;
+      ctx.fillStyle = title.accentColor;
+      ctx.fillText(title.subtitle, mark.x, firstY + wrapped.length * lineHeight);
+    }
+  } else if (title.preset === 'credits') {
+    const creditLines = title.text.split('\n');
+    const lineHeight = fontSize * 1.65;
+    const viewportHeight = Math.min(height * 0.68, Math.max(220, creditLines.length * lineHeight));
+    const top = mark.y - viewportHeight / 2;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mark.x - maxWidth / 2, top, maxWidth, viewportHeight);
+    ctx.clip();
+    ctx.textAlign = 'center';
+    const travel = viewportHeight + creditLines.length * lineHeight;
+    const firstY = top + viewportHeight + 10 - progress * travel;
+    creditLines.forEach((line, index) => {
+      ctx.font = `${index === 0 ? '700' : '500'} ${index === 0 ? fontSize * 1.2 : fontSize}px ${fontFamily}`;
+      drawStyled(line, mark.x, firstY + index * lineHeight, index === 0 ? title.accentColor : title.color);
+    });
+    ctx.restore();
+  } else {
+    ctx.textAlign = 'center';
+    const reveal = title.animation === 'typewriter'
+      ? title.text.slice(0, Math.ceil(title.text.length * Math.min(1, elapsed / Math.min(2.2, duration * 0.5))))
+      : title.text;
+    ctx.font = font;
+    const titleLines = reveal.split('\n');
+    const lineHeight = fontSize * 1.28;
+    titleLines.forEach((line, index) => drawStyled(line, mark.x, mark.y - ((titleLines.length - 1) * lineHeight) / 2 + index * lineHeight));
+    if (title.subtitle) {
+      ctx.font = `500 ${Math.max(14, fontSize * 0.4)}px Arial, sans-serif`;
+      ctx.fillStyle = title.accentColor;
+      ctx.fillText(title.subtitle, mark.x, mark.y + titleLines.length * lineHeight * 0.65);
+    }
+  }
+  ctx.restore();
+}
+
 /* ---------- API del motor ---------- */
 
 export interface VfxFrame {
@@ -2735,11 +3210,12 @@ export interface VfxFrame {
   pendingTelekinesis?: VfxTelekinesisSource | null;
   selectedMarkId?: number | null;
   showSelection?: boolean;
+  selectionTransform?: DOMMatrix;
 }
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets } = frame;
+  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, selectionTransform } = frame;
   // The trajectories are derived from the playhead time and allocate no particle objects.
   // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
   let bloodParticleBudget = 120;
@@ -2747,6 +3223,17 @@ export function drawVfxMarks(frame: VfxFrame): void {
   for (const m of marks) {
     const e = videoTime - m.time;
     if (e < 0) continue;
+    if (m.vfx === 'title') {
+      if (!m.title || e > m.title.duration) continue;
+      ctx.save();
+      if (selectionTransform) ctx.transform(selectionTransform.a, selectionTransform.b, selectionTransform.c, selectionTransform.d, selectionTransform.e, selectionTransform.f);
+      ctx.translate(m.x, m.y);
+      ctx.scale(getVfxScale(m), getVfxScale(m));
+      ctx.translate(-m.x, -m.y);
+      drawTitleMark(ctx, m, e, width, height);
+      ctx.restore();
+      continue;
+    }
     ctx.save();
     ctx.translate(m.x, m.y);
     ctx.scale(getVfxScale(m), getVfxScale(m));
@@ -2784,6 +3271,8 @@ export function drawVfxMarks(frame: VfxFrame): void {
         break;
       case 'blood':
         bloodParticleBudget -= drawCinematicBlood(ctx, m, e, bloodParticleBudget);
+        break;
+      case 'objectRemoval':
         break;
       case 'squibHit':
         squibParticleBudget -= drawSquibHit(ctx, m, e, Math.min(24, squibParticleBudget));
@@ -2844,9 +3333,15 @@ export function drawVfxMarks(frame: VfxFrame): void {
   if (showSelection && selectedMarkId !== null && selectedMarkId !== undefined) {
     const selected = marks.find((mark) => mark.id === selectedMarkId);
     if (selected) {
+      if (selected.vfx === 'objectRemoval' && selected.objectRemoval) {
+        drawObjectRemovalOutline(ctx, selected, selectionTransform);
+      } else {
+      ctx.save();
+      if (selected.vfx === 'title' && selectionTransform) {
+        ctx.transform(selectionTransform.a, selectionTransform.b, selectionTransform.c, selectionTransform.d, selectionTransform.e, selectionTransform.f);
+      }
       const bounds = getVfxBounds(selected, width, height, faceTargets?.get(selected.id));
       const handleSize = Math.max(12, Math.min(width, height) * 0.025);
-      ctx.save();
       ctx.strokeStyle = '#67e8f9';
       ctx.fillStyle = '#ecfeff';
       ctx.lineWidth = Math.max(1, Math.min(width, height) * 0.0025);
@@ -2865,6 +3360,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         ctx.strokeRect(x - handleSize / 2, y - handleSize / 2, handleSize, handleSize);
       }
       ctx.restore();
+      }
     }
   }
 }

@@ -6,6 +6,11 @@ contextBridge.exposeInMainWorld('autoFxUpdater', {
     ipcRenderer.on('autofx:update-ready', listener);
     return () => ipcRenderer.removeListener('autofx:update-ready', listener);
   },
+  onUpdateState(callback) {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on('autofx:update-state', listener);
+    return () => ipcRenderer.removeListener('autofx:update-state', listener);
+  },
   restartAndInstall() {
     return ipcRenderer.invoke('autofx:restart-and-install');
   },

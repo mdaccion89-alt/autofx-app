@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
-import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Volume2, ChevronLeft, ChevronRight } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Volume2, ChevronLeft, ChevronRight, Type } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
-import { FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, vfxColor } from '../fx/vfx';
+import { FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
 import type { StudioAudioEngineId, StudioAudioPresetId, StudioAudioSettings, WeaponId } from '../fx/sound';
 
 interface EffectsPanelProps {
@@ -10,6 +10,10 @@ interface EffectsPanelProps {
   onToggleCollapsed: () => void;
   autoEditStyle: 'action' | 'zombie' | 'scifi';
   onAutoEditStyleChange: (style: 'action' | 'zombie' | 'scifi') => void;
+  objectRemovalMode: 'brush' | 'rectangle';
+  objectRemovalBrushSize: number;
+  onObjectRemovalModeChange: (mode: 'brush' | 'rectangle') => void;
+  onObjectRemovalBrushSizeChange: (size: number) => void;
   hasVideo: boolean;
   autoEditBusy: boolean;
   autoEditMessage: string;
@@ -49,9 +53,27 @@ interface EffectsPanelProps {
   onStudioAudioEngineChange: (engine: StudioAudioEngineId, enabled: boolean) => void;
   onStudioAudioPresetChange: (preset: StudioAudioPresetId) => void;
   onAutoEdit: () => void;
+  titlePlacementArmed: boolean;
+  selectedTitleId: number | null;
+  selectedTitle: VfxTitle | null;
+  onPlaceTitle: (title: VfxTitle) => void;
+  onUpdateSelectedTitle: (patch: Partial<VfxTitle>) => void;
+  onCancelTitlePlacement: () => void;
 }
 
-type TabId = 'auto' | 'vfx' | 'chroma' | 'audio';
+type TabId = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio';
+const INITIAL_TITLE: VfxTitle = {
+  preset: 'lowerThird',
+  text: 'TU NOMBRE',
+  subtitle: '@creador',
+  fontStyle: 'clean',
+  color: '#ffffff',
+  accentColor: '#e879f9',
+  animation: 'slide',
+  fontSize: 42,
+  shadow: true,
+  duration: 4.5,
+};
 const HOLLYWOOD_LUT_IDS: FilterId[] = [
   'tealOrange', 'matrixGreen', 'neonNoir', 'madMaxDesert', 'horrorCold', 'vintage35',
   'cyberpunk', 'noir', 'kodak2383', 'bleachBypass', 'goldenHour', 'arcticThriller',
@@ -63,6 +85,10 @@ export default function EffectsPanel({
   onToggleCollapsed,
   autoEditStyle,
   onAutoEditStyleChange,
+  objectRemovalMode,
+  objectRemovalBrushSize,
+  onObjectRemovalModeChange,
+  onObjectRemovalBrushSizeChange,
   hasVideo,
   autoEditBusy,
   autoEditMessage,
@@ -102,11 +128,36 @@ export default function EffectsPanel({
   onStudioAudioEngineChange,
   onStudioAudioPresetChange,
   onAutoEdit,
+  titlePlacementArmed,
+  selectedTitleId,
+  selectedTitle,
+  onPlaceTitle,
+  onUpdateSelectedTitle,
+  onCancelTitlePlacement,
 }: EffectsPanelProps) {
   const [tab, setTab] = useState<TabId>('auto');
   const [presetQuery, setPresetQuery] = useState('');
   const [presetCategory, setPresetCategory] = useState<'all' | VfxPresetCategory>('all');
   const [presetLimit, setPresetLimit] = useState(36);
+  const [titleDraft, setTitleDraft] = useState<VfxTitle>(INITIAL_TITLE);
+  useEffect(() => {
+    if (selectedTitleId !== null && selectedTitle) setTitleDraft({ ...selectedTitle });
+  }, [selectedTitleId]);
+  const patchTitleDraft = (patch: Partial<VfxTitle>) => {
+    setTitleDraft((previous) => ({ ...previous, ...patch }));
+    if (selectedTitleId !== null) onUpdateSelectedTitle(patch);
+  };
+  const chooseTitlePreset = (preset: VfxTitlePreset) => {
+    const presets: Record<VfxTitlePreset, Partial<VfxTitle>> = {
+      lowerThird: { text: 'TU NOMBRE', subtitle: '@creador', fontStyle: 'clean', animation: 'slide', fontSize: 42, duration: 4.5 },
+      viralSubtitle: { text: 'ESTE ES TU TEXTO VIRAL', subtitle: '', fontStyle: 'threeD', animation: 'pop', fontSize: 54, duration: 3.5 },
+      cinematic: { text: 'EL ÚLTIMO VIAJE', subtitle: 'UNA HISTORIA ORIGINAL', fontStyle: 'outline', animation: 'fade', fontSize: 64, duration: 5.5 },
+      credits: { text: 'CRÉDITOS FINALES\n\nDirección\nTu nombre\n\nMúsica\nArtista', subtitle: '', fontStyle: 'clean', animation: 'slide', fontSize: 30, duration: 12 },
+    };
+    const next = { ...titleDraft, ...presets[preset], preset };
+    setTitleDraft(next);
+    if (selectedTitleId !== null) onUpdateSelectedTitle(next);
+  };
   const filteredPresets = useMemo(() => {
     const query = presetQuery.trim().toLowerCase();
     return HOLLYWOOD_VFX_PRESETS.filter((preset) => {
@@ -176,7 +227,7 @@ export default function EffectsPanel({
       {/* Pestañas */}
       <div className="flex gap-1 border-b border-night-700 px-2 py-2">
         <button
-          onClick={() => setTab('auto')}
+          onClick={() => { setTab('auto'); onCancelTitlePlacement(); }}
           className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition ${
             tab === 'auto'
               ? 'bg-neon-purple/20 text-white'
@@ -186,7 +237,7 @@ export default function EffectsPanel({
           <Sparkles className="h-3.5 w-3.5" /> {language === 'es' ? 'Filtros' : 'Filters'}
         </button>
         <button
-          onClick={() => setTab('vfx')}
+          onClick={() => { setTab('vfx'); onCancelTitlePlacement(); }}
           className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition ${
             tab === 'vfx'
               ? 'bg-neon-blue/20 text-white'
@@ -196,7 +247,17 @@ export default function EffectsPanel({
           <Swords className="h-3.5 w-3.5" /> VFX
         </button>
         <button
-          onClick={() => setTab('chroma')}
+          onClick={() => { setTab('titles'); onVfxChange(null); }}
+          aria-label={language === 'es' ? 'Títulos y Texto' : 'Titles and Text'}
+          aria-pressed={tab === 'titles'}
+          className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[10px] font-medium transition ${
+            tab === 'titles' ? 'bg-fuchsia-400/15 text-white' : 'text-gray-400 hover:text-white'
+          }`}
+        >
+          <Type className="h-3.5 w-3.5" /> {language === 'es' ? 'Títulos' : 'Titles'}
+        </button>
+        <button
+          onClick={() => { setTab('chroma'); onCancelTitlePlacement(); }}
           className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition ${
             tab === 'chroma'
               ? 'bg-neon-cyan/20 text-white'
@@ -206,7 +267,7 @@ export default function EffectsPanel({
           <Pipette className="h-3.5 w-3.5" /> {language === 'es' ? 'Chroma' : 'Keying'}
         </button>
         <button
-          onClick={() => setTab('audio')}
+          onClick={() => { setTab('audio'); onCancelTitlePlacement(); }}
           aria-pressed={tab === 'audio'}
           className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition ${
             tab === 'audio'
@@ -522,6 +583,64 @@ export default function EffectsPanel({
           </section>
         )}
 
+        {tab === 'titles' && (
+          <section className="space-y-4">
+            <div className="rounded-lg border border-fuchsia-400/30 bg-gradient-to-br from-fuchsia-500/10 to-violet-500/5 p-3">
+              <div className="flex items-start gap-2">
+                <Type className="mt-0.5 h-4 w-4 flex-shrink-0 text-fuchsia-300" />
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-widest text-fuchsia-200">Títulos y Texto</h3>
+                  <p className="mt-1 text-[10px] leading-relaxed text-gray-400">{selectedTitleId !== null ? 'Edita el título seleccionado o coloca otra versión.' : 'Elige un estilo, personaliza el texto y colócalo directamente en la vista previa.'}</p>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <h4 className="mb-2 text-[10px] font-semibold uppercase tracking-widest text-gray-500">Presets para creadores</h4>
+              <div className="grid grid-cols-2 gap-1.5">
+                {([
+                  ['lowerThird', 'Lower Third', 'Nombre y tag social'],
+                  ['viralSubtitle', 'Subtítulos Dinámicos', 'Resaltado palabra por palabra'],
+                  ['cinematic', 'Título Cinemático', 'Apertura de película'],
+                  ['credits', 'Créditos Finales', 'Rolling credits'],
+                ] as Array<[VfxTitlePreset, string, string]>).map(([preset, label, hint]) => (
+                  <button key={preset} type="button" onClick={() => chooseTitlePreset(preset)} aria-pressed={titleDraft.preset === preset} className={`min-h-14 rounded-lg border px-2 py-2 text-left transition ${titleDraft.preset === preset ? 'border-fuchsia-300/60 bg-fuchsia-400/15 text-white' : 'border-night-600 bg-night-800/60 text-gray-300 hover:border-fuchsia-300/40'}`}>
+                    <span className="block text-[11px] font-semibold leading-tight">{label}</span>
+                    <span className="mt-1 block text-[9px] leading-tight text-gray-500">{hint}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="block text-[10px] text-gray-400">
+              <span className="mb-1 block font-medium">{titleDraft.preset === 'credits' ? 'Texto de créditos · una línea por nombre' : 'Texto'}</span>
+              <textarea rows={titleDraft.preset === 'credits' ? 6 : 3} value={titleDraft.text} onChange={(event) => patchTitleDraft({ text: event.target.value })} className="w-full resize-y rounded-md border border-night-600 bg-night-900 px-2.5 py-2 text-xs leading-relaxed text-white outline-none focus:border-fuchsia-300/60" />
+            </label>
+            {titleDraft.preset !== 'credits' && <label className="block text-[10px] text-gray-400"><span className="mb-1 block font-medium">Tag o segunda línea</span><input value={titleDraft.subtitle} onChange={(event) => patchTitleDraft({ subtitle: event.target.value })} className="w-full rounded-md border border-night-600 bg-night-900 px-2.5 py-2 text-xs text-white outline-none focus:border-fuchsia-300/60" placeholder="@creador · Una película de…" /></label>}
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-[10px] text-gray-400"><span className="mb-1 block font-medium">Fuente</span><select value={titleDraft.fontStyle} onChange={(event) => patchTitleDraft({ fontStyle: event.target.value as VfxTitleFontStyle })} className="w-full rounded-md border border-night-600 bg-night-900 px-2 py-2 text-xs text-white outline-none focus:border-fuchsia-300/60"><option value="clean">Limpia</option><option value="neon">Neón</option><option value="threeD">3D / Extrusión</option><option value="outline">Contorno</option></select></label>
+              <label className="text-[10px] text-gray-400"><span className="mb-1 block font-medium">Animación</span><select value={titleDraft.animation} onChange={(event) => patchTitleDraft({ animation: event.target.value as VfxTitleAnimation })} className="w-full rounded-md border border-night-600 bg-night-900 px-2 py-2 text-xs text-white outline-none focus:border-fuchsia-300/60"><option value="typewriter">Typewriter</option><option value="fade">Fade</option><option value="pop">Pop</option><option value="slide">Slide</option></select></label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="flex items-center justify-between rounded-md border border-night-600 bg-night-900 px-2.5 py-2 text-[10px] text-gray-400">Color del texto<input type="color" value={titleDraft.color} onChange={(event) => patchTitleDraft({ color: event.target.value })} aria-label="Color del texto" className="h-6 w-8 cursor-pointer rounded border-0 bg-transparent p-0" /></label>
+              <label className="flex items-center justify-between rounded-md border border-night-600 bg-night-900 px-2.5 py-2 text-[10px] text-gray-400">Color de acento<input type="color" value={titleDraft.accentColor} onChange={(event) => patchTitleDraft({ accentColor: event.target.value })} aria-label="Color de acento" className="h-6 w-8 cursor-pointer rounded border-0 bg-transparent p-0" /></label>
+            </div>
+
+            <label className="block text-[10px] text-gray-400"><span className="mb-1 flex justify-between"><span>Tamaño de fuente</span><span className="font-mono text-fuchsia-200">{titleDraft.fontSize}px</span></span><input type="range" min="24" max="120" step="2" value={titleDraft.fontSize} onChange={(event) => patchTitleDraft({ fontSize: Number(event.target.value) })} className="w-full accent-fuchsia-300" /></label>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="flex items-center justify-between rounded-md border border-night-600 bg-night-900 px-2.5 py-2 text-[10px] text-gray-400"><span>Sombra</span><input type="checkbox" checked={titleDraft.shadow} onChange={(event) => patchTitleDraft({ shadow: event.target.checked })} className="accent-fuchsia-300" /></label>
+              <label className="flex items-center justify-between gap-2 rounded-md border border-night-600 bg-night-900 px-2.5 py-2 text-[10px] text-gray-400"><span>Duración</span><input type="number" min="0.2" max="120" step="0.5" value={titleDraft.duration} onChange={(event) => patchTitleDraft({ duration: Math.max(0.2, Number(event.target.value) || 0.2) })} className="w-16 rounded border border-night-700 bg-night-850 px-1.5 py-1 text-right font-mono text-xs text-white outline-none focus:border-fuchsia-300/60" /></label>
+            </div>
+
+            <button type="button" disabled={!hasVideo} onClick={() => onPlaceTitle(titleDraft)} className={`flex w-full items-center justify-center gap-2 rounded-md px-3 py-2.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${titlePlacementArmed ? 'border border-fuchsia-200 bg-fuchsia-300/20 text-fuchsia-100' : 'bg-gradient-to-r from-fuchsia-600 to-violet-600 text-white hover:from-fuchsia-500 hover:to-violet-500'}`}>
+              <Type className="h-4 w-4" />{titlePlacementArmed ? 'Haz clic en la vista previa…' : selectedTitleId !== null ? 'Colocar otra copia' : 'Colocar en la vista previa'}
+            </button>
+            <p className="text-center text-[10px] leading-relaxed text-gray-500">Haz clic donde irá el título; arrástralo para moverlo y usa las esquinas para cambiar su tamaño. Recorta su duración en la pista Títulos.</p>
+          </section>
+        )}
+
         {tab === 'vfx' && (
           <section>
             <div className="mb-4 rounded-lg border border-neon-violet/30 bg-night-800/70 p-3">
@@ -590,6 +709,8 @@ export default function EffectsPanel({
             <p className="mb-3 rounded-md border border-neon-blue/30 bg-neon-blue/10 px-3 py-2 text-[11px] leading-relaxed text-blue-200">
               {activeVfx === 'telekinesis'
                 ? 'Haz clic sobre el objeto y luego sobre su destino. La barra espaciadora usa el centro del video en cada paso.'
+                : activeVfx === 'objectRemoval'
+                  ? 'Pinta sobre el objeto o arrastra un rectángulo. El relleno se actualiza en cada fotograma.'
                 : activeVfx === 'blood'
                   ? 'Haz clic sobre el video (o pulsa la barra espaciadora para el centro) donde quieres que aparezca la salpicadura.'
                   : activeVfx === 'bulletHole'
@@ -602,6 +723,29 @@ export default function EffectsPanel({
                         ? 'Haz clic sobre una cara. El efecto seguirá los puntos faciales en cada fotograma y durante la exportación.'
                   : 'Elige un efecto y haz clic sobre el video (o pulsa la barra espaciadora para el centro) en el segundo exacto donde quieres que ocurra.'}
             </p>
+            {activeVfx === 'objectRemoval' && (
+              <div className="mb-3 space-y-3 rounded-lg border border-emerald-400/25 bg-emerald-400/5 p-3">
+                <div>
+                  <span className="mb-1.5 block text-[10px] font-semibold uppercase tracking-widest text-gray-400">
+                    {language === 'es' ? 'Herramienta de selección' : 'Selection tool'}
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button type="button" aria-pressed={objectRemovalMode === 'brush'} onClick={() => onObjectRemovalModeChange('brush')} className={`rounded-md border px-2 py-1.5 text-[11px] font-medium ${objectRemovalMode === 'brush' ? 'border-emerald-300/60 bg-emerald-300/15 text-emerald-100' : 'border-night-600 text-gray-400 hover:text-white'}`}>
+                      {language === 'es' ? 'Pincel' : 'Brush'}
+                    </button>
+                    <button type="button" aria-pressed={objectRemovalMode === 'rectangle'} onClick={() => onObjectRemovalModeChange('rectangle')} className={`rounded-md border px-2 py-1.5 text-[11px] font-medium ${objectRemovalMode === 'rectangle' ? 'border-emerald-300/60 bg-emerald-300/15 text-emerald-100' : 'border-night-600 text-gray-400 hover:text-white'}`}>
+                      {language === 'es' ? 'Rectángulo' : 'Rectangle'}
+                    </button>
+                  </div>
+                </div>
+                {objectRemovalMode === 'brush' && (
+                  <label className="block text-[10px] text-gray-400">
+                    <span className="mb-1 flex justify-between"><span>{language === 'es' ? 'Tamaño del pincel' : 'Brush size'}</span><span className="font-mono text-emerald-200">{objectRemovalBrushSize}px</span></span>
+                    <input type="range" min="8" max="120" step="2" value={objectRemovalBrushSize} onChange={(event) => onObjectRemovalBrushSizeChange(Number(event.target.value))} aria-label={language === 'es' ? 'Tamaño del pincel de borrado' : 'Object removal brush size'} className="w-full accent-emerald-300" />
+                  </label>
+                )}
+              </div>
+            )}
             {activeVfx === 'muzzle' && (
               <div className="mb-3 space-y-3">
                 <label className="block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
@@ -651,13 +795,15 @@ export default function EffectsPanel({
                 <span>
                   <span className="block font-medium">{language === 'es' ? 'Seguimiento de Movimiento (Motion Track)' : 'Motion Tracking'}</span>
                   <span className="mt-0.5 block text-[11px] text-gray-500">
-                    Bloquea el efecto al objeto durante reproducción y exportación. Arrastra el punto para ajustarlo.
+                    {activeVfx === 'objectRemoval'
+                      ? language === 'es' ? 'La máscara sigue el objeto durante reproducción y exportación.' : 'The mask follows the object during playback and export.'
+                      : language === 'es' ? 'Bloquea el efecto al objeto durante reproducción y exportación. Arrastra el punto para ajustarlo.' : 'Lock the effect to the object during playback and export. Drag the anchor to adjust it.'}
                   </span>
                 </span>
               </label>
             )}
             <div className="space-y-1.5">
-              {VFX_EFFECTS.map((v) => {
+              {VFX_EFFECTS.filter((v) => v.id !== 'title').map((v) => {
                 const active = v.id === activeVfx;
                 return (
                   <button
