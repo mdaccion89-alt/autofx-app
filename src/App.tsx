@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
-import { Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check } from 'lucide-react';
+import { Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard } from 'lucide-react';
 import Header from './components/Header';
 import EffectsPanel from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
@@ -21,14 +21,19 @@ import {
   getVfxBounds,
   getVfxScale,
   getVfxCamera,
+  getHollywoodVfxPreset,
+  getVfxPresetForMark,
   isFaceVfx,
   isMotionTrackableVfx,
+  normalizeFiringAngle,
+  normalizeWeaponId,
   playVfxSound,
   sampleChromaColor,
   type ChromaKeyConfig,
   type FaceLandmarkPoint,
   type FaceVfxTarget,
   type FiringAngle,
+  type HollywoodVfxPreset,
   type VfxId,
   type VfxMark,
   type VfxTelekinesisSource,
@@ -176,14 +181,47 @@ interface DraggingMark {
   faceOffsetStartY: number;
 }
 
+interface EditHistorySnapshot {
+  segments: VideoSegment[];
+  audioTrack: TimelineAudioTrack | null;
+  vfxMarks: VfxMark[];
+  motionTrackers: Map<number, MotionTrackerState>;
+  trackedPositions: Map<number, { x: number; y: number }>;
+  faceTrackers: Map<number, { faceX: number; faceY: number; landmarkIndex: number }>;
+}
+
+function getSegmentSpeed(segment: VideoSegment): number {
+  return Math.max(0.1, Math.min(8, Number.isFinite(segment.speed) ? segment.speed! : 1));
+}
+
+function getSegmentEditDuration(segment: VideoSegment): number {
+  return (segment.end - segment.start) / getSegmentSpeed(segment);
+}
+
+function getSegmentEntrySourceTime(segment: VideoSegment, direction: 1 | -1): number {
+  const entersAtSourceEnd = direction > 0 ? !!segment.reverse : !segment.reverse;
+  return entersAtSourceEnd ? Math.max(segment.start, segment.end - 0.001) : segment.start;
+}
+
 function getEditElapsed(sourceTime: number, segments: VideoSegment[]): number {
   let elapsed = 0;
   for (const segment of segments) {
-    if (sourceTime >= segment.end) {
-      elapsed += segment.end - segment.start;
+    const speed = getSegmentSpeed(segment);
+    const segmentDuration = getSegmentEditDuration(segment);
+    if (segment.reverse) {
+      if (sourceTime > segment.end) {
+        elapsed += segmentDuration;
+        continue;
+      }
+      if (sourceTime >= segment.start) return elapsed + (segment.end - sourceTime) / speed;
+      elapsed += segmentDuration;
       continue;
     }
-    if (sourceTime >= segment.start) return elapsed + sourceTime - segment.start;
+    if (sourceTime >= segment.end) {
+      elapsed += segmentDuration;
+      continue;
+    }
+    if (sourceTime >= segment.start) return elapsed + (sourceTime - segment.start) / speed;
     return elapsed;
   }
   return elapsed;
@@ -270,6 +308,7 @@ interface MotionAnalysisFrame {
   x: number;
   y: number;
   faces: FaceLandmarkPoint[][];
+  person?: { faceX: number; faceY: number; torsoX: number; torsoY: number };
 }
 
 interface TimedPeak {
@@ -299,6 +338,7 @@ interface AutoFxProject {
     activeVfx: VfxId | null;
     activeWeapon: WeaponId;
     activeFiringAngle?: FiringAngle;
+    activePresetId?: string;
     projectAspectRatio?: ProjectAspectRatio;
     motionTrackEnabled: boolean;
     chromaEnabled: boolean;
@@ -469,8 +509,74 @@ function pickTimedPeaks(values: TimedPeak[], threshold: number, minimumSpacing: 
   return selected.sort((a, b) => a.time - b.time);
 }
 
+function buildFallbackActionIntervals(segments: VideoSegment[], duration: number): TimedPeak[] {
+  const intervals: TimedPeak[] = [];
+  const activeSegments = segments.length > 0 ? segments : [{ id: 0, start: 0, end: duration }];
+  const totalLength = activeSegments.reduce((sum, segment) => sum + Math.max(0, segment.end - segment.start), 0);
+  const step = Math.max(1.15, Math.min(4.2, totalLength / 4));
+  for (const segment of activeSegments) {
+    const length = Math.max(0, segment.end - segment.start);
+    if (length <= 0) continue;
+    if (length < 0.7) {
+      intervals.push({ time: segment.start + length / 2, strength: 0.003 });
+      continue;
+    }
+    const inset = Math.min(0.28, length * 0.16);
+    for (let time = segment.start + inset; time < segment.end - inset * 0.5; time += step) {
+      intervals.push({ time, strength: 0.003 });
+      if (intervals.length >= 8) return intervals;
+    }
+    if (intervals.every((event) => event.time < segment.start || event.time >= segment.end)) {
+      intervals.push({ time: segment.start + length * 0.5, strength: 0.003 });
+    }
+  }
+  return intervals.sort((a, b) => a.time - b.time).slice(0, 8);
+}
+
+function estimateSkinAnchors(frame: ImageData): MotionAnalysisFrame['person'] {
+  const { data, width, height } = frame;
+  let minX = width;
+  let minY = height;
+  let maxX = 0;
+  let maxY = 0;
+  let count = 0;
+  let weightedX = 0;
+  let weightedY = 0;
+  for (let y = 0; y < height; y += 2) {
+    for (let x = 0; x < width; x += 2) {
+      const offset = (y * width + x) * 4;
+      const red = data[offset] ?? 0;
+      const green = data[offset + 1] ?? 0;
+      const blue = data[offset + 2] ?? 0;
+      const skinLike = red > 58 && green > 30 && blue > 14 && red - green > 8 && green - blue > 4 && red / Math.max(1, green) < 1.72;
+      if (!skinLike) continue;
+      count += 1;
+      weightedX += x;
+      weightedY += y;
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
+  }
+  if (count < 12) return undefined;
+  const centerX = weightedX / count;
+  const centerY = weightedY / count;
+  const regionHeight = Math.max(8, maxY - minY);
+  return {
+    faceX: centerX,
+    faceY: minY + regionHeight * 0.24,
+    torsoX: centerX,
+    torsoY: Math.min(height - 1, Math.max(centerY + regionHeight * 0.48, minY + regionHeight * 0.72)),
+  };
+}
+
 async function analyzeAudioPeaks(file: File, videoUrl: string, duration: number): Promise<TimedPeak[]> {
   if (typeof window === 'undefined' || typeof window.AudioContext === 'undefined') return [];
+  // Decoding a video blob into RAM is expensive and usually fails; sample its audio track as media instead.
+  if (!file.type.startsWith('audio/') || file.size > 64 * 1024 * 1024) {
+    return analyzeMediaElementAudioPeaks(videoUrl, duration);
+  }
   const context = new window.AudioContext();
   try {
     const buffer = await context.decodeAudioData(await file.arrayBuffer());
@@ -599,6 +705,7 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewStageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaBinInputRef = useRef<HTMLInputElement | null>(null);
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -626,6 +733,18 @@ export default function App() {
   const exportStateRef = useRef<ExportState | null>(null);
   const projectMediaRef = useRef<ProjectMediaItem[]>([]);
   const projectMediaIdRef = useRef(0);
+  const playbackActiveRef = useRef(false);
+  const playbackDirectionRef = useRef<1 | -1>(1);
+  const playbackShuttleMultiplierRef = useRef(1);
+  const playbackSegmentIdRef = useRef<number | null>(null);
+  const playbackFrameTimestampRef = useRef<number | null>(null);
+  const reverseSeekingRef = useRef(false);
+  const editHistoryRef = useRef<{
+    past: EditHistorySnapshot[];
+    future: EditHistorySnapshot[];
+    current: EditHistorySnapshot | null;
+    restoring: boolean;
+  }>({ past: [], future: [], current: null, restoring: false });
 
   const [hasVideo, setHasVideo] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
@@ -637,6 +756,8 @@ export default function App() {
   const [mediaBinMessage, setMediaBinMessage] = useState('');
   const [videoName, setVideoName] = useState('');
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [activeFilter, setActiveFilter] = useState<FilterId>('none');
@@ -660,6 +781,8 @@ export default function App() {
   const [projectError, setProjectError] = useState<string | null>(null);
   const [isAutoEditing, setIsAutoEditing] = useState(false);
   const [autoEditMessage, setAutoEditMessage] = useState('');
+  const [autoEditProgress, setAutoEditProgress] = useState(0);
+  const [autoEditToast, setAutoEditToast] = useState('');
   const [faceTrackingStatus, setFaceTrackingStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [faceTrackingError, setFaceTrackingError] = useState<string | null>(null);
   const [exportResolution, setExportResolution] = useState<ExportResolution>(() => {
@@ -669,7 +792,8 @@ export default function App() {
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeVfx, setActiveVfx] = useState<VfxId | null>(null);
   const [activeWeapon, setActiveWeapon] = useState<WeaponId>('pistol9mm');
-  const [activeFiringAngle, setActiveFiringAngle] = useState<FiringAngle>('side');
+  const [activeFiringAngle, setActiveFiringAngle] = useState<FiringAngle>('right');
+  const [activeHollywoodPreset, setActiveHollywoodPreset] = useState<HollywoodVfxPreset | null>(null);
   const [motionTrackEnabled, setMotionTrackEnabled] = useState(false);
   const [chromaEnabled, setChromaEnabled] = useState(false);
   const [chromaKeyColor, setChromaKeyColor] = useState('#00ff00');
@@ -688,6 +812,7 @@ export default function App() {
   const [selectedVfxMarkId, setSelectedVfxMarkId] = useState<number | null>(null);
   const [pendingTelekinesis, setPendingTelekinesis] = useState<VfxTelekinesisSource | null>(null);
   const vfxIdCounter = useRef(0);
+  const autoEditToastTimerRef = useRef<number | null>(null);
   const segmentIdCounter = useRef(0);
   const audioClipIdCounter = useRef(0);
   const segmentsRef = useRef(segments);
@@ -698,6 +823,41 @@ export default function App() {
   activeVfxRef.current = activeVfx;
   const projectAspectRatioRef = useRef(projectAspectRatio);
   projectAspectRatioRef.current = projectAspectRatio;
+
+  const createEditSnapshot = useCallback((): EditHistorySnapshot => ({
+    segments: segments.map((segment) => ({ ...segment })),
+    audioTrack: audioTrack ? { ...audioTrack, clips: audioTrack.clips?.map((clip) => ({ ...clip })) } : null,
+    vfxMarks: [...vfxMarks],
+    motionTrackers: new Map(Array.from(motionTrackersRef.current, ([id, tracker]) => [id, { ...tracker, template: new Uint8Array(tracker.template) } as MotionTrackerState])),
+    trackedPositions: new Map(Array.from(trackedPositionsRef.current, ([id, position]) => [id, { ...position }])),
+    faceTrackers: new Map(Array.from(faceTrackersRef.current, ([id, tracker]) => [id, { ...tracker }])),
+  }), [audioTrack, segments, vfxMarks]);
+
+  useEffect(() => {
+    const history = editHistoryRef.current;
+    const next = createEditSnapshot();
+    if (history.restoring) {
+      history.current = next;
+      history.restoring = false;
+      return;
+    }
+    if (!history.current) {
+      history.current = next;
+      return;
+    }
+    history.past.push(history.current);
+    if (history.past.length > 100) history.past.shift();
+    history.current = next;
+    history.future = [];
+  }, [createEditSnapshot]);
+
+  useEffect(() => {
+    const stage = previewStageRef.current;
+    if (!stage) return;
+    const onFullscreenChange = () => setIsFullscreen(document.fullscreenElement === stage);
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
 
   useEffect(() => {
     window.localStorage.setItem('autofx-language', language);
@@ -778,6 +938,7 @@ export default function App() {
   const soundedMarkIdsRef = useRef(new Set<number>());
 
   useEffect(() => () => {
+    if (autoEditToastTimerRef.current !== null) window.clearTimeout(autoEditToastTimerRef.current);
     if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     projectMediaRef.current.forEach((item) => URL.revokeObjectURL(item.url));
     const media = chromaBackgroundMediaRef.current;
@@ -853,6 +1014,56 @@ export default function App() {
     if (hasFaceEffects) void ensureFaceLandmarker().catch(() => {});
   }, [activeVfx, ensureFaceLandmarker, vfxMarks]);
 
+  const stopTimelinePlayback = () => {
+    playbackActiveRef.current = false;
+    playbackFrameTimestampRef.current = null;
+    reverseSeekingRef.current = false;
+    playbackDirectionRef.current = 1;
+    playbackShuttleMultiplierRef.current = 1;
+    playbackSegmentIdRef.current = null;
+    videoRef.current?.pause();
+    if (videoRef.current) videoRef.current.muted = false;
+    const audio = audioElementRef.current;
+    if (audio && !audio.paused) audio.pause();
+    setIsPlaying(false);
+    const recorder = exportStateRef.current?.recorder;
+    if (recorder?.state === 'recording') recorder.stop();
+  };
+
+  const startTimelinePlayback = (direction: 1 | -1 = 1, shuttleMultiplier = 1) => {
+    const video = videoRef.current;
+    const currentSegments = segmentsRef.current;
+    if (!video || !video.src || currentSegments.length === 0) return;
+    let time = video.currentTime;
+    let segment = currentSegments.find((item) => time >= item.start && time < item.end);
+    if (!segment) {
+      const adjacentSegment = direction > 0
+        ? currentSegments.find((item) => item.start >= time) ?? currentSegments[0]
+        : [...currentSegments].reverse().find((item) => item.end <= time);
+      if (!adjacentSegment) return;
+      segment = adjacentSegment;
+      time = getSegmentEntrySourceTime(segment, direction);
+      video.currentTime = time;
+      setCurrentTime(time);
+    }
+    playbackDirectionRef.current = direction;
+    playbackShuttleMultiplierRef.current = shuttleMultiplier;
+    playbackSegmentIdRef.current = segment.id;
+    playbackFrameTimestampRef.current = null;
+    reverseSeekingRef.current = false;
+    playbackActiveRef.current = true;
+    setIsPlaying(true);
+    void resumeSoundAudioContext();
+    const sourceDirection = (segment.reverse ? -1 : 1) * direction;
+    video.muted = sourceDirection < 0;
+    if (sourceDirection > 0) {
+      video.playbackRate = getSegmentSpeed(segment) * shuttleMultiplier;
+      void video.play().catch(() => stopTimelinePlayback());
+    } else {
+      video.pause();
+    }
+  };
+
   /* ---------- Render loop sobre canvas ---------- */
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -876,17 +1087,86 @@ export default function App() {
 
       let time = video.currentTime;
       const activeSegments = segmentsRef.current;
-      if (!video.paused && activeSegments.length > 0) {
-        const inSegment = activeSegments.find((segment) => time >= segment.start && time < segment.end);
-        if (!inSegment) {
-          const nextSegment = activeSegments.find((segment) => segment.start > time);
-          if (nextSegment) {
-            video.currentTime = nextSegment.start;
-            time = nextSegment.start;
-          } else {
-            video.currentTime = activeSegments[activeSegments.length - 1].end;
+      if (playbackActiveRef.current && activeSegments.length > 0) {
+        const direction = playbackDirectionRef.current;
+        let segmentIndex = activeSegments.findIndex((segment) => time >= segment.start && time < segment.end);
+        const switchToSegment = (index: number, timestamp: number) => {
+          const next = activeSegments[index];
+          if (!next) {
+            const terminalSegment = direction > 0 ? activeSegments[activeSegments.length - 1] : activeSegments[0];
+            time = direction > 0
+              ? (terminalSegment.reverse ? terminalSegment.start : terminalSegment.end)
+              : (terminalSegment.reverse ? terminalSegment.end : terminalSegment.start);
+            video.currentTime = time;
+            setCurrentTime(time);
+            playbackActiveRef.current = false;
+            playbackFrameTimestampRef.current = null;
+            reverseSeekingRef.current = false;
+            playbackSegmentIdRef.current = null;
             video.pause();
+            video.muted = false;
+            setIsPlaying(false);
+            const recorder = exportStateRef.current?.recorder;
+            if (recorder?.state === 'recording') recorder.stop();
             return;
+          }
+          time = getSegmentEntrySourceTime(next, direction);
+          playbackSegmentIdRef.current = next.id;
+          video.currentTime = time;
+          playbackFrameTimestampRef.current = timestamp;
+          reverseSeekingRef.current = true;
+          const sourceDirection = (next.reverse ? -1 : 1) * direction;
+          video.muted = sourceDirection < 0;
+          if (sourceDirection > 0) {
+            video.playbackRate = getSegmentSpeed(next) * playbackShuttleMultiplierRef.current;
+            if (video.paused) void video.play().catch(() => stopTimelinePlayback());
+          } else if (!video.paused) {
+            video.pause();
+          }
+        };
+
+        if (segmentIndex < 0) {
+          const previousIndex = activeSegments.findIndex((segment) => segment.id === playbackSegmentIdRef.current);
+          if (previousIndex >= 0) {
+            segmentIndex = previousIndex + direction;
+          } else {
+            segmentIndex = direction > 0
+              ? activeSegments.findIndex((segment) => segment.start >= time)
+              : activeSegments.map((segment) => segment.end <= time).lastIndexOf(true);
+          }
+          if (segmentIndex < 0) {
+            switchToSegment(-1, performance.now());
+          } else {
+            switchToSegment(segmentIndex, performance.now());
+          }
+        } else {
+          const segment = activeSegments[segmentIndex];
+          const sourceDirection = (segment.reverse ? -1 : 1) * direction;
+          if (sourceDirection > 0) {
+            video.muted = false;
+            video.playbackRate = getSegmentSpeed(segment) * playbackShuttleMultiplierRef.current;
+            playbackFrameTimestampRef.current = null;
+            if (video.paused) void video.play().catch(() => stopTimelinePlayback());
+          } else {
+            video.muted = true;
+            if (!video.paused) video.pause();
+            const timestamp = performance.now();
+            const previousTimestamp = playbackFrameTimestampRef.current;
+            if (!video.seeking && !reverseSeekingRef.current && previousTimestamp !== null) {
+              const delta = Math.min(0.1, Math.max(0, (timestamp - previousTimestamp) / 1000));
+              const nextTime = time + sourceDirection * delta * getSegmentSpeed(segment) * playbackShuttleMultiplierRef.current;
+              const crossedBoundary = sourceDirection > 0 ? nextTime >= segment.end : nextTime <= segment.start;
+              if (crossedBoundary) {
+                switchToSegment(segmentIndex + direction, timestamp);
+              } else {
+                playbackFrameTimestampRef.current = timestamp;
+                video.currentTime = nextTime;
+                reverseSeekingRef.current = true;
+                time = nextTime;
+              }
+            } else if (!video.seeking && !reverseSeekingRef.current && previousTimestamp === null) {
+              playbackFrameTimestampRef.current = timestamp;
+            }
           }
         }
       }
@@ -922,7 +1202,7 @@ export default function App() {
         const audioTime = activeClip
           ? activeClip.sourceStart + editTime - activeClip.start
           : legacyClipActive ? editTime - currentAudioTrack.startOffset : -1;
-        if (video.paused || audioTime < 0 || audioTime >= currentAudioTrack.duration) {
+        if (!playbackActiveRef.current || audioTime < 0 || audioTime >= currentAudioTrack.duration) {
           if (!audioElement.paused) audioElement.pause();
         } else {
           if (Math.abs(audioElement.currentTime - audioTime) > 0.18) audioElement.currentTime = audioTime;
@@ -949,7 +1229,7 @@ export default function App() {
         }
       }
 
-      if (!video.paused) {
+      if (playbackActiveRef.current && playbackDirectionRef.current > 0) {
         const crossingStart = rewound
           ? time - 0.05
           : previousSoundTime ?? time - 0.05;
@@ -960,7 +1240,8 @@ export default function App() {
             mark.time >= crossingStart &&
             mark.time <= time
           ) {
-            playVfxSound(mark.vfx, mark.weapon);
+            const soundPreset = getVfxPresetForMark(mark);
+            playVfxSound(mark.vfx, mark.weapon, soundPreset?.seed ?? 0, soundPreset?.family ?? '');
             soundedMarkIdsRef.current.add(mark.id);
           }
         }
@@ -1057,7 +1338,7 @@ export default function App() {
           recalibrateTrackersRef.current = false;
         }
 
-        if (!video.paused && motionTrackersRef.current.size > 0) {
+        if (playbackActiveRef.current && motionTrackersRef.current.size > 0) {
           const luma = createMotionLuma(image);
           for (const mark of marksRef.current) {
             const tracker = motionTrackersRef.current.get(mark.id);
@@ -1070,7 +1351,7 @@ export default function App() {
               trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
               continue;
             }
-            if (time <= tracker.lastVideoTime + 0.0001) continue;
+            if (Math.abs(time - tracker.lastVideoTime) <= 0.0001) continue;
 
             const match = mark.vfx === 'squibHit'
               ? findScaleMotionMatch(luma, w, h, tracker.template, tracker.x, tracker.y, tracker.scale ?? 1, 45)
@@ -1179,6 +1460,12 @@ export default function App() {
     if (!video) return;
 
     const onLoaded = () => {
+      playbackActiveRef.current = false;
+      playbackFrameTimestampRef.current = null;
+      reverseSeekingRef.current = false;
+      playbackDirectionRef.current = 1;
+      video.playbackRate = 1;
+      video.muted = false;
       setDuration(video.duration || 0);
       setCurrentTime(0);
       connectMediaElementAudio(video, videoVolume / 100);
@@ -1188,21 +1475,30 @@ export default function App() {
         return;
       }
       const end = video.duration || 0;
-      const initialSegment = { id: ++segmentIdCounter.current, start: 0, end };
+      const initialSegment = { id: ++segmentIdCounter.current, start: 0, end, speed: 1, reverse: false };
       setSegments(end > 0 ? [initialSegment] : []);
       setSelectedSegmentId(end > 0 ? initialSegment.id : null);
     };
     const onTime = () => setCurrentTime(video.currentTime);
+    const onSeeked = () => { reverseSeekingRef.current = false; };
     const onPlay = () => {
       setIsPlaying(true);
       void resumeSoundAudioContext();
     };
     const onPause = () => {
-      setIsPlaying(false);
-      const audio = audioElementRef.current;
-      if (audio && !audio.paused) audio.pause();
+      if (!playbackActiveRef.current) {
+        setIsPlaying(false);
+        const audio = audioElementRef.current;
+        if (audio && !audio.paused) audio.pause();
+      }
     };
-    const onEnded = () => setIsPlaying(false);
+    const onEnded = () => {
+      playbackActiveRef.current = false;
+      playbackFrameTimestampRef.current = null;
+      reverseSeekingRef.current = false;
+      video.muted = false;
+      setIsPlaying(false);
+    };
     const onError = () => {
       if (!pendingProjectRestoreRef.current) return;
       pendingProjectRestoreRef.current = null;
@@ -1212,6 +1508,7 @@ export default function App() {
 
     video.addEventListener('loadedmetadata', onLoaded);
     video.addEventListener('timeupdate', onTime);
+    video.addEventListener('seeked', onSeeked);
     video.addEventListener('play', onPlay);
     video.addEventListener('pause', onPause);
     video.addEventListener('ended', onEnded);
@@ -1219,6 +1516,7 @@ export default function App() {
     return () => {
       video.removeEventListener('loadedmetadata', onLoaded);
       video.removeEventListener('timeupdate', onTime);
+      video.removeEventListener('seeked', onSeeked);
       video.removeEventListener('play', onPlay);
       video.removeEventListener('pause', onPause);
       video.removeEventListener('ended', onEnded);
@@ -1258,6 +1556,11 @@ export default function App() {
   };
 
   const handleFile = useCallback((file: File, projectRestore: PendingProjectRestore | null = null) => {
+    playbackActiveRef.current = false;
+    playbackFrameTimestampRef.current = null;
+    reverseSeekingRef.current = false;
+    playbackDirectionRef.current = 1;
+    editHistoryRef.current = { past: [], future: [], current: null, restoring: false };
     addMediaFiles([file]);
     setExportError(null);
     setAutoEditMessage('');
@@ -1310,20 +1613,24 @@ export default function App() {
 
   /* ---------- Controles ---------- */
   const togglePlay = () => {
-    const video = videoRef.current;
-    const currentSegments = segmentsRef.current;
-    if (!video || !video.src || currentSegments.length === 0) return;
-    if (video.paused) {
-      const time = video.currentTime;
-      const inside = currentSegments.some((segment) => time >= segment.start && time < segment.end);
-      if (!inside) {
-        const next = currentSegments.find((segment) => segment.start > time) ?? currentSegments[0];
-        video.currentTime = next.start;
-      }
-      void resumeSoundAudioContext();
-      video.play().catch(() => {});
-    }
-    else video.pause();
+    if (playbackActiveRef.current) stopTimelinePlayback();
+    else startTimelinePlayback(1);
+  };
+
+  const stepFrame = (direction: 1 | -1) => {
+    if (playbackActiveRef.current) stopTimelinePlayback();
+    const frameDuration = 1 / 30;
+    seek((videoRef.current?.currentTime ?? currentTime) + direction * frameDuration);
+  };
+
+  const changeSegmentSpeed = (id: number, speed: number) => {
+    const safeSpeed = Math.max(0.1, Math.min(8, speed));
+    setSegments((previous) => previous.map((segment) => segment.id === id ? { ...segment, speed: safeSpeed } : segment));
+  };
+
+  const changeSegmentReverse = (id: number, reverse: boolean) => {
+    setSegments((previous) => previous.map((segment) => segment.id === id ? { ...segment, reverse } : segment));
+    playbackFrameTimestampRef.current = null;
   };
 
   const seek = (time: number) => {
@@ -1387,6 +1694,36 @@ export default function App() {
     const remaining = (audioTrackRef.current?.clips ?? []).filter((clip) => clip.id !== selectedAudioClipId);
     setAudioTrack((track) => track ? { ...track, clips: remaining } : track);
     setSelectedAudioClipId(remaining[0]?.id ?? null);
+  };
+
+  const restoreEditSnapshot = (snapshot: EditHistorySnapshot) => {
+    editHistoryRef.current.restoring = true;
+    setSegments(snapshot.segments.map((segment) => ({ ...segment })));
+    setAudioTrack(snapshot.audioTrack ? { ...snapshot.audioTrack, clips: snapshot.audioTrack.clips?.map((clip) => ({ ...clip })) } : null);
+    setVfxMarks([...snapshot.vfxMarks]);
+    motionTrackersRef.current = new Map(Array.from(snapshot.motionTrackers, ([id, tracker]) => [id, { ...tracker, template: new Uint8Array(tracker.template) }]));
+    trackedPositionsRef.current = new Map(Array.from(snapshot.trackedPositions, ([id, position]) => [id, { ...position }]));
+    faceTrackersRef.current = new Map(Array.from(snapshot.faceTrackers, ([id, tracker]) => [id, { ...tracker }]));
+    if (selectedSegmentId !== null && !snapshot.segments.some((segment) => segment.id === selectedSegmentId)) setSelectedSegmentId(snapshot.segments[0]?.id ?? null);
+    if (selectedAudioClipId !== null && !snapshot.audioTrack?.clips?.some((clip) => clip.id === selectedAudioClipId)) setSelectedAudioClipId(null);
+    if (selectedVfxMarkId !== null && !snapshot.vfxMarks.some((mark) => mark.id === selectedVfxMarkId)) setSelectedVfxMarkId(null);
+  };
+
+  const undoEdit = () => {
+    const history = editHistoryRef.current;
+    if (history.past.length === 0) return;
+    if (history.current) history.future.push(history.current);
+    const previous = history.past.pop();
+    if (!previous) return;
+    restoreEditSnapshot(previous);
+  };
+
+  const redoEdit = () => {
+    const history = editHistoryRef.current;
+    const next = history.future.pop();
+    if (!next) return;
+    if (history.current) history.past.push(history.current);
+    restoreEditSnapshot(next);
   };
 
   const moveAudioClip = (id: number, requestedStart: number) => {
@@ -1542,6 +1879,9 @@ export default function App() {
     if (!sourceVideo || !sourceVideo.src || !sourceFile || !currentCanvas || sourceDuration <= 0 || isAutoEditing) return;
 
     setIsAutoEditing(true);
+    setAutoEditProgress(2);
+    setAutoEditToast('');
+    if (autoEditToastTimerRef.current !== null) window.clearTimeout(autoEditToastTimerRef.current);
     setAutoEditMessage('Preparando el análisis facial y de audio…');
     const audioPeaksPromise = analyzeAudioPeaks(sourceFile, sourceVideo.currentSrc || sourceVideo.src, sourceDuration);
     let scanner: HTMLVideoElement | null = null;
@@ -1549,7 +1889,9 @@ export default function App() {
       let landmarker: FaceLandmarker | null = null;
       try {
         landmarker = await ensureFaceLandmarker();
+        setAutoEditProgress(12);
       } catch {
+        setAutoEditProgress(8);
         setAutoEditMessage('Análisis facial no disponible; analizando acción y audio…');
       }
 
@@ -1588,8 +1930,10 @@ export default function App() {
       const bodyTrackerContext = bodyTrackerCanvas.getContext('2d', { willReadFrequently: true });
       if (!bodyTrackerContext) throw new Error('Could not create body tracking canvas.');
 
-      const includedSegments = segmentsRef.current.length > 0
-        ? segmentsRef.current
+      const validTimelineSegments = segmentsRef.current.filter((segment) =>
+        Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.start >= 0 && segment.end > segment.start);
+      const includedSegments = validTimelineSegments.length > 0
+        ? validTimelineSegments
         : [{ id: 0, start: 0, end: sourceDuration }];
       const includedDuration = includedSegments.reduce((sum, segment) => sum + segment.end - segment.start, 0);
       const sampleInterval = Math.max(0.35, includedDuration / 150);
@@ -1619,8 +1963,9 @@ export default function App() {
           scanWidth,
           scanHeight,
         ))) ?? [];
-        samples.push({ time, energy: motion.energy, x: motion.x, y: motion.y, faces });
+        samples.push({ time, energy: motion.energy, x: motion.x, y: motion.y, faces, person: estimateSkinAnchors(frame) });
         if (index % 5 === 0 || index === scanTimes.length - 1) {
+          setAutoEditProgress(12 + ((index + 1) / Math.max(1, scanTimes.length)) * 66);
           setAutoEditMessage(`Analizando movimiento y rostros: ${index + 1}/${scanTimes.length} fotogramas`);
           await new Promise((resolve) => window.setTimeout(resolve, 0));
         }
@@ -1628,13 +1973,14 @@ export default function App() {
 
       const audioPeaks = (await audioPeaksPromise).filter((peak) =>
         includedSegments.some((segment) => peak.time >= segment.start && peak.time < segment.end));
+      setAutoEditProgress(82);
       const averageMotion = samples.reduce((sum, sample) => sum + sample.energy, 0) / Math.max(1, samples.length);
-      const motionThreshold = Math.max(0.018, averageMotion * 1.45);
+      const motionThreshold = Math.max(0.003, averageMotion * 1.35);
       const motionPeaks = pickTimedPeaks(
         samples.map((sample) => ({ time: sample.time, strength: sample.energy })),
         motionThreshold,
-        0.6,
-        7,
+        0.65,
+        8,
       );
       const actionEvents: TimedPeak[] = [];
       for (const peak of audioPeaks) {
@@ -1646,7 +1992,29 @@ export default function App() {
         if (actionEvents.some((event) => Math.abs(event.time - peak.time) < 0.42)) continue;
         actionEvents.push({ time: peak.time, strength: peak.strength * 2 });
       }
-      const selectedEvents = pickTimedPeaks(actionEvents, 0, 0.72, 6);
+      let selectedEvents = pickTimedPeaks(actionEvents, 0, 0.72, 8);
+      let fallbackIntervalCount = 0;
+      if (audioPeaks.length === 0 || selectedEvents.length < 2) {
+        const fallbackIntervals = buildFallbackActionIntervals(includedSegments, includedDuration);
+        const targetMinimum = Math.min(3, fallbackIntervals.length);
+        for (const fallback of fallbackIntervals) {
+          if (selectedEvents.every((event) => Math.abs(event.time - fallback.time) >= 0.8)) {
+            selectedEvents.push(fallback);
+            fallbackIntervalCount += 1;
+          }
+          if (fallbackIntervalCount >= targetMinimum || selectedEvents.length >= 8) break;
+        }
+        selectedEvents = selectedEvents.sort((a, b) => a.time - b.time).slice(0, 8);
+      }
+      if (selectedEvents.length === 0) {
+        selectedEvents = buildFallbackActionIntervals(includedSegments, includedDuration);
+        fallbackIntervalCount = selectedEvents.length;
+      }
+      if (selectedEvents.length === 0 && includedSegments.length > 0) {
+        const firstSegment = includedSegments[0];
+        selectedEvents = [{ time: firstSegment.start + (firstSegment.end - firstSegment.start) / 2, strength: 0.003 }];
+        fallbackIntervalCount = 1;
+      }
       const generatedMarks: VfxMark[] = [];
       const addAutomaticMark = (vfx: VfxId, time: number, x: number, y: number, faceAnchor?: VfxMark['faceAnchor']) => {
         const mark: VfxMark = {
@@ -1658,6 +2026,7 @@ export default function App() {
           ...(vfx === 'muzzle' ? { weapon: activeWeapon, firingAngle: activeFiringAngle } : {}),
           ...(vfx === 'energyBlade' ? { motionTrack: true } : {}),
           ...(vfx === 'squibHit' ? { motionTrack: true } : {}),
+          ...(vfx === 'zombieEyes' || vfx === 'greenVeins' ? { motionTrack: true } : {}),
           ...(vfx === 'squibHit'
             ? {
                 burstX: Math.max(0, Math.min(currentCanvas.width, x)),
@@ -1677,6 +2046,22 @@ export default function App() {
         return mark;
       };
 
+      const attachMotionTracker = async (mark: VfxMark, time: number) => {
+        try {
+          await seekVideoTo(scanner!, time);
+          bodyTrackerContext.clearRect(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
+          drawVideoCoverFrame(bodyTrackerContext, scanner!, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
+          const frame = bodyTrackerContext.getImageData(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
+          const template = captureMotionTemplate(frame, mark.x, mark.y);
+          if (!template) return false;
+          motionTrackersRef.current.set(mark.id, { template, x: mark.x, y: mark.y, lastVideoTime: time, scale: 1 });
+          trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       let muzzleCount = 0;
       let bloodCount = 0;
       let bulletHoleCount = 0;
@@ -1686,6 +2071,7 @@ export default function App() {
       let lensFlareCount = 0;
       let cameraShakeCount = 0;
       for (const [index, event] of selectedEvents.entries()) {
+        setAutoEditProgress(84 + ((index + 1) / selectedEvents.length) * 12);
         const sample = samples.reduce((nearest, candidate) =>
           Math.abs(candidate.time - event.time) < Math.abs(nearest.time - event.time) ? candidate : nearest, samples[0]);
         if (!sample) continue;
@@ -1694,12 +2080,12 @@ export default function App() {
         addAutomaticMark('muzzle', event.time, x, y);
         muzzleCount += 1;
         const nearbyPeak = audioPeaks.find((peak) => Math.abs(peak.time - event.time) < 0.18);
-        const heavyGunshot = ['assaultRifle', 'shotgun', 'sniper'].includes(activeWeapon) || (nearbyPeak?.strength ?? 0) >= 0.2;
+        const heavyGunshot = ['assaultRifle', 'ar15', 'ak47', 'minigun', 'shotgun', 'sniper', 'sniper50'].includes(activeWeapon) || (nearbyPeak?.strength ?? 0) >= 0.2;
         if (index === 0 || sample.energy >= motionThreshold * 1.55) {
           addAutomaticMark('lightning', event.time, x, y);
           lightningCount += 1;
         }
-        if (heavyGunshot) {
+        if (heavyGunshot || index === 0) {
           addAutomaticMark('shockwave', event.time, x, y);
           addAutomaticMark('lensFlare', event.time, x, y);
           addAutomaticMark('cameraShake', event.time, x, y);
@@ -1707,7 +2093,7 @@ export default function App() {
           lensFlareCount += 1;
           cameraShakeCount += 1;
         }
-        if (sample.energy >= motionThreshold || index === 0) {
+        if (sample.energy >= motionThreshold || index === 0 || index % 2 === 0) {
           addAutomaticMark('blood', event.time, x, y);
           bloodCount += 1;
         }
@@ -1717,8 +2103,8 @@ export default function App() {
         }
         if (index % 2 === 0) {
           const face = sample.faces[0];
-          let bodyX = x;
-          let bodyY = y;
+          let bodyX = sample.person ? sample.person.torsoX * currentCanvas.width / scanWidth : x;
+          let bodyY = sample.person ? sample.person.torsoY * currentCanvas.height / scanHeight : Math.min(currentCanvas.height - 8, y + currentCanvas.height * 0.12);
           if (face && face.length > 0) {
             const minX = Math.min(...face.map((point) => point.x));
             const maxX = Math.max(...face.map((point) => point.x));
@@ -1727,20 +2113,7 @@ export default function App() {
             bodyY = Math.min(currentCanvas.height - 8, (maxY + Math.max(0.12, (maxY - Math.min(...face.map((point) => point.y)) ) * 1.6)) * currentCanvas.height);
           }
           const squibMark = addAutomaticMark('squibHit', event.time, bodyX, bodyY);
-          await seekVideoTo(scanner, event.time);
-          bodyTrackerContext.clearRect(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
-          drawVideoCoverFrame(bodyTrackerContext, scanner, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
-          const template = captureMotionTemplate(bodyTrackerContext.getImageData(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height), squibMark.x, squibMark.y);
-          if (template) {
-            motionTrackersRef.current.set(squibMark.id, {
-              template,
-              x: squibMark.x,
-              y: squibMark.y,
-              lastVideoTime: event.time,
-              scale: 1,
-            });
-            trackedPositionsRef.current.set(squibMark.id, { x: squibMark.x, y: squibMark.y });
-          }
+          await attachMotionTracker(squibMark, event.time);
           squibHitCount += 1;
         }
       }
@@ -1753,19 +2126,7 @@ export default function App() {
         const bladeX = bladeSample.x * currentCanvas.width / scanWidth;
         const bladeY = bladeSample.y * currentCanvas.height / scanHeight;
         const bladeMark = addAutomaticMark('energyBlade', bladeSample.time, bladeX, bladeY);
-        await seekVideoTo(scanner, bladeSample.time);
-        bodyTrackerContext.clearRect(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
-        drawVideoCoverFrame(bodyTrackerContext, scanner, bodyTrackerCanvas.width, bodyTrackerCanvas.height);
-        const bladeTemplate = captureMotionTemplate(bodyTrackerContext.getImageData(0, 0, bodyTrackerCanvas.width, bodyTrackerCanvas.height), bladeX, bladeY);
-        if (bladeTemplate) {
-          motionTrackersRef.current.set(bladeMark.id, {
-            template: bladeTemplate,
-            x: bladeX,
-            y: bladeY,
-            lastVideoTime: bladeSample.time,
-          });
-          trackedPositionsRef.current.set(bladeMark.id, { x: bladeX, y: bladeY });
-        }
+        await attachMotionTracker(bladeMark, bladeSample.time);
         energyBladeCount = 1;
       }
 
@@ -1774,6 +2135,7 @@ export default function App() {
         .sort((a, b) => (b.energy + (audioPeaks.some((peak) => Math.abs(peak.time - b.time) < 0.25) ? 0.2 : 0)) -
           (a.energy + (audioPeaks.some((peak) => Math.abs(peak.time - a.time) < 0.25) ? 0.2 : 0)))[0];
       let faceEffectCount = 0;
+      let faceFallbackUsed = false;
       if (faceSample) {
         const anchor = createFaceVfxAnchor(faceSample.faces, scanWidth / 2, scanHeight / 2, scanWidth, scanHeight);
         const faceX = anchor.faceX * currentCanvas.width;
@@ -1797,22 +2159,73 @@ export default function App() {
           );
           faceEffectCount += 1;
         }
+      } else {
+        // Skin-color bounds are a cheap fallback when FaceLandmarker cannot see a low-contrast face.
+        const estimatedFaceSample = [...samples]
+          .filter((sample) => sample.person)
+          .sort((a, b) => b.energy - a.energy)[0] ?? samples[Math.floor(samples.length / 2)];
+        if (estimatedFaceSample) {
+          const headX = (estimatedFaceSample.person?.faceX ?? estimatedFaceSample.x) * currentCanvas.width / scanWidth;
+          const headY = Math.max(16, ((estimatedFaceSample.person?.faceY ?? estimatedFaceSample.y - scanHeight * 0.18) * currentCanvas.height) / scanHeight);
+          const eyesMark = addAutomaticMark('zombieEyes', estimatedFaceSample.time, headX, headY);
+          const veinsMark = addAutomaticMark('greenVeins', estimatedFaceSample.time, headX, headY);
+          const woundMark = addAutomaticMark('faceWound', estimatedFaceSample.time, headX + currentCanvas.width * 0.055, headY + currentCanvas.height * 0.035);
+          await attachMotionTracker(eyesMark, estimatedFaceSample.time);
+          await attachMotionTracker(veinsMark, estimatedFaceSample.time);
+          await attachMotionTracker(woundMark, estimatedFaceSample.time);
+          faceEffectCount += 3;
+          faceFallbackUsed = true;
+        }
       }
 
       if (generatedMarks.length === 0) {
-        setAutoEditMessage('No se encontraron picos de acción o audio para marcar.');
+        setAutoEditMessage(language === 'es' ? 'No se encontraron fotogramas válidos para analizar.' : 'No valid video frames were available to analyze.');
+        setAutoEditProgress(0);
         return;
       }
       if (sourceFileRef.current !== sourceFile) return;
+      setAutoEditProgress(97);
+
+      const applySlowMotionMoment = (time: number): boolean => {
+        const active = segmentsRef.current.length > 0 ? segmentsRef.current : includedSegments;
+        const target = active.find((segment) => time >= segment.start && time < segment.end);
+        if (!target) return false;
+        const length = target.end - target.start;
+        if (length < 0.16) return false;
+        const windowLength = Math.min(1.25, length);
+        const slowStart = Math.max(target.start, Math.min(target.end - windowLength, time - windowLength / 2));
+        const slowEnd = slowStart + windowLength;
+        const nextSegments = active.flatMap((segment) => {
+          if (segment.id !== target.id) return [segment];
+          const parts: VideoSegment[] = [];
+          if (slowStart - segment.start > 0.08) parts.push({ ...segment, id: ++segmentIdCounter.current, end: slowStart });
+          parts.push({ ...segment, start: slowStart, end: slowEnd, speed: 0.5 });
+          if (segment.end - slowEnd > 0.08) parts.push({ ...segment, id: ++segmentIdCounter.current, start: slowEnd });
+          return parts;
+        }).sort((a, b) => a.start - b.start);
+        segmentsRef.current = nextSegments;
+        setSegments(nextSegments);
+        return true;
+      };
+      const strongestEvent = selectedEvents.reduce<TimedPeak | null>(
+        (best, event) => !best || event.strength > best.strength ? event : best,
+        null,
+      );
+      const slowMotionCount = strongestEvent ? Number(applySlowMotionMoment(strongestEvent.time)) : 0;
       setVfxMarks((previous) => [...previous, ...generatedMarks]);
       setSelectedVfxMarkId(null);
       soundedMarkIdsRef.current.clear();
       lastSoundTimeRef.current = null;
-      setAutoEditMessage(
-        `Listo: ${muzzleCount} fogonazos, ${bloodCount} salpicaduras, ${bulletHoleCount} impactos, ${squibHitCount} impactos en cuerpo, ${faceEffectCount} efectos faciales, ${energyBladeCount} sable(s), ${lightningCount} rayos, ${shockwaveCount} ondas, ${lensFlareCount} destellos y ${cameraShakeCount} temblores${faceEffectCount === 0 ? ' (no se detectaron rostros)' : ''}.`,
-      );
+      const summary = language === 'es'
+        ? `Editor listo: ${generatedMarks.length} efectos (${muzzleCount} fogonazos, ${squibHitCount} impactos de cuerpo, ${bloodCount} salpicaduras, ${faceEffectCount} efectos faciales, ${cameraShakeCount} temblores), ${slowMotionCount} momento(s) a 0.5x${fallbackIntervalCount > 0 ? ` · ${fallbackIntervalCount} intervalos de respaldo` : ''}${faceFallbackUsed ? ' · rostro estimado y seguido por movimiento' : ''}.`
+        : `Auto Edit complete: ${generatedMarks.length} effects (${muzzleCount} muzzle flashes, ${squibHitCount} body hits, ${bloodCount} blood splatters, ${faceEffectCount} face effects, ${cameraShakeCount} shakes), ${slowMotionCount} 0.5x moment(s)${fallbackIntervalCount > 0 ? ` · ${fallbackIntervalCount} fallback intervals` : ''}${faceFallbackUsed ? ' · estimated face tracked by motion' : ''}.`;
+      setAutoEditMessage(summary);
+      setAutoEditToast(summary);
+      setAutoEditProgress(100);
+      autoEditToastTimerRef.current = window.setTimeout(() => setAutoEditToast(''), 9000);
     } catch {
-      setAutoEditMessage('No se pudo analizar el video. Prueba con otro archivo o vuelve a intentarlo.');
+      setAutoEditMessage(language === 'es' ? 'No se pudo analizar este video. Revisa el archivo e inténtalo de nuevo.' : 'Could not analyze this video. Check the file and try again.');
+      setAutoEditProgress(0);
     } finally {
       if (scanner) {
         scanner.pause();
@@ -1821,7 +2234,7 @@ export default function App() {
       }
       setIsAutoEditing(false);
     }
-  }, [activeFiringAngle, activeWeapon, duration, ensureFaceLandmarker, isAutoEditing]);
+  }, [activeFiringAngle, activeWeapon, duration, ensureFaceLandmarker, isAutoEditing, language]);
 
   /* ---------- Marcas VFX ---------- */
   const addVfxMark = useCallback(
@@ -1881,6 +2294,7 @@ export default function App() {
         time: video.currentTime,
         ...(activeVfx === 'muzzle' ? { weapon: activeWeapon } : {}),
         ...(activeVfx === 'muzzle' ? { firingAngle: activeFiringAngle } : {}),
+        ...(activeHollywoodPreset ? { presetId: activeHollywoodPreset.id } : {}),
           ...(activeVfx === 'squibHit' ? { burstX: normalizedX, burstY: normalizedY } : {}),
         ...(markMotionTemplate || activeVfx === 'squibHit' ? { motionTrack: true } : {}),
         ...(faceAnchor ? { faceAnchor } : {}),
@@ -1914,44 +2328,12 @@ export default function App() {
         });
         trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
       }
-      playVfxSound(mark.vfx, mark.weapon);
+      playVfxSound(mark.vfx, mark.weapon, activeHollywoodPreset?.seed ?? 0, activeHollywoodPreset?.family ?? '');
       soundedMarkIdsRef.current.add(mark.id);
       if (telekinesisSource) setPendingTelekinesis(null);
     },
-    [activeFiringAngle, activeVfx, activeWeapon, motionTrackEnabled, pendingTelekinesis],
+    [activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, motionTrackEnabled, pendingTelekinesis],
   );
-
-  useEffect(() => {
-    if (!hasVideo || !activeVfx) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !e.repeat) {
-        const target = e.target as HTMLElement | null;
-        if (target && ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(target.tagName)) return;
-        e.preventDefault();
-        const canvas = previewCanvasRef.current;
-        if (canvas) addVfxMark(canvas.getBoundingClientRect().left + canvas.getBoundingClientRect().width / 2, canvas.getBoundingClientRect().top + canvas.getBoundingClientRect().height / 2);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasVideo, activeVfx, addVfxMark]);
-
-  useEffect(() => {
-    if (!selectedVfxMarkId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Delete' || e.key === 'Backspace') {
-        const target = e.target as HTMLElement | null;
-        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-        setVfxMarks((prev) => prev.filter((m) => m.id !== selectedVfxMarkId));
-        motionTrackersRef.current.delete(selectedVfxMarkId);
-        trackedPositionsRef.current.delete(selectedVfxMarkId);
-        faceTrackersRef.current.delete(selectedVfxMarkId);
-        setSelectedVfxMarkId(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedVfxMarkId]);
 
   const clearVfxMarks = () => {
     setVfxMarks([]);
@@ -2255,9 +2637,18 @@ export default function App() {
       const state = project.state;
       const restoredMarks: VfxMark[] = await Promise.all(state.vfxMarks.map(async (mark) => {
         const { telekinesis, ...markWithoutTelekinesis } = mark;
-        if (!telekinesis) return markWithoutTelekinesis;
+        if (!telekinesis) return {
+          ...markWithoutTelekinesis,
+          ...(markWithoutTelekinesis.weapon ? { weapon: normalizeWeaponId(markWithoutTelekinesis.weapon) } : {}),
+          ...(markWithoutTelekinesis.firingAngle ? { firingAngle: normalizeFiringAngle(markWithoutTelekinesis.firingAngle) } : {}),
+        };
         const { spriteDataUrl, ...savedTelekinesis } = telekinesis;
-        return { ...markWithoutTelekinesis, telekinesis: { ...savedTelekinesis, sprite: await dataUrlToCanvas(spriteDataUrl) } };
+        return {
+          ...markWithoutTelekinesis,
+          ...(markWithoutTelekinesis.weapon ? { weapon: normalizeWeaponId(markWithoutTelekinesis.weapon) } : {}),
+          ...(markWithoutTelekinesis.firingAngle ? { firingAngle: normalizeFiringAngle(markWithoutTelekinesis.firingAngle) } : {}),
+          telekinesis: { ...savedTelekinesis, sprite: await dataUrlToCanvas(spriteDataUrl) },
+        };
       }));
       let restoredPendingTelekinesis: VfxTelekinesisSource | null = null;
       if (state.pendingTelekinesis) {
@@ -2271,7 +2662,7 @@ export default function App() {
 
       const restoredSegments = state.segments
         .filter((segment) => Number.isFinite(segment.id) && Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.end > segment.start)
-        .map((segment) => ({ ...segment }))
+        .map((segment) => ({ ...segment, speed: getSegmentSpeed(segment), reverse: !!segment.reverse }))
         .sort((a, b) => a.start - b.start);
       const restoredTimeLimit = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : project.video.duration;
       const requestedTime = Math.max(0, Math.min(restoredTimeLimit, state.currentTime || 0));
@@ -2280,18 +2671,25 @@ export default function App() {
         : requestedTime;
 
       pendingProjectRestoreRef.current = null;
+      playbackActiveRef.current = false;
+      playbackFrameTimestampRef.current = null;
+      reverseSeekingRef.current = false;
+      playbackDirectionRef.current = 1;
       setVideoName(project.video.name);
       setDuration(restoredTimeLimit);
       setCurrentTime(restoredTime);
       video.pause();
+      video.muted = false;
+      video.playbackRate = 1;
       video.currentTime = restoredTime;
       setIsPlaying(false);
       setActiveFilter(state.activeFilter);
       setActiveOverlay(state.activeOverlay);
       setShakeIntensity(state.shakeIntensity);
       setActiveVfx(state.activeVfx);
-      setActiveWeapon(state.activeWeapon);
-      setActiveFiringAngle(state.activeFiringAngle ?? 'side');
+      setActiveWeapon(normalizeWeaponId(state.activeWeapon));
+      setActiveFiringAngle(normalizeFiringAngle(state.activeFiringAngle));
+      setActiveHollywoodPreset(getHollywoodVfxPreset(state.activePresetId) ?? null);
       setProjectAspectRatio(state.projectAspectRatio ?? '16:9');
       setHasSelectedProjectFormat(true);
       setIsAspectRatioModalOpen(false);
@@ -2386,6 +2784,7 @@ export default function App() {
           activeVfx,
           activeWeapon,
           activeFiringAngle,
+          ...(activeHollywoodPreset ? { activePresetId: activeHollywoodPreset.id } : {}),
           projectAspectRatio,
           motionTrackEnabled,
           chromaEnabled,
@@ -2613,7 +3012,7 @@ export default function App() {
       soundedMarkIdsRef.current.clear();
       lastSoundTimeRef.current = null;
       latestTrackingFrameRef.current = null;
-      const firstStart = currentSegments[0].start;
+      const firstStart = getSegmentEntrySourceTime(currentSegments[0], 1);
       for (const mark of marksRef.current) {
         const tracker = motionTrackersRef.current.get(mark.id);
         if (!tracker) continue;
@@ -2626,10 +3025,7 @@ export default function App() {
       video.currentTime = firstStart;
       recorder.start(1000);
       setIsExporting(true);
-      void resumeSoundAudioContext();
-      video.play().catch(() => {
-        if (exportStateRef.current?.recorder.state === 'recording') exportStateRef.current.recorder.stop();
-      });
+      startTimelinePlayback(1);
 
       const stopWhenEnded = () => {
         if (exportStateRef.current?.recorder.state === 'recording') {
@@ -2637,15 +3033,6 @@ export default function App() {
         }
       };
       video.addEventListener('ended', stopWhenEnded, { once: true });
-      video.addEventListener(
-        'pause',
-        () => {
-          if (exportStateRef.current?.recorder.state === 'recording') {
-            exportStateRef.current.recorder.stop();
-          }
-        },
-        { once: true },
-      );
     } catch {
       setExportError('No se pudo iniciar la exportación en este navegador.');
       setIsExporting(false);
@@ -2659,7 +3046,92 @@ export default function App() {
     }
   };
 
-  const editDuration = segments.reduce((total, segment) => total + segment.end - segment.start, 0);
+  const toggleFullscreen = () => {
+    const stage = previewStageRef.current;
+    if (!stage) return;
+    if (document.fullscreenElement === stage) {
+      void document.exitFullscreen().catch(() => {});
+    } else {
+      void stage.requestFullscreen().catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing = !!target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable);
+      const key = event.key.toLowerCase();
+      const command = event.ctrlKey || event.metaKey;
+      if (event.key === 'Escape' && isShortcutsOpen) {
+        event.preventDefault();
+        setIsShortcutsOpen(false);
+        return;
+      }
+      if (typing || event.repeat) return;
+
+      if (command && key === 's') {
+        event.preventDefault();
+        void handleSaveProject();
+        return;
+      }
+      if (command && key === 'b') {
+        event.preventDefault();
+        splitAtPlayhead();
+        return;
+      }
+      if (command && (key === 'z' || key === 'y')) {
+        event.preventDefault();
+        if (key === 'y' || event.shiftKey) redoEdit();
+        else undoEdit();
+        return;
+      }
+      if (event.key === 'Delete' || event.key === 'Backspace') {
+        if (selectedVfxMarkId !== null) {
+          setVfxMarks((previous) => previous.filter((mark) => mark.id !== selectedVfxMarkId));
+          motionTrackersRef.current.delete(selectedVfxMarkId);
+          trackedPositionsRef.current.delete(selectedVfxMarkId);
+          faceTrackersRef.current.delete(selectedVfxMarkId);
+          setSelectedVfxMarkId(null);
+        } else if (selectedSegmentId !== null || selectedAudioClipId !== null) {
+          deleteSelectedSegment();
+        }
+        event.preventDefault();
+        return;
+      }
+      if (event.code === 'Space') {
+        if (target?.closest('button, a, [role="button"]')) return;
+        event.preventDefault();
+        togglePlay();
+        return;
+      }
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        stepFrame(event.key === 'ArrowLeft' ? -1 : 1);
+        return;
+      }
+      if (key === 'j') {
+        event.preventDefault();
+        startTimelinePlayback(-1, 2);
+      } else if (key === 'k') {
+        event.preventDefault();
+        stopTimelinePlayback();
+      } else if (key === 'l') {
+        event.preventDefault();
+        startTimelinePlayback(1, 2);
+      } else if (key === 'f' || (event.altKey && event.key === 'Enter')) {
+        event.preventDefault();
+        toggleFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    deleteSelectedSegment, handleSaveProject, isShortcutsOpen, redoEdit, selectedAudioClipId,
+    selectedSegmentId, selectedVfxMarkId, splitAtPlayhead, startTimelinePlayback,
+    stepFrame, stopTimelinePlayback, toggleFullscreen, togglePlay, undoEdit,
+  ]);
+
+  const editDuration = segments.reduce((total, segment) => total + getSegmentEditDuration(segment), 0);
   const editCurrentTime = getEditElapsed(currentTime, segments);
   const autoSaveTimeBucket = Math.floor(currentTime / 5);
   const autoSaveClock = isPlaying ? autoSaveTimeBucket : currentTime;
@@ -2689,6 +3161,7 @@ export default function App() {
         video: { name: video.name, type: video.type, lastModified: video.lastModified, dataUrl: '', duration },
         state: {
           currentTime, activeFilter, activeOverlay, shakeIntensity, activeVfx, activeWeapon, activeFiringAngle,
+          ...(activeHollywoodPreset ? { activePresetId: activeHollywoodPreset.id } : {}),
           projectAspectRatio, motionTrackEnabled, chromaEnabled, chromaKeyColor, chromaPreset,
           chromaSimilarity, chromaEdgeSmoothness, chromaBackgroundName, chromaEyedropperActive,
           exportResolution, exportFrameRate, exportQuality, exportFileName, vfxMarks: savedMarks,
@@ -2759,6 +3232,13 @@ export default function App() {
         updateReady={updateReady}
         onRestartAndUpdate={() => void window.autoFxUpdater?.restartAndInstall()}
       />
+      {autoEditToast && (
+        <div role="status" aria-live="polite" className="fixed right-4 top-16 z-[80] flex max-w-[min(92vw,34rem)] items-start gap-3 rounded-xl border border-neon-cyan/40 bg-night-900/95 px-4 py-3 text-xs text-cyan-50 shadow-2xl backdrop-blur">
+          <Check className="mt-0.5 h-4 w-4 flex-shrink-0 text-neon-cyan" />
+          <p className="min-w-0 flex-1 leading-relaxed">{autoEditToast}</p>
+          <button type="button" onClick={() => setAutoEditToast('')} aria-label={language === 'es' ? 'Cerrar resumen' : 'Dismiss summary'} className="rounded p-0.5 text-gray-500 transition hover:bg-white/10 hover:text-white"><X className="h-3.5 w-3.5" /></button>
+        </div>
+      )}
 
       <input
         ref={fileInputRef}
@@ -2891,6 +3371,7 @@ export default function App() {
           hasVideo={hasVideo && !!duration}
           autoEditBusy={isAutoEditing}
           autoEditMessage={autoEditMessage}
+          autoEditProgress={autoEditProgress}
           faceTrackingStatus={faceTrackingStatus}
           faceTrackingError={faceTrackingError}
           activeFilter={activeFilter}
@@ -2898,6 +3379,7 @@ export default function App() {
           activeVfx={activeVfx}
           activeWeapon={activeWeapon}
           activeFiringAngle={activeFiringAngle}
+          selectedPresetId={activeHollywoodPreset?.id ?? null}
           motionTrackEnabled={motionTrackEnabled}
           chromaEnabled={chromaEnabled}
           chromaKeyColor={chromaKeyColor}
@@ -2916,8 +3398,24 @@ export default function App() {
             latestTrackingFrameRef.current = null;
             recalibrateTrackersRef.current = true;
           }}
-          onWeaponChange={setActiveWeapon}
-          onFiringAngleChange={setActiveFiringAngle}
+          onWeaponChange={(weapon) => {
+            setActiveWeapon(weapon);
+            setActiveHollywoodPreset(null);
+          }}
+          onFiringAngleChange={(angle) => {
+            setActiveFiringAngle(angle);
+            setActiveHollywoodPreset(null);
+          }}
+          onPresetSelect={(preset) => {
+            setActiveHollywoodPreset(preset);
+            if (preset) {
+              setActiveVfx(preset.effect);
+              if (preset.weapon) setActiveWeapon(preset.weapon);
+              if (preset.firingAngle) setActiveFiringAngle(preset.firingAngle);
+              setSelectedVfxMarkId(null);
+              setPendingTelekinesis(null);
+            }
+          }}
           onMotionTrackChange={(enabled) => {
             setMotionTrackEnabled(enabled);
             latestTrackingFrameRef.current = null;
@@ -2934,6 +3432,7 @@ export default function App() {
           onChromaBackgroundClear={handleChromaBackgroundClear}
           onVfxChange={(id) => {
             setActiveVfx(id);
+            setActiveHollywoodPreset(null);
             setSelectedVfxMarkId(null);
             setPendingTelekinesis(null);
           }}
@@ -2951,30 +3450,42 @@ export default function App() {
               height={720}
               className="hidden"
             />
-            <canvas
-              ref={previewCanvasRef}
-              width={1280}
-              height={720}
-              onPointerDown={beginMarkDrag}
-              onPointerMove={updateMarkDrag}
-              onPointerUp={finishMarkDrag}
-              onPointerCancel={finishMarkDrag}
-              onClick={(e) => {
-                if (suppressCanvasClickRef.current) {
-                  suppressCanvasClickRef.current = false;
-                  return;
-                }
-                if (chromaEyedropperActive) {
-                  handleCanvasColorSample(e.clientX, e.clientY);
-                  return;
-                }
-                if (isAutoEditing || isExporting) return;
-                if (activeVfx) addVfxMark(e.clientX, e.clientY);
-              }}
-              className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
-                hasVideo ? 'block' : 'hidden'
-              } touch-none ${selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
-            />
+            <div ref={previewStageRef} className={`relative flex min-h-0 min-w-0 items-center justify-center ${isFullscreen ? 'h-screen w-screen bg-black p-6' : 'h-full w-full'}`}>
+              <canvas
+                ref={previewCanvasRef}
+                width={1280}
+                height={720}
+                onPointerDown={beginMarkDrag}
+                onPointerMove={updateMarkDrag}
+                onPointerUp={finishMarkDrag}
+                onPointerCancel={finishMarkDrag}
+                onClick={(e) => {
+                  if (suppressCanvasClickRef.current) {
+                    suppressCanvasClickRef.current = false;
+                    return;
+                  }
+                  if (chromaEyedropperActive) {
+                    handleCanvasColorSample(e.clientX, e.clientY);
+                    return;
+                  }
+                  if (isAutoEditing || isExporting) return;
+                  if (activeVfx) addVfxMark(e.clientX, e.clientY);
+                }}
+                className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
+                  hasVideo ? 'block' : 'hidden'
+                } touch-none ${selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
+              />
+              <button type="button" onClick={toggleFullscreen} disabled={!hasVideo} title={language === 'es' ? 'Pantalla Completa (F)' : 'Fullscreen (F)'} aria-label={language === 'es' ? 'Pantalla Completa' : 'Fullscreen'} className="absolute right-3 top-3 z-20 flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-2 text-xs text-white/80 backdrop-blur transition hover:border-white/40 hover:bg-black/80 hover:text-white disabled:hidden">
+                {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}<kbd className="text-[9px] text-white/50">F</kbd>
+              </button>
+              {isFullscreen && <div className="absolute bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-white/15 bg-black/65 p-2.5 text-white shadow-xl backdrop-blur-md">
+                <button type="button" onClick={() => stepFrame(-1)} title={language === 'es' ? 'Fotograma anterior (←)' : 'Previous frame (←)'} className="rounded-lg p-2 text-white/80 transition hover:bg-white/15 hover:text-white"><StepBack className="h-4 w-4"/></button>
+                <button type="button" onClick={togglePlay} title={language === 'es' ? 'Reproducir / Pausar (Espacio)' : 'Play / Pause (Space)'} className="rounded-lg bg-white/15 p-2.5 transition hover:bg-white/25">{isPlaying ? <Pause className="h-5 w-5"/> : <Play className="h-5 w-5"/>}</button>
+                <button type="button" onClick={() => stepFrame(1)} title={language === 'es' ? 'Fotograma siguiente (→)' : 'Next frame (→)'} className="rounded-lg p-2 text-white/80 transition hover:bg-white/15 hover:text-white"><StepForward className="h-4 w-4"/></button>
+                <span className="mx-1 h-6 w-px bg-white/15"/>
+                <button type="button" onClick={toggleFullscreen} title={language === 'es' ? 'Salir de pantalla completa (Esc)' : 'Exit fullscreen (Esc)'} className="rounded-lg px-3 py-2 text-xs font-medium text-white/80 transition hover:bg-white/15 hover:text-white">{language === 'es' ? 'Salir' : 'Exit'}</button>
+              </div>}
+            </div>
             {!hasVideo && <UploadZone onUploadClick={() => fileInputRef.current?.click()} fileName={null} />}
             {isExporting && (
               <div className="absolute left-1/2 top-4 -translate-x-1/2 rounded-full border border-neon-pink/50 bg-night-900/90 px-4 py-1.5 text-xs font-medium text-neon-pink">
@@ -3020,6 +3531,9 @@ export default function App() {
             onSelectSegment={(id) => { setSelectedAudioClipId(null); setSelectedSegmentId(id); }}
             onTrimSegment={trimSegment}
             onMoveSegment={moveSegment}
+            onSegmentSpeedChange={changeSegmentSpeed}
+            onSegmentReverseChange={changeSegmentReverse}
+            onOpenShortcuts={() => setIsShortcutsOpen(true)}
             onMoveVfxMark={moveVfxMark}
             audioTrack={audioTrack}
             onAudioSelect={handleAudioSelect}
@@ -3037,6 +3551,31 @@ export default function App() {
           />
         </main>
       </div>
+      {isShortcutsOpen && (
+        <div className="fixed inset-0 z-[140] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget) setIsShortcutsOpen(false); }}>
+          <section role="dialog" aria-modal="true" aria-labelledby="shortcuts-title" className="w-full max-w-xl overflow-hidden rounded-2xl border border-night-600 bg-night-900 shadow-2xl shadow-black/70">
+            <div className="flex items-start justify-between border-b border-night-700 px-6 py-5">
+              <div className="flex items-start gap-3"><span className="mt-0.5 rounded-lg border border-neon-cyan/20 bg-neon-cyan/10 p-2 text-neon-cyan"><Keyboard className="h-4 w-4"/></span><div><p className="text-[10px] font-semibold uppercase tracking-[0.24em] text-neon-cyan">AutoFX</p><h2 id="shortcuts-title" className="mt-1 text-xl font-semibold text-white">{language === 'es' ? 'Teclas / Atajos' : 'Keyboard Shortcuts'}</h2><p className="mt-1 text-sm text-gray-400">{language === 'es' ? 'Acciones rápidas para editar y revisar el video.' : 'Quick actions for editing and reviewing your video.'}</p></div></div>
+              <button type="button" onClick={() => setIsShortcutsOpen(false)} aria-label={language === 'es' ? 'Cerrar atajos' : 'Close shortcuts'} className="rounded-lg p-2 text-gray-500 transition hover:bg-night-800 hover:text-white"><X className="h-4 w-4"/></button>
+            </div>
+            <div className="grid gap-2 p-5 sm:grid-cols-2">
+              {[
+                { key: 'Space', es: 'Reproducir / Pausar', en: 'Play / Pause' },
+                { key: 'Ctrl + S', es: 'Guardar proyecto', en: 'Save project' },
+                { key: 'Ctrl + B', es: 'Dividir al cabezal', en: 'Split at playhead' },
+                { key: 'Ctrl + Z', es: 'Deshacer', en: 'Undo' },
+                { key: 'Ctrl + Y', es: 'Rehacer', en: 'Redo' },
+                { key: 'Delete / Backspace', es: 'Eliminar selección', en: 'Delete selection' },
+                { key: '← / →', es: 'Avanzar un fotograma', en: 'Step one frame' },
+                { key: 'J / K / L', es: 'Rebobinar / Pausar / Avanzar', en: 'Rewind / Pause / Fast-forward' },
+                { key: 'F', es: 'Pantalla completa', en: 'Fullscreen preview' },
+                { key: 'Alt + Enter', es: 'Pantalla completa', en: 'Fullscreen preview' },
+              ].map((shortcut) => <div key={shortcut.key} className="flex min-h-12 items-center justify-between gap-3 rounded-lg border border-night-700 bg-night-850 px-3 py-2"><span className="text-xs text-gray-300">{language === 'es' ? shortcut.es : shortcut.en}</span><kbd className="flex-shrink-0 rounded-md border border-night-600 bg-night-950 px-2 py-1 font-mono text-[10px] text-cyan-100">{shortcut.key}</kbd></div>)}
+            </div>
+            <div className="flex justify-end border-t border-night-700 px-5 py-4"><button type="button" onClick={() => setIsShortcutsOpen(false)} className="rounded-lg bg-gradient-to-r from-neon-purple to-neon-blue px-4 py-2 text-sm font-semibold text-white">{language === 'es' ? 'Listo' : 'Done'}</button></div>
+          </section>
+        </div>
+      )}
       {isSettingsOpen && (
         <div className="fixed inset-0 z-[130] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget) setIsSettingsOpen(false); }}>
           <section role="dialog" aria-modal="true" aria-labelledby="settings-title" className="w-full max-w-lg overflow-hidden rounded-2xl border border-night-600 bg-night-900 shadow-2xl shadow-black/70">

@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Film, Sparkles, Video, Trash2, Scissors, Music2, Volume2, X, Plus } from 'lucide-react';
+import { Film, Sparkles, Video, Trash2, Scissors, Music2, Volume2, X, Plus, Gauge, Keyboard } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
 import { vfxColor, vfxLabel, type VfxMark } from '../fx/vfx';
 
@@ -7,6 +7,8 @@ export interface VideoSegment {
   id: number;
   start: number;
   end: number;
+  speed?: number;
+  reverse?: boolean;
 }
 
 export interface TimelineAudioClip {
@@ -47,6 +49,9 @@ interface TimelineProps {
   onSelectSegment: (id: number) => void;
   onTrimSegment: (id: number, edge: 'start' | 'end', time: number) => void;
   onMoveSegment: (id: number, start: number) => void;
+  onSegmentSpeedChange: (id: number, speed: number) => void;
+  onSegmentReverseChange: (id: number, reverse: boolean) => void;
+  onOpenShortcuts: () => void;
   onMoveVfxMark: (id: number, time: number) => void;
   audioTrack: TimelineAudioTrack | null;
   onAudioSelect: (file: File) => void;
@@ -75,11 +80,12 @@ export default function Timeline(props: TimelineProps) {
     hasVideo, videoName, duration, currentTime, activeFilter, activeOverlay, vfxMarks, onClearVfx,
     onSelectVfxMark, selectedVfxMarkId, segments, selectedSegmentId, selectedAudioClipId, manualMode,
     language, editDuration, editCurrentTime, onSplit, onDeleteSegment, onSelectSegment, onTrimSegment,
-    onMoveSegment, onMoveVfxMark, audioTrack, onAudioSelect, onAudioRemove, onAudioVolumeChange,
+    onMoveSegment, onSegmentSpeedChange, onSegmentReverseChange, onOpenShortcuts, onMoveVfxMark, audioTrack, onAudioSelect, onAudioRemove, onAudioVolumeChange,
     onAudioOffsetChange, onSelectAudioClip, onMoveAudioClip, onTrimAudioClip, onDeleteAudioClip,
     videoVolume, onVideoVolumeChange, masterAudioLevel, onMediaDrop,
   } = props;
   const [dropTarget, setDropTarget] = useState<'video' | 'music' | null>(null);
+  const [isSpeedPopoverOpen, setIsSpeedPopoverOpen] = useState(false);
   const videoLaneRef = useRef<HTMLDivElement | null>(null);
   const vfxLaneRef = useRef<HTMLDivElement | null>(null);
   const audioLaneRef = useRef<HTMLDivElement | null>(null);
@@ -160,8 +166,24 @@ export default function Timeline(props: TimelineProps) {
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-gray-400"><Video className="h-3.5 w-3.5 text-neon-blue" />{language === 'es' ? 'Línea de tiempo' : 'Timeline'}</h3>
         <div className="flex flex-wrap items-center gap-2">
-          <button onClick={onSplit} disabled={!manualMode || !splitEnabled} title={language === 'es' ? 'Cortar el clip seleccionado en el cabezal de reproducción' : 'Split the selected clip at the playhead'} className="flex items-center gap-1.5 rounded-md border border-night-600 bg-night-800 px-2.5 py-1 text-[11px] font-medium text-gray-300 transition hover:border-neon-cyan/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"><Scissors className="h-3 w-3" />{language === 'es' ? 'Tijera' : 'Scissors'}</button>
-          <button onClick={selectedAudioClipId !== null ? onDeleteAudioClip : onDeleteSegment} disabled={!manualMode || (selectedAudioClipId === null && selectedSegmentId === null)} className="flex items-center gap-1.5 rounded-md border border-red-500/30 bg-red-950/30 px-2.5 py-1 text-[11px] font-medium text-red-300 transition hover:border-red-400 disabled:cursor-not-allowed disabled:opacity-40"><Trash2 className="h-3 w-3" />{language === 'es' ? 'Eliminar clip' : 'Delete clip'}</button>
+          <button onClick={onSplit} disabled={!manualMode || !splitEnabled} title={language === 'es' ? 'Cortar el clip seleccionado en el cabezal de reproducción (Ctrl+B)' : 'Split the selected clip at the playhead (Ctrl+B)'} className="flex items-center gap-1.5 rounded-md border border-night-600 bg-night-800 px-2.5 py-1 text-[11px] font-medium text-gray-300 transition hover:border-neon-cyan/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"><Scissors className="h-3 w-3" />{language === 'es' ? 'Tijera' : 'Scissors'}<kbd className="ml-1 rounded border border-night-600 px-1 text-[9px] text-gray-500">Ctrl+B</kbd></button>
+          <div className="relative">
+            <button type="button" onClick={() => setIsSpeedPopoverOpen((open) => !open)} disabled={!manualMode || !selectedVideo || selectedAudioClipId !== null} aria-expanded={isSpeedPopoverOpen} title={language === 'es' ? 'Reloj de Velocidad' : 'Speed Controls'} className="flex items-center gap-1.5 rounded-md border border-night-600 bg-night-800 px-2.5 py-1 text-[11px] font-medium text-gray-300 transition hover:border-neon-violet/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"><Gauge className="h-3 w-3" />{language === 'es' ? 'Velocidad' : 'Speed'}{selectedVideo && <span className="font-mono text-[10px] text-neon-cyan">{(selectedVideo.speed ?? 1).toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}×</span>}</button>
+            {isSpeedPopoverOpen && selectedVideo && selectedAudioClipId === null && <div className="absolute right-0 top-full z-40 mt-2 w-72 rounded-xl border border-night-600 bg-night-900 p-4 shadow-2xl shadow-black/70" role="dialog" aria-label={language === 'es' ? 'Reloj de Velocidad' : 'Speed Controls'}>
+              <div className="mb-3 flex items-center justify-between"><div><h4 className="text-sm font-semibold text-white">{language === 'es' ? 'Reloj de Velocidad' : 'Speed Controls'}</h4><p className="mt-0.5 text-[10px] text-gray-500">{language === 'es' ? 'Clip seleccionado' : 'Selected clip'}</p></div><span className="font-mono text-lg font-semibold text-neon-cyan">{(selectedVideo.speed ?? 1).toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}×</span></div>
+              <div className="grid grid-cols-2 gap-1.5">{[
+                { value: 0.25, es: '0.25× Cámara lenta', en: '0.25× Slow-Mo' },
+                { value: 0.5, es: '0.5× Lento', en: '0.5× Slow' },
+                { value: 1, es: '1× Normal', en: '1× Normal' },
+                { value: 2, es: '2× Rápido', en: '2× Fast' },
+                { value: 4, es: '4× Timelapse', en: '4× Timelapse' },
+              ].map((preset) => <button key={preset.value} type="button" onClick={() => onSegmentSpeedChange(selectedVideo.id, preset.value)} className={`rounded-md border px-2 py-1.5 text-[10px] transition ${Math.abs((selectedVideo.speed ?? 1) - preset.value) < 0.001 ? 'border-neon-cyan/70 bg-neon-cyan/10 text-cyan-100' : 'border-night-700 bg-night-850 text-gray-300 hover:border-neon-cyan/40'}`}>{language === 'es' ? preset.es : preset.en}</button>)}</div>
+              <label className="mt-4 block"><span className="mb-1.5 flex justify-between text-[10px] text-gray-400"><span>{language === 'es' ? 'Velocidad personalizada' : 'Custom speed'}</span><span>0.1×–8×</span></span><input type="range" min="0.1" max="8" step="0.1" value={selectedVideo.speed ?? 1} onChange={(event) => onSegmentSpeedChange(selectedVideo.id, Number(event.target.value))} aria-label={language === 'es' ? 'Velocidad personalizada' : 'Custom speed'} className="w-full accent-cyan-400"/><span className="mt-1 block text-right font-mono text-[10px] text-gray-500">{(selectedVideo.speed ?? 1).toFixed(1)}×</span></label>
+              <button type="button" role="switch" aria-checked={!!selectedVideo.reverse} onClick={() => onSegmentReverseChange(selectedVideo.id, !selectedVideo.reverse)} className={`mt-3 flex w-full items-center justify-between rounded-md border px-3 py-2 text-xs transition ${selectedVideo.reverse ? 'border-amber-400/40 bg-amber-500/10 text-amber-100' : 'border-night-700 bg-night-850 text-gray-300 hover:border-night-500'}`}><span>{language === 'es' ? 'Reversa (Reverse)' : 'Reverse'}</span><span className={`h-4 w-7 rounded-full p-0.5 transition ${selectedVideo.reverse ? 'bg-amber-400' : 'bg-night-600'}`}><span className={`block h-3 w-3 rounded-full bg-white transition ${selectedVideo.reverse ? 'translate-x-3' : ''}`}/></span></button>
+            </div>}
+          </div>
+          <button type="button" onClick={onOpenShortcuts} title={language === 'es' ? 'Mostrar atajos de teclado' : 'Show keyboard shortcuts'} className="flex items-center gap-1.5 rounded-md border border-night-600 bg-night-800 px-2.5 py-1 text-[11px] font-medium text-gray-300 transition hover:border-neon-violet/60 hover:text-white"><Keyboard className="h-3 w-3" />{language === 'es' ? 'Teclas / Atajos' : 'Shortcuts'}</button>
+          <button onClick={selectedAudioClipId !== null ? onDeleteAudioClip : onDeleteSegment} disabled={!manualMode || (selectedAudioClipId === null && selectedSegmentId === null)} className="flex items-center gap-1.5 rounded-md border border-red-500/30 bg-red-950/30 px-2.5 py-1 text-[11px] font-medium text-red-300 transition hover:border-red-400 disabled:cursor-not-allowed disabled:opacity-40"><Trash2 className="h-3 w-3" />{language === 'es' ? 'Eliminar clip' : 'Delete clip'}<kbd className="ml-1 rounded border border-red-500/20 px-1 text-[9px] text-red-300/60">Del</kbd></button>
           {vfxMarks.length > 0 && <button onClick={onClearVfx} className="flex items-center gap-1.5 rounded-md border border-red-500/40 bg-red-950/40 px-2.5 py-1 text-[11px] font-medium text-red-300 transition hover:border-red-400"> <Trash2 className="h-3 w-3" />{language === 'es' ? 'Limpiar VFX' : 'Clear VFX'} ({vfxMarks.length})</button>}
           {hasVideo && <span className="font-mono text-[11px] text-gray-500">{videoName.length > 28 ? `…${videoName.slice(-26)}` : videoName}</span>}
         </div>
@@ -179,7 +201,7 @@ export default function Timeline(props: TimelineProps) {
             const width = duration > 0 ? (segment.end - segment.start) / duration * 100 : 0;
             const selected = segment.id === selectedSegmentId && selectedAudioClipId === null;
             return <div key={segment.id} onClick={() => onSelectSegment(segment.id)} onPointerDown={(event) => beginDrag(event, 'video', segment.id, segment.start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-0 touch-none overflow-hidden border-r border-night-950 bg-gradient-to-r from-night-700 via-night-600 to-night-700 ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'ring-2 ring-inset ring-neon-cyan' : 'hover:brightness-125'}`} style={{ left: `${left}%`, width: `${width}%`, minWidth: 12 }} title={`Clip ${index + 1}: ${segment.start.toFixed(2)}s–${segment.end.toFixed(2)}s`}>
-              <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center gap-2 overflow-hidden text-[11px] font-medium text-gray-200">{index === 0 && <Film className="h-3.5 w-3.5 flex-shrink-0 text-neon-cyan"/>}<span className="truncate">Clip {index + 1}</span></span>
+              <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center gap-2 overflow-hidden text-[11px] font-medium text-gray-200">{index === 0 && <Film className="h-3.5 w-3.5 flex-shrink-0 text-neon-cyan"/>}<span className="truncate">Clip {index + 1}</span>{(segment.speed ?? 1) !== 1 && <span className="flex-shrink-0 rounded bg-cyan-950/80 px-1 font-mono text-[9px] text-cyan-200">{(segment.speed ?? 1).toFixed(1)}×</span>}{segment.reverse && <span className="flex-shrink-0 rounded bg-amber-950/80 px-1 text-[9px] text-amber-200">REV</span>}</span>
               <button type="button" aria-label={language === 'es' ? 'Recortar inicio del clip' : 'Trim clip start'} onPointerDown={(event) => beginEdge(event, 'video', segment.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-neon-cyan/80 hover:bg-white"/>
               <button type="button" aria-label={language === 'es' ? 'Recortar final del clip' : 'Trim clip end'} onPointerDown={(event) => beginEdge(event, 'video', segment.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-neon-cyan/80 hover:bg-white"/>
             </div>;

@@ -1,6 +1,8 @@
 type FilterKind = BiquadFilterType;
 
-export type WeaponId = 'pistol9mm' | 'assaultRifle' | 'shotgun' | 'sniper' | 'sciFiLaser';
+export type WeaponId =
+  | 'pistol9mm' | 'acp45' | 'revolver' | 'smg' | 'ar15' | 'ak47' | 'shotgun' | 'sniper50' | 'minigun' | 'sciFiPlasma' | 'flintlock' | 'silenced'
+  | 'assaultRifle' | 'sniper' | 'sciFiLaser';
 
 interface NoiseOptions {
   duration: number;
@@ -286,8 +288,91 @@ function playLayeredGunshot(context: AudioContext, layers: GunshotLayers): void 
   layers.echoes.forEach((layer) => playNoise(context, layer));
 }
 
+const PROCEDURAL_WEAPON_PROFILES: Record<string, { crack: number; body: number; tail: number; pitch: number; silenced?: boolean; plasma?: boolean; burst?: number }> = {
+  pistol9mm: { crack: 6200, body: 132, tail: 0.2, pitch: 1 },
+  acp45: { crack: 5100, body: 84, tail: 0.28, pitch: 0.82 },
+  revolver: { crack: 7900, body: 74, tail: 0.5, pitch: 0.91 },
+  smg: { crack: 6600, body: 118, tail: 0.22, pitch: 1.08, burst: 2 },
+  ar15: { crack: 9400, body: 102, tail: 0.36, pitch: 1.12 },
+  ak47: { crack: 5900, body: 68, tail: 0.47, pitch: 0.86 },
+  minigun: { crack: 7200, body: 94, tail: 0.3, pitch: 0.98, burst: 4 },
+  sciFiPlasma: { crack: 3400, body: 620, tail: 0.32, pitch: 1.23, plasma: true },
+  flintlock: { crack: 4200, body: 55, tail: 0.58, pitch: 0.72 },
+  silenced: { crack: 1900, body: 116, tail: 0.13, pitch: 0.94, silenced: true },
+};
+
+function playProceduralWeaponShot(context: AudioContext, weapon: WeaponId, seed: number): void {
+  const profile = PROCEDURAL_WEAPON_PROFILES[weapon] ?? PROCEDURAL_WEAPON_PROFILES.pistol9mm;
+  const pitch = profile.pitch * (0.96 + ((Math.abs(seed) % 9) / 100));
+  const crackPeak = profile.silenced ? 0.13 : profile.plasma ? 0.22 : 0.32;
+  const bodyPeak = profile.silenced ? 0.19 : profile.plasma ? 0.2 : 0.29;
+  const bursts = profile.burst ?? 1;
+  for (let i = 0; i < bursts; i += 1) {
+    const delay = i * (weapon === 'minigun' ? 0.055 : 0.034);
+    playNoise(context, {
+      duration: profile.silenced ? 0.045 : 0.12,
+      peak: crackPeak / Math.sqrt(bursts),
+      filter: profile.plasma ? 'bandpass' : 'lowpass',
+      startFrequency: profile.crack * pitch,
+      endFrequency: (profile.silenced ? 300 : 420) * pitch,
+      q: profile.plasma ? 1.5 : 0.78,
+      attack: 0.0008,
+      delay,
+    });
+    playNoise(context, {
+      duration: profile.silenced ? 0.008 : 0.016,
+      peak: (profile.silenced ? 0.045 : 0.2) / Math.sqrt(bursts),
+      filter: 'highpass',
+      startFrequency: (profile.silenced ? 5800 : 15800) * pitch,
+      endFrequency: 3600 * pitch,
+      q: 0.6,
+      attack: 0.0004,
+      delay: delay + 0.001,
+    });
+  }
+  playTone(context, {
+    duration: profile.plasma ? 0.28 : profile.silenced ? 0.12 : 0.24,
+    peak: bodyPeak,
+    type: profile.plasma ? 'sawtooth' : weapon === 'ak47' || weapon === 'acp45' ? 'sine' : 'triangle',
+    startFrequency: profile.body * pitch,
+    endFrequency: profile.body * pitch * 0.3,
+    filter: profile.plasma ? 'lowpass' : 'lowpass',
+    filterFrequency: profile.plasma ? 2800 : 700,
+  });
+  playNoise(context, {
+    duration: profile.silenced ? 0.018 : 0.032,
+    peak: profile.silenced ? 0.035 : weapon === 'flintlock' ? 0.11 : 0.075,
+    filter: weapon === 'flintlock' ? 'lowpass' : 'bandpass',
+    startFrequency: weapon === 'flintlock' ? 1600 : 4300,
+    endFrequency: weapon === 'flintlock' ? 220 : 1400,
+    q: 2.2,
+    attack: 0.001,
+    delay: profile.tail * 0.28,
+  });
+  playTone(context, {
+    duration: 0.045,
+    peak: weapon === 'flintlock' ? 0.065 : 0.04,
+    type: 'square',
+    startFrequency: (weapon === 'revolver' ? 980 : weapon === 'flintlock' ? 370 : 660) * pitch,
+    endFrequency: 210 * pitch,
+    filter: 'highpass',
+    filterFrequency: 520,
+    delay: profile.tail * 0.3,
+  });
+  playNoise(context, {
+    duration: profile.tail,
+    peak: profile.plasma ? 0.06 : 0.09,
+    filter: profile.plasma ? 'bandpass' : 'lowpass',
+    startFrequency: (profile.plasma ? 1850 : 980) * pitch,
+    endFrequency: (profile.plasma ? 170 : 90) * pitch,
+    q: 0.66,
+    attack: 0.012,
+    delay: profile.tail * 0.42,
+  });
+}
+
 /** Builds each weapon shot from a broadband crack, supersonic snap, body, mechanism, and outdoor reflections. */
-export function playGunshot(weapon: WeaponId = 'pistol9mm'): void {
+export function playGunshot(weapon: WeaponId = 'pistol9mm', seed = 0): void {
   void withAudioContext((context) => {
     switch (weapon) {
       case 'pistol9mm':
@@ -376,6 +461,18 @@ export function playGunshot(weapon: WeaponId = 'pistol9mm'): void {
           ],
         });
         break;
+      case 'acp45':
+      case 'revolver':
+      case 'smg':
+      case 'ar15':
+      case 'ak47':
+      case 'sniper50':
+      case 'minigun':
+      case 'sciFiPlasma':
+      case 'flintlock':
+      case 'silenced':
+        playProceduralWeaponShot(context, weapon, seed);
+        break;
     }
   });
 }
@@ -433,24 +530,85 @@ export function playSquibImpact(): void {
 }
 
 /** Plays a layered explosion with a deep boom and a rumbling noise tail. */
-export function playExplosion(): void {
+export function playExplosion(seed = 0, family = 'fireball'): void {
   void withAudioContext((context) => {
+    const plasma = family === 'plasmaBurst';
+    const smoke = family === 'smokeBloom';
+    const pitch = 0.9 + (Math.abs(seed) % 13) * 0.018;
     playNoise(context, {
-      duration: 1.05,
-      peak: 0.3,
-      filter: 'lowpass',
-      startFrequency: 1800,
-      endFrequency: 130,
+      duration: smoke ? 1.35 : 1.05,
+      peak: family === 'concussive' ? 0.38 : 0.3,
+      filter: plasma ? 'bandpass' : 'lowpass',
+      startFrequency: (plasma ? 3600 : 1800) * pitch,
+      endFrequency: (plasma ? 160 : 130) * pitch,
       q: 0.9,
       attack: 0.018,
     });
     playTone(context, {
-      duration: 0.72,
-      peak: 0.4,
-      type: 'sine',
-      startFrequency: 78,
-      endFrequency: 27,
+      duration: smoke ? 0.94 : 0.72,
+      peak: family === 'concussive' ? 0.46 : 0.4,
+      type: plasma ? 'sawtooth' : 'sine',
+      startFrequency: (plasma ? 310 : 78) * pitch,
+      endFrequency: (plasma ? 72 : 27) * pitch,
     });
+    playNoise(context, {
+      duration: family === 'sparkShower' ? 0.42 : 0.22,
+      peak: family === 'sparkShower' ? 0.15 : 0.08,
+      filter: plasma ? 'highpass' : 'bandpass',
+      startFrequency: family === 'sparkShower' ? 9800 : 2800,
+      endFrequency: 420,
+      q: 0.72,
+      attack: 0.001,
+      delay: 0.025,
+    });
+  });
+}
+
+/** Seeded synthetic Foley accents for generated blood and atmosphere presets. */
+export function playPresetAccent(kind: string, seed = 0, family = ''): void {
+  void withAudioContext((context) => {
+    const variation = Math.abs(seed) % 17;
+    if (kind === 'blood') {
+      const dripping = family === 'drippingBlood' || family === 'nosebleed';
+      playNoise(context, {
+        duration: dripping ? 0.055 : 0.12,
+        peak: dripping ? 0.11 : 0.22,
+        filter: dripping ? 'lowpass' : 'bandpass',
+        startFrequency: dripping ? 1100 + variation * 22 : 2500 + variation * 80,
+        endFrequency: dripping ? 170 : 260,
+        q: 1.2,
+        attack: 0.001,
+      });
+      playTone(context, {
+        duration: dripping ? 0.08 : 0.15,
+        peak: 0.09,
+        type: 'sine',
+        startFrequency: dripping ? 340 + variation * 3 : 92 + variation,
+        endFrequency: 34,
+        delay: 0.002,
+      });
+      return;
+    }
+
+    if (kind === 'shatteredGlass') {
+      playNoise(context, { duration: 0.24, peak: 0.23, filter: 'highpass', startFrequency: 11800 - variation * 180, endFrequency: 1350, q: 0.7, attack: 0.0005 });
+      playNoise(context, { duration: 0.72, peak: 0.1, filter: 'bandpass', startFrequency: 5800, endFrequency: 520, q: 1.2, delay: 0.025 });
+      return;
+    }
+    if (kind === 'laserBeam' || kind === 'muzzleSmoke') {
+      playTone(context, { duration: kind === 'laserBeam' ? 0.42 : 0.3, peak: 0.12, type: kind === 'laserBeam' ? 'sawtooth' : 'sine', startFrequency: kind === 'laserBeam' ? 1900 + variation * 60 : 520, endFrequency: 110, filter: 'lowpass', filterFrequency: kind === 'laserBeam' ? 2800 : 1100 });
+      playNoise(context, { duration: 0.36, peak: 0.05, filter: 'bandpass', startFrequency: 2200, endFrequency: 430, q: 1.4, delay: 0.03 });
+      return;
+    }
+    if (kind === 'cinematicRain') {
+      playNoise(context, { duration: 0.75, peak: 0.045, filter: 'lowpass', startFrequency: 1600 + variation * 40, endFrequency: 180, q: 0.6, attack: 0.12 });
+      return;
+    }
+    const force = kind === 'forcePush';
+    const ember = kind === 'embers';
+    const duration = force ? 0.72 : ember ? 0.24 : 0.48;
+    playNoise(context, { duration, peak: force ? 0.19 : ember ? 0.075 : 0.13, filter: force ? 'lowpass' : 'bandpass', startFrequency: force ? 460 : ember ? 6400 : 4200, endFrequency: force ? 45 : 320, q: 0.72, attack: 0.005 });
+    playTone(context, { duration: force ? 0.55 : 0.24, peak: force ? 0.22 : 0.08, type: force ? 'sine' : 'triangle', startFrequency: force ? 102 + variation * 2 : ember ? 520 : 210, endFrequency: force ? 28 : 74, delay: 0.008 });
   });
 }
 
