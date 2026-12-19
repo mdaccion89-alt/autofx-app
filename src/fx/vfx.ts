@@ -390,6 +390,42 @@ export interface BodyVfxTarget {
   horizontal?: boolean;
 }
 
+export interface OpticalSurfaceFeature {
+  x: number;
+  y: number;
+  /** Luma samples at full, half, and quarter resolution. */
+  templates: number[][];
+}
+
+export interface OpticalSurfaceAnchor {
+  centerX: number;
+  centerY: number;
+  spanX: number;
+  spanY: number;
+  features: OpticalSurfaceFeature[];
+}
+
+export interface VfxSurfaceTarget {
+  x: number;
+  y: number;
+  rotation: number;
+  scale: number;
+  confidence: number;
+  /** Local affine Jacobian derived from the fitted perspective transform. */
+  affine: [number, number, number, number];
+}
+
+export interface OpticalSurfaceTrackerState {
+  points: Array<{ x: number; y: number }>;
+  target: VfxSurfaceTarget;
+  lastVideoTime: number;
+  misses: number;
+}
+
+export interface SurfaceLumaPyramid {
+  levels: Array<{ data: Uint8Array; width: number; height: number; scale: number }>;
+}
+
 export interface VfxMark {
   id: number;
   vfx: VfxId;
@@ -430,6 +466,8 @@ export interface VfxMark {
   faceAnchor?: FaceVfxAnchor;
   /** Body effects bound to a torso or limb segment; absent anchors remain static in the scene. */
   bodyAnchor?: BodyVfxAnchor;
+  /** Nine local image features used to keep clothing, skin, and face marks on their clicked surface. */
+  surfaceTrack?: OpticalSurfaceAnchor;
   /** Static scene-space floor coordinates for the arterial-pump blood pool. */
   floorX?: number;
   floorY?: number;
@@ -469,6 +507,12 @@ export function isFaceVfx(id: VfxId | null): boolean {
 
 export function isBodyTrackedVfx(id: VfxId | null): id is 'blood' | 'squibHit' | 'arterialPump' | 'bodyElectricity' {
   return id === 'blood' || id === 'squibHit' || id === 'arterialPump' || id === 'bodyElectricity';
+}
+
+/** Effects whose position should follow the actual pixels under the placement click. */
+export function isOpticalSurfaceVfx(id: VfxId | null): boolean {
+  return id === 'bulletHole' || id === 'blood' || id === 'squibHit' || id === 'arterialPump'
+    || id === 'bodyElectricity' || id === 'greenVeins' || id === 'faceWound';
 }
 
 const POSE_BODY_SEGMENTS: Array<{ id: PoseBodySegment; start: number; end: number }> = [
@@ -1140,13 +1184,13 @@ export interface VfxSelectionGeometry {
   rotationHandle: { x: number; y: number };
 }
 
-/** Selection outline and rotation handle after skeletal, rotation, and flip transforms. */
+/** Selection outline and rotation handle after optical surface, rotation, and flip transforms. */
 export function getVfxSelectionGeometry(
   mark: VfxMark,
   width: number,
   height: number,
   faceTarget?: FaceVfxTarget,
-  bodyTarget?: BodyVfxTarget,
+  bodyTarget?: BodyVfxTarget | VfxSurfaceTarget,
 ): VfxSelectionGeometry {
   const bounds = getVfxBounds(mark, width, height, faceTarget);
   const center = { x: mark.x, y: mark.y };
@@ -1202,14 +1246,14 @@ function transformMarkPoint(point: { x: number; y: number }, mark: VfxMark, offs
   };
 }
 
-function applyVfxTransform(ctx: CanvasRenderingContext2D, mark: VfxMark, bodyTarget?: BodyVfxTarget): void {
-  ctx.translate(mark.x, mark.y);
-  if (bodyTarget?.affine) {
-    const [a, b, c, d] = bodyTarget.affine;
+function applyVfxTransform(ctx: CanvasRenderingContext2D, mark: VfxMark, target?: BodyVfxTarget | VfxSurfaceTarget): void {
+  ctx.translate(target?.x ?? mark.x, target?.y ?? mark.y);
+  if (target?.affine) {
+    const [a, b, c, d] = target.affine;
     ctx.transform(a, b, c, d, 0, 0);
-  } else if (bodyTarget) {
-    ctx.rotate(bodyTarget.rotation);
-    ctx.scale(bodyTarget.scale, bodyTarget.scale);
+  } else if (target) {
+    ctx.rotate(target.rotation);
+    ctx.scale(target.scale, target.scale);
   }
   ctx.rotate((mark.rotation ?? 0) * Math.PI / 180);
   ctx.scale(mark.flipX ? -1 : 1, mark.flipY ? -1 : 1);
@@ -1566,6 +1610,428 @@ export function createMotionLuma(frame: ImageData): Uint8Array {
     luma[pixel] = (frame.data[source] * 77 + frame.data[source + 1] * 150 + frame.data[source + 2] * 29) >> 8;
   }
   return luma;
+}
+
+const SURFACE_PATCH_RADIUS = 3;
+const SURFACE_PATCH_SIZE = SURFACE_PATCH_RADIUS * 2 + 1;
+
+function downsampleLuma(
+  source: Uint8Array,
+  width: number,
+  height: number,
+  reusable?: Uint8Array,
+): { data: Uint8Array; width: number; height: number } {
+  const nextWidth = Math.max(1, Math.floor(width / 2));
+  const nextHeight = Math.max(1, Math.floor(height / 2));
+  const data = reusable?.length === nextWidth * nextHeight ? reusable : new Uint8Array(nextWidth * nextHeight);
+  for (let y = 0; y < nextHeight; y += 1) {
+    for (let x = 0; x < nextWidth; x += 1) {
+      const sourceIndex = (y * 2) * width + x * 2;
+      data[y * nextWidth + x] = Math.round((source[sourceIndex]
+        + source[sourceIndex + 1]
+        + source[sourceIndex + width]
+        + source[sourceIndex + width + 1]) * 0.25);
+    }
+  }
+  return { data, width: nextWidth, height: nextHeight };
+}
+
+let reusableSurfaceLumaPyramid: SurfaceLumaPyramid | null = null;
+
+/** Creates a quarter/half/full grayscale pyramid for sub-pixel surface tracking. */
+export function createSurfaceLumaPyramid(frame: ImageData): SurfaceLumaPyramid {
+  const halfWidth = Math.max(1, Math.floor(frame.width / 2));
+  const halfHeight = Math.max(1, Math.floor(frame.height / 2));
+  const quarterWidth = Math.max(1, Math.floor(halfWidth / 2));
+  const quarterHeight = Math.max(1, Math.floor(halfHeight / 2));
+  const existing = reusableSurfaceLumaPyramid;
+  if (!existing || existing.levels[0]?.width !== frame.width || existing.levels[0]?.height !== frame.height) {
+    reusableSurfaceLumaPyramid = {
+      levels: [
+        { data: new Uint8Array(frame.width * frame.height), width: frame.width, height: frame.height, scale: 1 },
+        { data: new Uint8Array(halfWidth * halfHeight), width: halfWidth, height: halfHeight, scale: 2 },
+        { data: new Uint8Array(quarterWidth * quarterHeight), width: quarterWidth, height: quarterHeight, scale: 4 },
+      ],
+    };
+  }
+  const pyramid = reusableSurfaceLumaPyramid!;
+  const full = pyramid.levels[0]!;
+  for (let pixel = 0, source = 0; pixel < full.data.length; pixel += 1, source += 4) {
+    full.data[pixel] = (frame.data[source] * 77 + frame.data[source + 1] * 150 + frame.data[source + 2] * 29) >> 8;
+  }
+  const half = pyramid.levels[1]!;
+  downsampleLuma(full.data, full.width, full.height, half.data);
+  const quarter = pyramid.levels[2]!;
+  downsampleLuma(half.data, half.width, half.height, quarter.data);
+  return pyramid;
+}
+
+function sampleLumaBilinear(level: SurfaceLumaPyramid['levels'][number], x: number, y: number): number {
+  const px = Math.max(0, Math.min(level.width - 1, x));
+  const py = Math.max(0, Math.min(level.height - 1, y));
+  const x0 = Math.floor(px);
+  const y0 = Math.floor(py);
+  const x1 = Math.min(level.width - 1, x0 + 1);
+  const y1 = Math.min(level.height - 1, y0 + 1);
+  const dx = px - x0;
+  const dy = py - y0;
+  const top = level.data[y0 * level.width + x0] * (1 - dx) + level.data[y0 * level.width + x1] * dx;
+  const bottom = level.data[y1 * level.width + x0] * (1 - dx) + level.data[y1 * level.width + x1] * dx;
+  return top * (1 - dy) + bottom * dy;
+}
+
+function captureSurfacePatch(level: SurfaceLumaPyramid['levels'][number], x: number, y: number): number[] {
+  const patch = new Array<number>(SURFACE_PATCH_SIZE * SURFACE_PATCH_SIZE);
+  for (let py = -SURFACE_PATCH_RADIUS; py <= SURFACE_PATCH_RADIUS; py += 1) {
+    for (let px = -SURFACE_PATCH_RADIUS; px <= SURFACE_PATCH_RADIUS; px += 1) {
+      patch[(py + SURFACE_PATCH_RADIUS) * SURFACE_PATCH_SIZE + px + SURFACE_PATCH_RADIUS]
+        = Math.round(sampleLumaBilinear(level, x + px, y + py));
+    }
+  }
+  return patch;
+}
+
+function getOpticalSurfaceSpan(id: VfxId): { x: number; y: number } {
+  if (id === 'greenVeins') return { x: 96, y: 110 };
+  if (id === 'faceWound') return { x: 44, y: 44 };
+  if (id === 'bulletHole') return { x: 44, y: 44 };
+  if (id === 'squibHit' || id === 'arterialPump') return { x: 72, y: 64 };
+  if (id === 'bodyElectricity') return { x: 84, y: 94 };
+  return { x: 68, y: 60 };
+}
+
+/** Captures a 3x3 grid of image features from the exact frame at the placement click. */
+export function createOpticalSurfaceAnchor(frame: ImageData, x: number, y: number, id: VfxId): OpticalSurfaceAnchor | null {
+  if (frame.width < SURFACE_PATCH_SIZE || frame.height < SURFACE_PATCH_SIZE) return null;
+  const pyramid = createSurfaceLumaPyramid(frame);
+  const span = getOpticalSurfaceSpan(id);
+  const centerX = Math.max(0, Math.min(frame.width - 1, x));
+  const centerY = Math.max(0, Math.min(frame.height - 1, y));
+  const features: OpticalSurfaceFeature[] = [];
+  for (const gridY of [-1, 0, 1]) {
+    for (const gridX of [-1, 0, 1]) {
+      const featureX = Math.max(0, Math.min(frame.width - 1, centerX + gridX * span.x * 0.5));
+      const featureY = Math.max(0, Math.min(frame.height - 1, centerY + gridY * span.y * 0.5));
+      features.push({
+        x: featureX,
+        y: featureY,
+        templates: pyramid.levels.map((level) => captureSurfacePatch(level, featureX / level.scale, featureY / level.scale)),
+      });
+    }
+  }
+  return { centerX, centerY, spanX: span.x, spanY: span.y, features };
+}
+
+export function createInitialOpticalSurfaceState(anchor: OpticalSurfaceAnchor, videoTime: number): OpticalSurfaceTrackerState {
+  return {
+    points: anchor.features.map(({ x, y }) => ({ x, y })),
+    target: { x: anchor.centerX, y: anchor.centerY, rotation: 0, scale: 1, confidence: 1, affine: [1, 0, 0, 1] },
+    lastVideoTime: videoTime,
+    misses: 0,
+  };
+}
+
+function trackSurfacePointLK(
+  pyramid: SurfaceLumaPyramid,
+  feature: OpticalSurfaceFeature,
+  previousPoint: { x: number; y: number },
+): { x: number; y: number } {
+  let estimateX = previousPoint.x / 4;
+  let estimateY = previousPoint.y / 4;
+  for (let levelIndex = pyramid.levels.length - 1; levelIndex >= 0; levelIndex -= 1) {
+    const level = pyramid.levels[levelIndex];
+    if (!level) continue;
+    const template = feature.templates[levelIndex];
+    if (!template || template.length !== SURFACE_PATCH_SIZE * SURFACE_PATCH_SIZE) continue;
+    if (levelIndex !== pyramid.levels.length - 1) {
+      estimateX *= 2;
+      estimateY *= 2;
+    }
+    for (let iteration = 0; iteration < 5; iteration += 1) {
+      let hxx = 0;
+      let hxy = 0;
+      let hyy = 0;
+      let bx = 0;
+      let by = 0;
+      for (let py = -SURFACE_PATCH_RADIUS; py <= SURFACE_PATCH_RADIUS; py += 1) {
+        for (let px = -SURFACE_PATCH_RADIUS; px <= SURFACE_PATCH_RADIUS; px += 1) {
+          const currentX = estimateX + px;
+          const currentY = estimateY + py;
+          const current = sampleLumaBilinear(level, currentX, currentY);
+          const gx = (sampleLumaBilinear(level, currentX + 1, currentY) - sampleLumaBilinear(level, currentX - 1, currentY)) * 0.5;
+          const gy = (sampleLumaBilinear(level, currentX, currentY + 1) - sampleLumaBilinear(level, currentX, currentY - 1)) * 0.5;
+          const templateIndex = (py + SURFACE_PATCH_RADIUS) * SURFACE_PATCH_SIZE + px + SURFACE_PATCH_RADIUS;
+          const residual = template[templateIndex] - current;
+          hxx += gx * gx;
+          hxy += gx * gy;
+          hyy += gy * gy;
+          bx += gx * residual;
+          by += gy * residual;
+        }
+      }
+      const determinant = hxx * hyy - hxy * hxy;
+      if (determinant < 0.0001) break;
+      const deltaX = Math.max(-2.5, Math.min(2.5, (hyy * bx - hxy * by) / determinant));
+      const deltaY = Math.max(-2.5, Math.min(2.5, (hxx * by - hxy * bx) / determinant));
+      estimateX += deltaX;
+      estimateY += deltaY;
+      if (deltaX * deltaX + deltaY * deltaY < 0.0025) break;
+    }
+  }
+  return { x: estimateX, y: estimateY };
+}
+
+function scoreSurfaceNcc(
+  level: SurfaceLumaPyramid['levels'][number],
+  template: number[],
+  centerX: number,
+  centerY: number,
+): number {
+  let templateSum = 0;
+  let sampleSum = 0;
+  let templateSquares = 0;
+  let sampleSquares = 0;
+  let cross = 0;
+  for (let index = 0; index < template.length; index += 1) {
+    const px = index % SURFACE_PATCH_SIZE - SURFACE_PATCH_RADIUS;
+    const py = Math.floor(index / SURFACE_PATCH_SIZE) - SURFACE_PATCH_RADIUS;
+    const reference = template[index] ?? 0;
+    const sample = sampleLumaBilinear(level, centerX + px, centerY + py);
+    templateSum += reference;
+    sampleSum += sample;
+    templateSquares += reference * reference;
+    sampleSquares += sample * sample;
+    cross += reference * sample;
+  }
+  const count = template.length;
+  const covariance = cross - templateSum * sampleSum / count;
+  const templateVariance = templateSquares - templateSum * templateSum / count;
+  const sampleVariance = sampleSquares - sampleSum * sampleSum / count;
+  const denominator = Math.sqrt(Math.max(0, templateVariance * sampleVariance));
+  return denominator > 0.001 ? covariance / denominator : -1;
+}
+
+function refineSurfacePeakSubpixel(
+  level: SurfaceLumaPyramid['levels'][number],
+  template: number[],
+  x: number,
+  y: number,
+  centerScore: number,
+): { x: number; y: number } {
+  const step = 0.5;
+  const left = scoreSurfaceNcc(level, template, x - step, y);
+  const right = scoreSurfaceNcc(level, template, x + step, y);
+  const top = scoreSurfaceNcc(level, template, x, y - step);
+  const bottom = scoreSurfaceNcc(level, template, x, y + step);
+  const xDenominator = left - 2 * centerScore + right;
+  const yDenominator = top - 2 * centerScore + bottom;
+  const offsetX = Math.abs(xDenominator) > 1e-5 ? step * 0.5 * (left - right) / xDenominator : 0;
+  const offsetY = Math.abs(yDenominator) > 1e-5 ? step * 0.5 * (top - bottom) / yDenominator : 0;
+  return {
+    x: x + Math.max(-step * 0.5, Math.min(step * 0.5, offsetX)),
+    y: y + Math.max(-step * 0.5, Math.min(step * 0.5, offsetY)),
+  };
+}
+
+function refineSurfacePointNcc(
+  pyramid: SurfaceLumaPyramid,
+  feature: OpticalSurfaceFeature,
+  estimate: { x: number; y: number },
+): { x: number; y: number; confidence: number } {
+  const full = pyramid.levels[0];
+  const template = feature.templates[0];
+  if (!full || !template) return { ...estimate, confidence: -1 };
+  let bestX = estimate.x;
+  let bestY = estimate.y;
+  let best = -1;
+  for (let offsetY = -1.5; offsetY <= 1.501; offsetY += 0.5) {
+    for (let offsetX = -1.5; offsetX <= 1.501; offsetX += 0.5) {
+      const candidateX = estimate.x + offsetX;
+      const candidateY = estimate.y + offsetY;
+      const score = scoreSurfaceNcc(full, template, candidateX, candidateY);
+      if (score > best) {
+        best = score;
+        bestX = candidateX;
+        bestY = candidateY;
+      }
+    }
+  }
+  const peak = refineSurfacePeakSubpixel(full, template, bestX, bestY, best);
+  return { ...peak, confidence: best };
+}
+
+function recoverSurfacePointNcc(
+  pyramid: SurfaceLumaPyramid,
+  feature: OpticalSurfaceFeature,
+  around: { x: number; y: number },
+): { x: number; y: number; confidence: number } {
+  const coarse = pyramid.levels[2];
+  const coarseTemplate = feature.templates[2];
+  const full = pyramid.levels[0];
+  const fullTemplate = feature.templates[0];
+  if (!coarse || !coarseTemplate || !full || !fullTemplate) return { ...around, confidence: -1 };
+  const centerX = around.x / coarse.scale;
+  const centerY = around.y / coarse.scale;
+  let coarseX = centerX;
+  let coarseY = centerY;
+  let coarseBest = -1;
+  for (let y = -16; y <= 16; y += 1) {
+    for (let x = -16; x <= 16; x += 1) {
+      const candidateX = centerX + x;
+      const candidateY = centerY + y;
+      const score = scoreSurfaceNcc(coarse, coarseTemplate, candidateX, candidateY);
+      if (score > coarseBest) {
+        coarseBest = score;
+        coarseX = candidateX;
+        coarseY = candidateY;
+      }
+    }
+  }
+  const fullX = coarseX * coarse.scale;
+  const fullY = coarseY * coarse.scale;
+  let bestX = fullX;
+  let bestY = fullY;
+  let best = -1;
+  for (let y = -6; y <= 6; y += 0.5) {
+    for (let x = -6; x <= 6; x += 0.5) {
+      const candidateX = fullX + x;
+      const candidateY = fullY + y;
+      const score = scoreSurfaceNcc(full, fullTemplate, candidateX, candidateY);
+      if (score > best) {
+        best = score;
+        bestX = candidateX;
+        bestY = candidateY;
+      }
+    }
+  }
+  const peak = refineSurfacePeakSubpixel(full, fullTemplate, bestX, bestY, best);
+  return { ...peak, confidence: best };
+}
+
+function solveNormalEquations(rows: Array<{ values: number[]; result: number; weight: number }>, parameterCount: number): number[] | null {
+  const matrix = Array.from({ length: parameterCount }, () => new Array<number>(parameterCount + 1).fill(0));
+  for (const row of rows) {
+    for (let left = 0; left < parameterCount; left += 1) {
+      const leftValue = row.values[left] ?? 0;
+      matrix[left]![parameterCount] += leftValue * row.result * row.weight;
+      for (let right = 0; right < parameterCount; right += 1) {
+        matrix[left]![right] += leftValue * (row.values[right] ?? 0) * row.weight;
+      }
+    }
+  }
+  for (let column = 0; column < parameterCount; column += 1) {
+    let pivot = column;
+    for (let row = column + 1; row < parameterCount; row += 1) {
+      if (Math.abs(matrix[row]![column]) > Math.abs(matrix[pivot]![column])) pivot = row;
+    }
+    if (Math.abs(matrix[pivot]![column]) < 1e-8) return null;
+    [matrix[pivot], matrix[column]] = [matrix[column]!, matrix[pivot]!];
+    const divisor = matrix[column]![column];
+    for (let index = column; index <= parameterCount; index += 1) matrix[column]![index] /= divisor;
+    for (let row = 0; row < parameterCount; row += 1) {
+      if (row === column) continue;
+      const factor = matrix[row]![column];
+      for (let index = column; index <= parameterCount; index += 1) matrix[row]![index] -= factor * matrix[column]![index];
+    }
+  }
+  return matrix.map((row) => row[parameterCount] ?? 0);
+}
+
+function fitOpticalSurfaceTransform(
+  anchor: OpticalSurfaceAnchor,
+  matches: Array<{ x: number; y: number; point: { x: number; y: number }; confidence: number }>,
+): { x: number; y: number; affine: [number, number, number, number]; confidence: number } | null {
+  if (matches.length < 4) return null;
+  const rows: Array<{ values: number[]; result: number; weight: number }> = [];
+  for (const match of matches) {
+    const x = match.x - anchor.centerX;
+    const y = match.y - anchor.centerY;
+    const u = match.point.x - anchor.centerX;
+    const v = match.point.y - anchor.centerY;
+    const weight = Math.max(0.05, match.confidence * match.confidence);
+    rows.push({ values: [x, y, 1, 0, 0, 0, -u * x, -u * y], result: u, weight });
+    rows.push({ values: [0, 0, 0, x, y, 1, -v * x, -v * y], result: v, weight });
+  }
+  const homography = solveNormalEquations(rows, 8);
+  if (homography) {
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = homography;
+    const a = h0 - h2 * h6;
+    const c = h1 - h2 * h7;
+    const b = h3 - h5 * h6;
+    const d = h4 - h5 * h7;
+    const determinant = a * d - b * c;
+    if ([a, b, c, d, h2, h5].every(Number.isFinite) && Math.abs(determinant) > 0.015 && Math.abs(determinant) < 16) {
+      return {
+        x: anchor.centerX + h2,
+        y: anchor.centerY + h5,
+        affine: [a, b, c, d],
+        confidence: matches.reduce((sum, match) => sum + match.confidence, 0) / matches.length,
+      };
+    }
+  }
+
+  const affineRows: Array<{ values: number[]; result: number; weight: number }> = [];
+  for (const match of matches) {
+    const x = match.x - anchor.centerX;
+    const y = match.y - anchor.centerY;
+    const u = match.point.x - anchor.centerX;
+    const v = match.point.y - anchor.centerY;
+    const weight = Math.max(0.05, match.confidence * match.confidence);
+    affineRows.push({ values: [x, y, 1, 0, 0, 0], result: u, weight });
+    affineRows.push({ values: [0, 0, 0, x, y, 1], result: v, weight });
+  }
+  const affine = solveNormalEquations(affineRows, 6);
+  if (!affine) return null;
+  const [a, c, tx, b, d, ty] = affine;
+  const determinant = a * d - b * c;
+  if (![a, b, c, d, tx, ty].every(Number.isFinite) || Math.abs(determinant) < 0.015 || Math.abs(determinant) > 16) return null;
+  return {
+    x: anchor.centerX + tx,
+    y: anchor.centerY + ty,
+    affine: [a, b, c, d],
+    confidence: matches.reduce((sum, match) => sum + match.confidence, 0) / matches.length,
+  };
+}
+
+/** Tracks all nine points with pyramidal Lucas–Kanade, then refines and fits a local perspective surface. */
+export function trackOpticalSurface(
+  pyramid: SurfaceLumaPyramid,
+  anchor: OpticalSurfaceAnchor,
+  previous: OpticalSurfaceTrackerState,
+  videoTime: number,
+): OpticalSurfaceTrackerState {
+  if (Math.abs(videoTime - previous.lastVideoTime) < 0.0001 || anchor.features.length !== 9) return previous;
+  const points = previous.points.slice();
+  const matches: Array<{ x: number; y: number; point: { x: number; y: number }; confidence: number }> = [];
+  for (let index = 0; index < anchor.features.length; index += 1) {
+    const feature = anchor.features[index];
+    const previousPoint = previous.points[index];
+    if (!feature || !previousPoint) continue;
+    const lk = trackSurfacePointLK(pyramid, feature, previousPoint);
+    let refined = refineSurfacePointNcc(pyramid, feature, lk);
+    if (refined.confidence < 0.32) {
+      const recovered = recoverSurfacePointNcc(pyramid, feature, previousPoint);
+      if (recovered.confidence > refined.confidence) refined = recovered;
+    }
+    if (refined.confidence < 0.32 || !Number.isFinite(refined.x) || !Number.isFinite(refined.y)) continue;
+    points[index] = { x: refined.x, y: refined.y };
+    matches.push({ x: feature.x, y: feature.y, point: points[index], confidence: refined.confidence });
+  }
+  const fitted = fitOpticalSurfaceTransform(anchor, matches);
+  if (!fitted) {
+    return { ...previous, points, lastVideoTime: videoTime, misses: previous.misses + 1 };
+  }
+  const [a, b, c, d] = fitted.affine;
+  const determinant = a * d - b * c;
+  const target: VfxSurfaceTarget = {
+    x: fitted.x,
+    y: fitted.y,
+    rotation: Math.atan2(b - c, a + d),
+    scale: Math.sqrt(Math.abs(determinant)),
+    confidence: fitted.confidence,
+    affine: fitted.affine,
+  };
+  return { points, target, lastVideoTime: videoTime, misses: 0 };
 }
 
 /** Samples the 24 × 24 grayscale template centered on the user's click. */
@@ -3689,14 +4155,11 @@ function drawFaceWound(
   ctx: CanvasRenderingContext2D,
   point: { x: number; y: number },
   faceWidth: number,
-  elapsed: number,
   id: number,
 ): void {
   const radius = Math.max(3, Math.min(11, faceWidth * 0.035));
-  const throb = 0.92 + Math.sin(elapsed * 3 + id) * 0.08;
   ctx.save();
   ctx.translate(point.x, point.y);
-  ctx.scale(throb, 1 / throb);
 
   const bruising = ctx.createRadialGradient(0, 0, radius * 0.35, 0, 0, radius * 2.7);
   bruising.addColorStop(0, 'rgba(8, 3, 6, 0.98)');
@@ -3722,7 +4185,7 @@ function drawFaceWound(
 
   for (let drip = 0; drip < 3; drip += 1) {
     const offset = (drip - 1) * radius * 0.38;
-    const length = radius * (1.5 + (Math.sin(elapsed * 1.7 + id + drip * 2.1) + 1) * 0.75);
+    const length = radius * (1.7 + rnd(id * 31 + drip * 17 + 810) * 1.15);
     ctx.strokeStyle = `rgba(128, 8, 28, ${0.78 - drip * 0.12})`;
     ctx.lineWidth = Math.max(1, radius * (0.14 - drip * 0.025));
     ctx.beginPath();
@@ -3786,10 +4249,12 @@ function drawFaceVfx(
     return;
   }
 
-  const point = facePoint(landmarks, target.landmarkIndex, width, height);
+  const point = target.landmarkIndex < 0
+    ? { x: mark.x, y: mark.y }
+    : facePoint(landmarks, target.landmarkIndex, width, height);
   if (!point) return;
   const faceWidth = (Math.max(...landmarks.map((item) => item.x)) - Math.min(...landmarks.map((item) => item.x))) * width;
-  drawFaceWound(ctx, point, faceWidth, elapsed, mark.id);
+  drawFaceWound(ctx, point, faceWidth, mark.id);
 }
 
 function drawEnergyBlade(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
@@ -4180,6 +4645,7 @@ export interface VfxFrame {
   marks: VfxMark[];
   faceTargets?: ReadonlyMap<number, FaceVfxTarget>;
   bodyTargets?: ReadonlyMap<number, BodyVfxTarget>;
+  surfaceTargets?: ReadonlyMap<number, VfxSurfaceTarget>;
   videoTime: number;
   pendingTelekinesis?: VfxTelekinesisSource | null;
   selectedMarkId?: number | null;
@@ -4193,6 +4659,18 @@ export interface VfxFrame {
 }
 
 let realisticBlendCanvas: HTMLCanvasElement | null = null;
+interface SurfaceShaderScratch {
+  width: number;
+  height: number;
+  effectCanvas: HTMLCanvasElement;
+  highlightCanvas: HTMLCanvasElement;
+  effectContext: CanvasRenderingContext2D;
+  highlightContext: CanvasRenderingContext2D;
+  effectImage: ImageData;
+  highlightImage: ImageData;
+}
+const surfaceShaderScratchPool = new Map<string, SurfaceShaderScratch>();
+const SURFACE_SHADER_SCRATCH_LIMIT = 12;
 const staticDecalCache = new Map<string, HTMLCanvasElement>();
 const STATIC_DECAL_CACHE_LIMIT = 160;
 
@@ -4377,6 +4855,121 @@ function sampleSurfaceLighting(ctx: CanvasRenderingContext2D, x: number, y: numb
   }
 }
 
+function getSurfaceShaderScratch(width: number, height: number) {
+  const key = `${width}x${height}`;
+  let scratch = surfaceShaderScratchPool.get(key);
+  if (!scratch) {
+    const effectCanvas = document.createElement('canvas');
+    const highlightCanvas = document.createElement('canvas');
+    effectCanvas.width = highlightCanvas.width = width;
+    effectCanvas.height = highlightCanvas.height = height;
+    const effectContext = effectCanvas.getContext('2d', { willReadFrequently: true });
+    const highlightContext = highlightCanvas.getContext('2d', { willReadFrequently: true });
+    if (!effectContext || !highlightContext) return null;
+    scratch = {
+      width,
+      height,
+      effectCanvas,
+      highlightCanvas,
+      effectContext,
+      highlightContext,
+      effectImage: effectContext.createImageData(width, height),
+      highlightImage: highlightContext.createImageData(width, height),
+    };
+    surfaceShaderScratchPool.set(key, scratch);
+    while (surfaceShaderScratchPool.size > SURFACE_SHADER_SCRATCH_LIMIT) {
+      const oldestKey = surfaceShaderScratchPool.keys().next().value;
+      if (oldestKey === undefined) break;
+      surfaceShaderScratchPool.delete(oldestKey);
+    }
+  } else {
+    surfaceShaderScratchPool.delete(key);
+    surfaceShaderScratchPool.set(key, scratch);
+  }
+  scratch.effectImage.data.fill(0);
+  scratch.highlightImage.data.fill(0);
+  return scratch;
+}
+
+function makeSurfaceDisplacementImages(
+  base: ImageData,
+  decal: ImageData,
+  mark: VfxMark,
+  cropX: number,
+  cropY: number,
+): ReturnType<typeof getSurfaceShaderScratch> {
+  const width = base.width;
+  const height = base.height;
+  const scratch = getSurfaceShaderScratch(width, height);
+  if (!scratch) return null;
+  const basePixels = base.data;
+  const decalPixels = decal.data;
+  const effectPixels = scratch.effectImage.data;
+  const highlightPixels = scratch.highlightImage.data;
+  const sampleBaseLuma = (x: number, y: number): number => {
+    const px = Math.max(0, Math.min(width - 1, x));
+    const py = Math.max(0, Math.min(height - 1, y));
+    const offset = (py * width + px) * 4;
+    return ((basePixels[offset] ?? 0) * 77 + (basePixels[offset + 1] ?? 0) * 150 + (basePixels[offset + 2] ?? 0) * 29) / 256;
+  };
+  const sampleDecal = (x: number, y: number, channel: number): number => {
+    const px = Math.max(0, Math.min(width - 1, x));
+    const py = Math.max(0, Math.min(height - 1, y));
+    const x0 = Math.floor(px);
+    const y0 = Math.floor(py);
+    const x1 = Math.min(width - 1, x0 + 1);
+    const y1 = Math.min(height - 1, y0 + 1);
+    const dx = px - x0;
+    const dy = py - y0;
+    const top = (decalPixels[(y0 * width + x0) * 4 + channel] ?? 0) * (1 - dx)
+      + (decalPixels[(y0 * width + x1) * 4 + channel] ?? 0) * dx;
+    const bottom = (decalPixels[(y1 * width + x0) * 4 + channel] ?? 0) * (1 - dx)
+      + (decalPixels[(y1 * width + x1) * 4 + channel] ?? 0) * dx;
+    return top * (1 - dy) + bottom * dy;
+  };
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const offset = (y * width + x) * 4;
+      const alpha = (decalPixels[offset + 3] ?? 0) / 255;
+      if (alpha <= 0.002) continue;
+      const gx = (sampleBaseLuma(x + 1, y - 1) + 2 * sampleBaseLuma(x + 1, y) + sampleBaseLuma(x + 1, y + 1)
+        - sampleBaseLuma(x - 1, y - 1) - 2 * sampleBaseLuma(x - 1, y) - sampleBaseLuma(x - 1, y + 1)) / 8;
+      const gy = (sampleBaseLuma(x - 1, y + 1) + 2 * sampleBaseLuma(x, y + 1) + sampleBaseLuma(x + 1, y + 1)
+        - sampleBaseLuma(x - 1, y - 1) - 2 * sampleBaseLuma(x, y - 1) - sampleBaseLuma(x + 1, y - 1)) / 8;
+      const displacementX = Math.max(-2.8, Math.min(2.8, -gy * 0.026));
+      const displacementY = Math.max(-2.8, Math.min(2.8, gx * 0.026));
+      const sourceX = x - displacementX;
+      const sourceY = y - displacementY;
+      let seed = Math.imul((cropX + x + mark.id * 73) | 0, 374761393) + Math.imul((cropY + y) | 0, 668265263);
+      seed = Math.imul(seed ^ (seed >>> 13), 1274126177);
+      const noise = ((seed ^ (seed >>> 16)) >>> 0) / 4294967295 - 0.5;
+      const luminance = sampleBaseLuma(x, y) / 255;
+      const gradient = Math.min(1, Math.hypot(gx, gy) / 96);
+      const ambientOcclusion = 1 - gradient * 0.16;
+      const wrinkle = 0.93 + noise * 0.1;
+      const shadowTone = 0.68 + luminance * 0.32;
+      const red = sampleDecal(sourceX, sourceY, 0);
+      const green = sampleDecal(sourceX, sourceY, 1);
+      const blue = sampleDecal(sourceX, sourceY, 2);
+      const shapedAlpha = Math.max(0, Math.min(1, alpha * ambientOcclusion * wrinkle));
+      effectPixels[offset] = Math.max(0, Math.min(255, red * (0.76 + shadowTone * 0.24) + luminance * 8));
+      effectPixels[offset + 1] = Math.max(0, Math.min(255, green * (0.62 + shadowTone * 0.3) + luminance * 2));
+      effectPixels[offset + 2] = Math.max(0, Math.min(255, blue * (0.7 + shadowTone * 0.3) + luminance * 4));
+      effectPixels[offset + 3] = Math.round(shapedAlpha * 255);
+
+      const specular = Math.max(0, luminance - 0.64) * 0.34 + Math.max(0, -gx * 0.003 - gy * 0.002) * 0.16 + Math.max(0, noise - 0.38) * 0.16;
+      const highlightAlpha = Math.max(0, Math.min(0.22, shapedAlpha * specular));
+      highlightPixels[offset] = 255;
+      highlightPixels[offset + 1] = Math.min(255, Math.round(222 + luminance * 30));
+      highlightPixels[offset + 2] = Math.min(255, Math.round(218 + luminance * 34));
+      highlightPixels[offset + 3] = Math.round(highlightAlpha * 255);
+    }
+  }
+  scratch.effectContext.putImageData(scratch.effectImage, 0, 0);
+  scratch.highlightContext.putImageData(scratch.highlightImage, 0, 0);
+  return scratch;
+}
+
 /** Composites blood, wounds, and bullet holes through the clicked frame's light and texture. */
 function drawRealisticSurfaceMark(
   ctx: CanvasRenderingContext2D,
@@ -4393,7 +4986,14 @@ function drawRealisticSurfaceMark(
   const transform = ctx.getTransform();
   const transformedCenter = new DOMPoint(mark.x, mark.y).matrixTransform(transform);
   const lighting = sampleSurfaceLighting(ctx, transformedCenter.x, transformedCenter.y);
-  if (mark.vfx === 'bulletHole' || (mark.vfx === 'blood' && elapsed >= 1.9 && !mark.bodyAnchor)) {
+  const impactBurst = mark.surfaceTrack && elapsed < 0.2
+    && (mark.vfx === 'blood' || mark.vfx === 'squibHit' || mark.vfx === 'arterialPump');
+  if (impactBurst) {
+    draw(ctx, lighting);
+    return;
+  }
+  if ((mark.vfx === 'bulletHole' && !mark.surfaceTrack)
+    || (mark.vfx === 'blood' && elapsed >= 1.9 && !mark.bodyAnchor && !mark.surfaceTrack)) {
     drawStaticDecal(ctx, width, height, mark, (target) => draw(target, lighting), lighting);
     return;
   }
@@ -4403,7 +5003,7 @@ function drawRealisticSurfaceMark(
     layer.width = width;
     layer.height = height;
   }
-  const layerCtx = layer.getContext('2d');
+  const layerCtx = layer.getContext('2d', { willReadFrequently: true });
   if (!layerCtx) {
     draw(ctx, lighting);
     return;
@@ -4442,7 +5042,9 @@ function drawRealisticSurfaceMark(
   layerCtx.restore();
 
   const transformScale = Math.max(Math.hypot(transform.a, transform.b), Math.hypot(transform.c, transform.d), 1);
-  const effectExtent = mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' ? 360 : mark.vfx === 'blood' ? 200 : 96;
+  const effectExtent = mark.surfaceTrack
+    ? mark.vfx === 'greenVeins' ? 112 : mark.vfx === 'bodyElectricity' ? 96 : mark.vfx === 'bulletHole' ? 38 : 78
+    : mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' ? 360 : mark.vfx === 'blood' ? 200 : 96;
   const extent = effectExtent * transformScale;
   const cropX = Math.max(0, Math.floor(transformedCenter.x - extent));
   const cropY = Math.max(0, Math.floor(transformedCenter.y - extent));
@@ -4454,12 +5056,32 @@ function drawRealisticSurfaceMark(
 
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
+  let shader = null;
+  if (mark.surfaceTrack) {
+    try {
+      const basePixels = ctx.getImageData(cropX, cropY, cropWidth, cropHeight);
+      const decalPixels = layerCtx.getImageData(cropX, cropY, cropWidth, cropHeight);
+      shader = makeSurfaceDisplacementImages(basePixels, decalPixels, mark, cropX, cropY);
+    } catch {
+      shader = null;
+    }
+  }
+  const blendedCanvas = shader?.effectCanvas ?? layer;
+  const blendedX = shader ? 0 : cropX;
+  const blendedY = shader ? 0 : cropY;
+  const blendedWidth = shader ? cropWidth : cropWidth;
+  const blendedHeight = shader ? cropHeight : cropHeight;
   ctx.globalCompositeOperation = 'multiply';
   ctx.globalAlpha = lighting ? 0.64 + (1 - lighting.luminance) * 0.2 : 0.78;
-  ctx.drawImage(layer, cropX, cropY, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
+  ctx.drawImage(blendedCanvas, blendedX, blendedY, blendedWidth, blendedHeight, cropX, cropY, cropWidth, cropHeight);
   ctx.globalCompositeOperation = 'overlay';
   ctx.globalAlpha = lighting ? 0.1 + lighting.highlight * 0.34 : 0.16;
-  ctx.drawImage(layer, cropX, cropY, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
+  ctx.drawImage(blendedCanvas, blendedX, blendedY, blendedWidth, blendedHeight, cropX, cropY, cropWidth, cropHeight);
+  if (shader) {
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = 0.92;
+    ctx.drawImage(shader.highlightCanvas, 0, 0, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
+  }
   if (lighting && lighting.highlight > 0.08) {
     ctx.globalCompositeOperation = 'screen';
     ctx.globalAlpha = Math.min(0.16, lighting.highlight * 0.2);
@@ -4649,16 +5271,15 @@ function drawMuzzleRelighting(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
+  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
   // The trajectories are derived from the playhead time and allocate no particle objects.
   // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
   let bloodParticleBudget = 120;
   let squibParticleBudget = 72;
   for (const sourceMark of marks) {
-    const bodyTarget = bodyTargets?.get(sourceMark.id);
-    const m = bodyTarget
-      ? { ...sourceMark, x: bodyTarget.x, y: bodyTarget.y }
-      : sourceMark;
+    const surfaceTarget = surfaceTargets?.get(sourceMark.id);
+    const bodyTarget = surfaceTarget ? undefined : bodyTargets?.get(sourceMark.id);
+    const m = sourceMark;
     const rawElapsed = videoTime - m.time;
     if (rawElapsed < 0) continue;
     if (m.vfx === 'title') {
@@ -4677,7 +5298,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
       ? Math.min(nominalDuration * 0.999, rawElapsed / Math.max(0.2, duration) * nominalDuration)
       : rawElapsed;
     ctx.save();
-    applyVfxTransform(ctx, m, bodyTarget);
+    applyVfxTransform(ctx, m, surfaceTarget ?? bodyTarget);
     const realisticBlend = m.realisticBlend ?? frame.automaticEffectIntegration ?? true;
     switch (m.vfx) {
       case 'muzzle':
@@ -4713,7 +5334,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         drawTelekinesis(ctx, m, e);
         break;
       case 'blood': {
-        const drawBlood = (target: CanvasRenderingContext2D) => m.bodyAnchor
+        const drawBlood = (target: CanvasRenderingContext2D) => (m.surfaceTrack || m.bodyAnchor)
           ? drawWeldedBodyBlood(target, m, e, bloodParticleBudget)
           : drawCinematicBlood(target, m, e, bloodParticleBudget);
         if (realisticBlend) {
@@ -4759,7 +5380,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         if (realisticBlend) {
           drawRealisticSurfaceMark(ctx, width, height, m, (target) => {
             squibParticleBudget -= drawSquibHit(target, m, e, Math.min(24, squibParticleBudget));
-          });
+          }, e);
         } else {
           squibParticleBudget -= drawSquibHit(ctx, m, e, Math.min(24, squibParticleBudget));
         }
@@ -4767,12 +5388,12 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'zombieEyes':
       case 'greenVeins':
       case 'faceWound': {
-        const target = faceTargets?.get(m.id) ?? {
+        const target = (!surfaceTarget ? faceTargets?.get(m.id) : undefined) ?? {
           landmarks: createApproximateFaceLandmarks(m, width, height),
-          landmarkIndex: m.faceAnchor?.landmarkIndex ?? 205,
+          landmarkIndex: m.vfx === 'faceWound' && surfaceTarget ? -1 : m.faceAnchor?.landmarkIndex ?? 205,
         };
         ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
-        if (m.vfx === 'faceWound' && realisticBlend) {
+        if ((m.vfx === 'faceWound' || m.vfx === 'greenVeins') && realisticBlend) {
           drawRealisticSurfaceMark(ctx, width, height, m, (surfaceCtx) => drawFaceVfx(surfaceCtx, m, e, width, height, target));
         } else {
           drawFaceVfx(ctx, m, e, width, height, target);
@@ -4844,15 +5465,17 @@ export function drawVfxMarks(frame: VfxFrame): void {
       if (selected.vfx === 'title' && selectionTransform) {
         ctx.transform(selectionTransform.a, selectionTransform.b, selectionTransform.c, selectionTransform.d, selectionTransform.e, selectionTransform.f);
       }
-      const selectedBodyTarget = bodyTargets?.get(selected.id);
-      const selectionMark = selectedBodyTarget
+      const selectedSurfaceTarget = surfaceTargets?.get(selected.id);
+      const selectedBodyTarget = selectedSurfaceTarget ? undefined : bodyTargets?.get(selected.id);
+      const selectedTarget = selectedSurfaceTarget ?? selectedBodyTarget;
+      const selectionMark = selectedTarget
         ? {
             ...selected,
-            x: selectedBodyTarget.x,
-            y: selectedBodyTarget.y,
+            x: selectedTarget.x,
+            y: selectedTarget.y,
           }
         : selected;
-      const geometry = getVfxSelectionGeometry(selectionMark, width, height, faceTargets?.get(selected.id), selectedBodyTarget);
+      const geometry = getVfxSelectionGeometry(selectionMark, width, height, faceTargets?.get(selected.id), selectedTarget);
       const handleSize = Math.max(12, Math.min(width, height) * 0.025);
       ctx.strokeStyle = '#67e8f9';
       ctx.fillStyle = '#ecfeff';
