@@ -1,11 +1,15 @@
 import { useMemo, useState } from 'react';
-import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search } from 'lucide-react';
+import { Sparkles, Film, Wand2, Swords, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Volume2, ChevronLeft, ChevronRight } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
 import { FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, vfxColor } from '../fx/vfx';
-import type { WeaponId } from '../fx/sound';
+import type { StudioAudioEngineId, StudioAudioPresetId, StudioAudioSettings, WeaponId } from '../fx/sound';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  autoEditStyle: 'action' | 'zombie' | 'scifi';
+  onAutoEditStyleChange: (style: 'action' | 'zombie' | 'scifi') => void;
   hasVideo: boolean;
   autoEditBusy: boolean;
   autoEditMessage: string;
@@ -26,6 +30,7 @@ interface EffectsPanelProps {
   chromaEdgeSmoothness: number;
   chromaEyedropperActive: boolean;
   chromaBackgroundName: string;
+  studioAudioSettings: StudioAudioSettings;
   onFilterChange: (id: FilterId) => void;
   onOverlayChange: (id: OverlayId) => void;
   onVfxChange: (id: VfxId | null) => void;
@@ -41,10 +46,12 @@ interface EffectsPanelProps {
   onChromaEyedropperClick: () => void;
   onChromaBackgroundSelect: (file: File) => void;
   onChromaBackgroundClear: () => void;
+  onStudioAudioEngineChange: (engine: StudioAudioEngineId, enabled: boolean) => void;
+  onStudioAudioPresetChange: (preset: StudioAudioPresetId) => void;
   onAutoEdit: () => void;
 }
 
-type TabId = 'auto' | 'vfx' | 'chroma';
+type TabId = 'auto' | 'vfx' | 'chroma' | 'audio';
 const HOLLYWOOD_LUT_IDS: FilterId[] = [
   'tealOrange', 'matrixGreen', 'neonNoir', 'madMaxDesert', 'horrorCold', 'vintage35',
   'cyberpunk', 'noir', 'kodak2383', 'bleachBypass', 'goldenHour', 'arcticThriller',
@@ -52,6 +59,10 @@ const HOLLYWOOD_LUT_IDS: FilterId[] = [
 
 export default function EffectsPanel({
   language,
+  collapsed,
+  onToggleCollapsed,
+  autoEditStyle,
+  onAutoEditStyleChange,
   hasVideo,
   autoEditBusy,
   autoEditMessage,
@@ -72,6 +83,7 @@ export default function EffectsPanel({
   chromaEdgeSmoothness,
   chromaEyedropperActive,
   chromaBackgroundName,
+  studioAudioSettings,
   onFilterChange,
   onOverlayChange,
   onVfxChange,
@@ -87,6 +99,8 @@ export default function EffectsPanel({
   onChromaEyedropperClick,
   onChromaBackgroundSelect,
   onChromaBackgroundClear,
+  onStudioAudioEngineChange,
+  onStudioAudioPresetChange,
   onAutoEdit,
 }: EffectsPanelProps) {
   const [tab, setTab] = useState<TabId>('auto');
@@ -102,6 +116,16 @@ export default function EffectsPanel({
     });
   }, [presetCategory, presetQuery]);
 
+  if (collapsed) {
+    return (
+      <aside className="flex h-10 w-full flex-shrink-0 items-center justify-center border-b border-night-700 bg-night-900/70 md:h-full md:w-12 md:border-b-0 md:border-r">
+        <button type="button" onClick={onToggleCollapsed} aria-expanded={false} aria-label={language === 'es' ? 'Expandir panel de efectos' : 'Expand effects panel'} title={language === 'es' ? 'Expandir efectos' : 'Expand effects'} className="flex h-8 w-8 items-center justify-center rounded-md text-gray-400 transition hover:bg-night-800 hover:text-white">
+          <ChevronRight className="h-4 w-4" />
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside className="flex max-h-52 w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 md:max-h-none md:h-full md:w-72 md:border-b-0 md:border-r">
       <div className="flex items-center gap-2 border-b border-night-700 px-4 py-3">
@@ -109,6 +133,9 @@ export default function EffectsPanel({
         <h2 className="font-display text-sm font-semibold uppercase tracking-widest text-gray-300">
           Efectos Automáticos
         </h2>
+        <button type="button" onClick={onToggleCollapsed} aria-expanded={true} aria-label={language === 'es' ? 'Contraer panel de efectos' : 'Collapse effects panel'} title={language === 'es' ? 'Contraer efectos' : 'Collapse effects'} className="ml-auto flex h-7 w-7 items-center justify-center rounded-md text-gray-500 transition hover:bg-night-800 hover:text-white">
+          <ChevronLeft className="h-4 w-4" />
+        </button>
       </div>
 
       {faceTrackingStatus !== 'idle' && (
@@ -178,21 +205,44 @@ export default function EffectsPanel({
         >
           <Pipette className="h-3.5 w-3.5" /> {language === 'es' ? 'Chroma' : 'Keying'}
         </button>
+        <button
+          onClick={() => setTab('audio')}
+          aria-pressed={tab === 'audio'}
+          className={`flex flex-1 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition ${
+            tab === 'audio'
+              ? 'bg-emerald-400/15 text-white'
+              : 'text-gray-400 hover:text-white'
+          }`}
+        >
+          <Volume2 className="h-3.5 w-3.5" /> Studio
+        </button>
       </div>
 
       <div className="flex-1 space-y-6 overflow-y-auto p-4">
         {tab === 'auto' && (
           <>
             <section className="rounded-lg border border-neon-violet/40 bg-gradient-to-br from-neon-purple/15 to-neon-blue/10 p-3">
-              <button
-                type="button"
-                onClick={onAutoEdit}
-                disabled={!hasVideo || autoEditBusy}
-                className="flex w-full items-center justify-center gap-2 rounded-md bg-gradient-to-r from-neon-purple to-neon-blue px-3 py-2.5 text-sm font-semibold text-white shadow-neon-sm transition enabled:hover:shadow-neon disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <Wand2 className={`h-4 w-4 ${autoEditBusy ? 'animate-pulse' : ''}`} />
-                {autoEditBusy ? 'Analizando video…' : 'Editor Automático'}
-              </button>
+              <div className="flex min-w-0 gap-2">
+                <button
+                  type="button"
+                  onClick={onAutoEdit}
+                  disabled={!hasVideo || autoEditBusy}
+                  className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-md bg-gradient-to-r from-neon-purple to-neon-blue px-2 py-2.5 text-sm font-semibold text-white shadow-neon-sm transition enabled:hover:shadow-neon disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <Wand2 className={`h-4 w-4 flex-shrink-0 ${autoEditBusy ? 'animate-pulse' : ''}`} />
+                  <span className="truncate">{autoEditBusy ? 'Analizando video…' : 'Editor Automático'}</span>
+                </button>
+                <select
+                  value={autoEditStyle}
+                  onChange={(event) => onAutoEditStyleChange(event.target.value as 'action' | 'zombie' | 'scifi')}
+                  aria-label={language === 'es' ? 'Estilo del Editor Automático' : 'Auto Editor style'}
+                  className="w-32 flex-shrink-0 rounded-md border border-night-600 bg-night-900 px-2 text-[10px] text-gray-200 outline-none focus:border-neon-violet"
+                >
+                  <option value="action">Tiroteo Acción</option>
+                  <option value="zombie">Ataque Zombie</option>
+                  <option value="scifi">Sci-Fi / Energía</option>
+                </select>
+              </div>
               <p className="mt-2 text-[11px] leading-relaxed text-gray-400">
                 Detecta picos de acción, disparos y rostros para sincronizar efectos automáticamente.
               </p>
@@ -390,6 +440,84 @@ export default function EffectsPanel({
                   {language === 'es' ? 'Quitar fondo' : 'Remove background'}
                 </button>
               )}
+            </div>
+          </section>
+        )}
+
+        {tab === 'audio' && (
+          <section className="space-y-3">
+            <div className="rounded-lg border border-emerald-400/25 bg-gradient-to-br from-emerald-400/10 to-neon-cyan/5 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-widest text-emerald-200">Studio Audio</h3>
+                <span className="rounded-full border border-emerald-300/20 bg-emerald-300/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-emerald-200">Live</span>
+              </div>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-gray-400">
+                {language === 'es' ? 'Procesamiento en tiempo real para reproducción y exportación.' : 'Real-time processing for playback and video exports.'}
+              </p>
+            </div>
+
+            <label className="block">
+              <span className="mb-1.5 block text-[10px] font-semibold uppercase tracking-widest text-gray-400">
+                {language === 'es' ? 'Preset de estudio' : 'Studio preset'}
+              </span>
+              <select
+                value={studioAudioSettings.preset}
+                onChange={(event) => onStudioAudioPresetChange(event.target.value as StudioAudioPresetId)}
+                className="w-full rounded-md border border-night-600 bg-night-800 px-3 py-2 text-xs text-white outline-none focus:border-emerald-300"
+                aria-label={language === 'es' ? 'Preset de audio de estudio' : 'Studio audio preset'}
+              >
+                <option value="cinema">Hollywood Cinema</option>
+                <option value="dialogue">{language === 'es' ? 'Diálogo al frente' : 'Dialogue Forward'}</option>
+                <option value="clean">{language === 'es' ? 'Limpieza natural' : 'Natural Cleanup'}</option>
+                {studioAudioSettings.preset === 'custom' && <option value="custom" disabled>{language === 'es' ? 'Personalizado' : 'Custom'}</option>}
+              </select>
+            </label>
+
+            <div className="space-y-2">
+              {([
+                {
+                  id: 'denoise',
+                  enabled: studioAudioSettings.denoise,
+                  title: 'Denoise & Noise Gate',
+                  detail: language === 'es' ? 'Limpieza de Ruido · filtro pasa-altos 85 Hz y puerta dinámica' : '85 Hz rumble cut with adaptive noise gate',
+                },
+                {
+                  id: 'voiceEq',
+                  enabled: studioAudioSettings.voiceEq,
+                  title: 'Cinema Voice EQ',
+                  detail: language === 'es' ? 'Voz de Película · cuerpo, claridad y brillo' : 'Warmth, presence, and air for dialogue',
+                },
+                {
+                  id: 'deEsserCompressor',
+                  enabled: studioAudioSettings.deEsserCompressor,
+                  title: 'De-Esser & Optical Compressor',
+                  detail: language === 'es' ? 'Control de sibilancia a 6.5 kHz y compresor óptico 4:1' : '6.5 kHz sibilance control and 4:1 vocal compression',
+                },
+                {
+                  id: 'masteringLimiter',
+                  enabled: studioAudioSettings.masteringLimiter,
+                  title: 'Cinema Mastering Limiter',
+                  detail: language === 'es' ? 'Limitador de Cine · −1 dBFS con saturación armónica' : '−1 dBFS ceiling with harmonic warmth',
+                },
+              ] as const).map((engine) => (
+                <div key={engine.id} className="flex items-center gap-3 rounded-lg border border-night-700 bg-night-800/60 px-3 py-2.5">
+                  <span className={`h-2 w-2 flex-shrink-0 rounded-full ${engine.enabled ? 'bg-emerald-300 shadow-[0_0_10px_rgba(110,231,183,0.75)]' : 'bg-gray-600'}`} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[11px] font-semibold leading-snug text-gray-100">{engine.title}</span>
+                    <span className="mt-0.5 block text-[9px] leading-relaxed text-gray-500">{engine.detail}</span>
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={engine.enabled}
+                    aria-label={engine.title}
+                    onClick={() => onStudioAudioEngineChange(engine.id, !engine.enabled)}
+                    className={`relative h-5 w-9 flex-shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 ${engine.enabled ? 'bg-emerald-400/70' : 'bg-night-600'}`}
+                  >
+                    <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${engine.enabled ? 'translate-x-4' : 'translate-x-0.5'}`} />
+                  </button>
+                </div>
+              ))}
             </div>
           </section>
         )}

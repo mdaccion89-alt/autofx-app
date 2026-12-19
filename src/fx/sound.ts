@@ -39,6 +39,324 @@ let audioContext: AudioContext | null = null;
 let recordingDestination: MediaStreamAudioDestinationNode | null = null;
 let masterAnalyser: AnalyserNode | null = null;
 
+export type StudioAudioPresetId = 'cinema' | 'dialogue' | 'clean' | 'custom';
+export type StudioAudioEngineId = 'denoise' | 'voiceEq' | 'deEsserCompressor' | 'masteringLimiter';
+
+export interface StudioAudioSettings {
+  preset: StudioAudioPresetId;
+  denoise: boolean;
+  voiceEq: boolean;
+  deEsserCompressor: boolean;
+  masteringLimiter: boolean;
+}
+
+export const DEFAULT_STUDIO_AUDIO_SETTINGS: StudioAudioSettings = {
+  preset: 'cinema',
+  denoise: true,
+  voiceEq: true,
+  deEsserCompressor: true,
+  masteringLimiter: true,
+};
+
+export const STUDIO_AUDIO_PRESETS: Record<Exclude<StudioAudioPresetId, 'custom'>, Omit<StudioAudioSettings, 'preset'>> = {
+  cinema: { denoise: true, voiceEq: true, deEsserCompressor: true, masteringLimiter: true },
+  dialogue: { denoise: true, voiceEq: true, deEsserCompressor: true, masteringLimiter: true },
+  clean: { denoise: true, voiceEq: false, deEsserCompressor: true, masteringLimiter: true },
+};
+
+interface StudioAudioGraph {
+  context: AudioContext;
+  input: GainNode;
+  rumble: BiquadFilterNode;
+  gateFallback: DynamicsCompressorNode;
+  gateFallbackGain: GainNode;
+  gateWorkletGain: GainNode;
+  gatePost: GainNode;
+  chest: BiquadFilterNode;
+  mud: BiquadFilterNode;
+  presence: BiquadFilterNode;
+  sheen: BiquadFilterNode;
+  deEssBypass: GainNode;
+  deEssLowpass: BiquadFilterNode;
+  deEssHighpass: BiquadFilterNode;
+  deEssLowGain: GainNode;
+  deEssHighGain: GainNode;
+  deEssCompressor: DynamicsCompressorNode;
+  deEssMix: GainNode;
+  vocalCompressor: DynamicsCompressorNode;
+  vocalMakeup: GainNode;
+  warmth: WaveShaperNode;
+  limiter: DynamicsCompressorNode;
+  analyser: AnalyserNode;
+  noiseGateWorklet: AudioWorkletNode | null;
+}
+
+let studioAudioGraph: StudioAudioGraph | null = null;
+let studioAudioSettings: StudioAudioSettings = { ...DEFAULT_STUDIO_AUDIO_SETTINGS };
+
+const NOISE_GATE_WORKLET_SOURCE = `
+class AutoFxNoiseGate extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.gain = 0;
+    this.open = false;
+  }
+  static get parameterDescriptors() {
+    return [
+      { name: 'thresholdDb', defaultValue: -54, minValue: -90, maxValue: -12, automationRate: 'k-rate' },
+      { name: 'enabled', defaultValue: 1, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
+    ];
+  }
+  process(inputs, outputs, parameters) {
+    const input = inputs[0];
+    const output = outputs[0];
+    if (!input || input.length === 0 || !output) return true;
+    let sum = 0;
+    let count = 0;
+    for (const channel of input) {
+      for (let i = 0; i < channel.length; i += 1) {
+        sum += channel[i] * channel[i];
+        count += 1;
+      }
+    }
+    const rms = Math.sqrt(sum / Math.max(1, count));
+    const thresholdDb = parameters.thresholdDb.length === 1 ? parameters.thresholdDb[0] : parameters.thresholdDb[0];
+    const enabled = parameters.enabled.length === 1 ? parameters.enabled[0] : parameters.enabled[0];
+    const threshold = Math.pow(10, thresholdDb / 20);
+    if (enabled < 0.5 || rms > threshold * 1.55) this.open = true;
+    else if (rms < threshold * 0.72) this.open = false;
+    const target = enabled < 0.5 || this.open ? 1 : 0.0015;
+    const timeConstant = target > this.gain ? 0.004 : 0.095;
+    const coefficient = Math.exp(-1 / (sampleRate * timeConstant));
+    for (let channelIndex = 0; channelIndex < output.length; channelIndex += 1) {
+      const source = input[Math.min(channelIndex, input.length - 1)];
+      const destination = output[channelIndex];
+      for (let i = 0; i < destination.length; i += 1) {
+        this.gain = target + coefficient * (this.gain - target);
+        destination[i] = (source?.[i] ?? 0) * this.gain;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('autofx-noise-gate', AutoFxNoiseGate);
+`;
+
+function setAudioParam(param: AudioParam, value: number, context: AudioContext, timeConstant = 0.025): void {
+  param.setTargetAtTime(value, context.currentTime, timeConstant);
+}
+
+function createWarmthCurve(enabled: boolean): Float32Array {
+  const curve = new Float32Array(4096);
+  const drive = enabled ? 1.45 : 1;
+  const ceiling = enabled ? Math.pow(10, -1 / 20) : 1;
+  const normalization = enabled ? Math.tanh(drive) : 1;
+  for (let i = 0; i < curve.length; i += 1) {
+    const x = (i * 2) / (curve.length - 1) - 1;
+    curve[i] = enabled ? ceiling * Math.tanh(drive * x) / normalization : x;
+  }
+  return curve;
+}
+
+function applyStudioAudioSettingsToGraph(graph: StudioAudioGraph): void {
+  const { context } = graph;
+  const denoise = studioAudioSettings.denoise;
+  const voiceEq = studioAudioSettings.voiceEq;
+  const voiceProcessing = studioAudioSettings.deEsserCompressor;
+  const mastering = studioAudioSettings.masteringLimiter;
+  const preset = studioAudioSettings.preset;
+  const dialogue = preset === 'dialogue';
+  const clean = preset === 'clean';
+
+  setAudioParam(graph.rumble.frequency, denoise ? 85 : 20, context);
+  setAudioParam(graph.gateFallback.threshold, denoise ? (clean ? -58 : -52) : 0, context);
+  setAudioParam(graph.gateFallback.ratio, denoise ? 3 : 1, context);
+  setAudioParam(graph.gateFallback.knee, 0, context);
+  setAudioParam(graph.gateFallback.attack, 0.006, context);
+  setAudioParam(graph.gateFallback.release, 0.12, context);
+  if (graph.noiseGateWorklet) {
+    const threshold = graph.noiseGateWorklet.parameters.get('thresholdDb');
+    const enabled = graph.noiseGateWorklet.parameters.get('enabled');
+    if (threshold) setAudioParam(threshold, clean ? -58 : dialogue ? -50 : -54, context);
+    if (enabled) setAudioParam(enabled, denoise ? 1 : 0, context);
+    setAudioParam(graph.gateFallbackGain.gain, 0, context);
+    setAudioParam(graph.gateWorkletGain.gain, 1, context);
+  } else {
+    setAudioParam(graph.gateFallbackGain.gain, 1, context);
+    setAudioParam(graph.gateWorkletGain.gain, 0, context);
+  }
+
+  setAudioParam(graph.chest.frequency, 140, context);
+  setAudioParam(graph.chest.gain, voiceEq ? (dialogue ? 2.5 : clean ? 0 : 2) : 0, context);
+  setAudioParam(graph.mud.frequency, 320, context);
+  setAudioParam(graph.mud.gain, voiceEq ? (dialogue ? -3.5 : clean ? 0 : -3) : 0, context);
+  setAudioParam(graph.presence.frequency, 4000, context);
+  setAudioParam(graph.presence.gain, voiceEq ? (dialogue ? 5.2 : clean ? 0 : 4) : 0, context);
+  setAudioParam(graph.sheen.frequency, 10000, context);
+  setAudioParam(graph.sheen.gain, voiceEq ? (dialogue ? 3 : clean ? 0 : 2.5) : 0, context);
+
+  setAudioParam(graph.deEssBypass.gain, voiceProcessing ? 0 : 1, context);
+  setAudioParam(graph.deEssLowGain.gain, voiceProcessing ? 1 : 0, context);
+  setAudioParam(graph.deEssHighGain.gain, voiceProcessing ? 1 : 0, context);
+  setAudioParam(graph.deEssLowpass.frequency, 6500, context);
+  setAudioParam(graph.deEssHighpass.frequency, 6500, context);
+  setAudioParam(graph.deEssCompressor.threshold, voiceProcessing ? (dialogue ? -31 : -29) : 0, context);
+  setAudioParam(graph.deEssCompressor.ratio, voiceProcessing ? 5.5 : 1, context);
+  setAudioParam(graph.deEssCompressor.knee, voiceProcessing ? 3 : 0, context);
+  setAudioParam(graph.deEssCompressor.attack, 0.002, context);
+  setAudioParam(graph.deEssCompressor.release, 0.085, context);
+  setAudioParam(graph.vocalCompressor.threshold, voiceProcessing ? (dialogue ? -25 : -23) : 0, context);
+  setAudioParam(graph.vocalCompressor.ratio, voiceProcessing ? 4 : 1, context);
+  setAudioParam(graph.vocalCompressor.knee, voiceProcessing ? 8 : 0, context);
+  setAudioParam(graph.vocalCompressor.attack, 0.005, context);
+  setAudioParam(graph.vocalCompressor.release, 0.15, context);
+  setAudioParam(graph.vocalMakeup.gain, voiceProcessing ? (dialogue ? 1.38 : clean ? 1.12 : 1.3) : 1, context);
+
+  setAudioParam(graph.limiter.threshold, mastering ? -1 : 0, context);
+  setAudioParam(graph.limiter.ratio, mastering ? 20 : 1, context);
+  setAudioParam(graph.limiter.knee, 0, context);
+  setAudioParam(graph.limiter.attack, 0.001, context);
+  setAudioParam(graph.limiter.release, 0.07, context);
+  graph.warmth.curve = createWarmthCurve(mastering);
+}
+
+function installNoiseGateWorklet(graph: StudioAudioGraph): void {
+  const { context } = graph;
+  if (!context.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
+  const source = new Blob([NOISE_GATE_WORKLET_SOURCE], { type: 'text/javascript' });
+  const moduleUrl = URL.createObjectURL(source);
+  void context.audioWorklet.addModule(moduleUrl).then(() => {
+    if (studioAudioGraph !== graph || context.state === 'closed') return;
+    const worklet = new AudioWorkletNode(context, 'autofx-noise-gate', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+      parameterData: {
+        thresholdDb: -54,
+        enabled: studioAudioSettings.denoise ? 1 : 0,
+      },
+    });
+    graph.rumble.disconnect(graph.gateFallback);
+    graph.rumble.connect(worklet);
+    worklet.connect(graph.gateWorkletGain);
+    graph.noiseGateWorklet = worklet;
+    applyStudioAudioSettingsToGraph(graph);
+  }).catch(() => {
+    // Keep the built-in compressor gate as a compatible fallback if AudioWorklet is unavailable.
+  }).finally(() => URL.revokeObjectURL(moduleUrl));
+}
+
+function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
+  const input = context.createGain();
+  const rumble = context.createBiquadFilter();
+  const gateFallback = context.createDynamicsCompressor();
+  const gateFallbackGain = context.createGain();
+  const gateWorkletGain = context.createGain();
+  const gatePost = context.createGain();
+  const chest = context.createBiquadFilter();
+  const mud = context.createBiquadFilter();
+  const presence = context.createBiquadFilter();
+  const sheen = context.createBiquadFilter();
+  const deEssBypass = context.createGain();
+  const deEssLowpass = context.createBiquadFilter();
+  const deEssHighpass = context.createBiquadFilter();
+  const deEssLowGain = context.createGain();
+  const deEssHighGain = context.createGain();
+  const deEssCompressor = context.createDynamicsCompressor();
+  const deEssMix = context.createGain();
+  const vocalCompressor = context.createDynamicsCompressor();
+  const vocalMakeup = context.createGain();
+  const warmth = context.createWaveShaper();
+  const limiter = context.createDynamicsCompressor();
+  const analyser = context.createAnalyser();
+
+  rumble.type = 'highpass';
+  rumble.Q.value = 0.707;
+  chest.type = 'peaking';
+  chest.Q.value = 0.85;
+  mud.type = 'peaking';
+  mud.Q.value = 1.1;
+  presence.type = 'peaking';
+  presence.Q.value = 0.9;
+  sheen.type = 'highshelf';
+  deEssLowpass.type = 'lowpass';
+  deEssLowpass.Q.value = 0.707;
+  deEssHighpass.type = 'highpass';
+  deEssHighpass.Q.value = 0.707;
+  warmth.oversample = '4x';
+  analyser.fftSize = 256;
+  analyser.smoothingTimeConstant = 0.72;
+
+  input.connect(rumble);
+  rumble.connect(gateFallback);
+  gateFallback.connect(gateFallbackGain);
+  gateFallbackGain.connect(gatePost);
+  gateWorkletGain.connect(gatePost);
+  gatePost.connect(chest);
+  chest.connect(mud);
+  mud.connect(presence);
+  presence.connect(sheen);
+  sheen.connect(deEssBypass);
+  deEssBypass.connect(deEssMix);
+  sheen.connect(deEssLowpass);
+  deEssLowpass.connect(deEssLowGain);
+  deEssLowGain.connect(deEssMix);
+  sheen.connect(deEssHighpass);
+  deEssHighpass.connect(deEssCompressor);
+  deEssCompressor.connect(deEssHighGain);
+  deEssHighGain.connect(deEssMix);
+  deEssMix.connect(vocalCompressor);
+  vocalCompressor.connect(vocalMakeup);
+  vocalMakeup.connect(warmth);
+  warmth.connect(limiter);
+  limiter.connect(analyser);
+  analyser.connect(context.destination);
+
+  const graph: StudioAudioGraph = {
+    context,
+    input,
+    rumble,
+    gateFallback,
+    gateFallbackGain,
+    gateWorkletGain,
+    gatePost,
+    chest,
+    mud,
+    presence,
+    sheen,
+    deEssBypass,
+    deEssLowpass,
+    deEssHighpass,
+    deEssLowGain,
+    deEssHighGain,
+    deEssCompressor,
+    deEssMix,
+    vocalCompressor,
+    vocalMakeup,
+    warmth,
+    limiter,
+    analyser,
+    noiseGateWorklet: null,
+  };
+  studioAudioGraph = graph;
+  masterAnalyser = analyser;
+  applyStudioAudioSettingsToGraph(graph);
+  installNoiseGateWorklet(graph);
+  return graph;
+}
+
+function getStudioAudioGraph(context: AudioContext): StudioAudioGraph {
+  if (!studioAudioGraph || studioAudioGraph.context !== context) return createStudioAudioGraph(context);
+  return studioAudioGraph;
+}
+
+export function applyStudioAudioSettings(settings: StudioAudioSettings): void {
+  studioAudioSettings = { ...settings };
+  if (audioContext && audioContext.state !== 'closed') {
+    applyStudioAudioSettingsToGraph(getStudioAudioGraph(audioContext));
+  }
+}
+
 interface MediaElementAudioRoute {
   source: MediaElementAudioSourceNode;
   gain: GainNode;
@@ -89,21 +407,7 @@ function makeNoiseBuffer(context: AudioContext, duration: number): AudioBuffer {
 }
 
 function connectOutput(context: AudioContext, node: AudioNode): void {
-  const analyser = getMasterAnalyser(context);
-  node.connect(analyser);
-  if (recordingDestination?.context === context) {
-    node.connect(recordingDestination);
-  }
-}
-
-function getMasterAnalyser(context: AudioContext): AnalyserNode {
-  if (!masterAnalyser || masterAnalyser.context !== context) {
-    masterAnalyser = context.createAnalyser();
-    masterAnalyser.fftSize = 256;
-    masterAnalyser.smoothingTimeConstant = 0.72;
-    masterAnalyser.connect(context.destination);
-  }
-  return masterAnalyser;
+  node.connect(getStudioAudioGraph(context).input);
 }
 
 /** Returns a smoothed 0–100 RMS level for the live shared audio mix. */
@@ -130,9 +434,7 @@ export function createSoundRecordingDestination(): MediaStreamAudioDestinationNo
 
   try {
     recordingDestination = context.createMediaStreamDestination();
-    for (const route of mediaElementAudioRoutes.values()) {
-      if (route.active && route.context === context) route.gain.connect(recordingDestination);
-    }
+    getStudioAudioGraph(context).analyser.connect(recordingDestination);
     if (context.state === 'suspended') {
       void context.resume().catch(() => {});
     }
@@ -149,13 +451,10 @@ export function releaseSoundRecordingDestination(
 ): void {
   if (!destination) return;
   if (recordingDestination === destination) recordingDestination = null;
-  for (const route of mediaElementAudioRoutes.values()) {
-    if (!route.active || route.context !== destination.context) continue;
-    try {
-      route.gain.disconnect(destination);
-    } catch {
-      // The destination may already have been disconnected.
-    }
+  try {
+    if (studioAudioGraph?.context === destination.context) studioAudioGraph.analyser.disconnect(destination);
+  } catch {
+    // The destination may already have been disconnected.
   }
   destination.stream.getTracks().forEach((track) => track.stop());
 }
@@ -178,8 +477,7 @@ export function connectMediaElementAudio(element: HTMLMediaElement, volume: numb
     }
     if (!route.active) {
       route.source.connect(route.gain);
-      route.gain.connect(getMasterAnalyser(context));
-      if (recordingDestination?.context === context) route.gain.connect(recordingDestination);
+      route.gain.connect(getStudioAudioGraph(context).input);
       route.active = true;
     }
     setMediaElementAudioVolume(element, volume);

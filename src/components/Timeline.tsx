@@ -155,6 +155,8 @@ export default function Timeline(props: TimelineProps) {
   };
 
   const onDrop = (event: React.DragEvent<HTMLElement>, target: 'video' | 'music') => {
+    event.preventDefault();
+    event.stopPropagation();
     setDropTarget(null);
     onMediaDrop(event, target);
   };

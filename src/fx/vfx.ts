@@ -53,7 +53,7 @@ VFX_EFFECTS.push(
   { id: 'faceWound', label: 'Agujero de Bala en Rostro', hint: 'Herida oscura con sangre que gotea desde el punto facial', duration: Infinity },
 );
 
-const MOTION_TRACKABLE_VFX: VfxId[] = ['muzzle', 'teleport', 'aura', 'telekinesis', 'squibHit'];
+const MOTION_TRACKABLE_VFX: VfxId[] = ['squibHit'];
 
 VFX_EFFECTS.push(
   { id: 'energyBlade', label: 'Sable de Luz / Energy Blade', hint: 'Núcleo brillante, estela de movimiento y zumbido de energía', duration: 2.8 },
@@ -62,8 +62,6 @@ VFX_EFFECTS.push(
   { id: 'lensFlare', label: 'Destello Anamórfico (Lens Flare)', hint: 'Destello cinematográfico sincronizado con impactos fuertes', duration: 0.82 },
   { id: 'cameraShake', label: 'Temblor de Cámara (Camera Shake)', hint: 'Sacudida de cámara ligada al tiempo del impacto', duration: 0.72 },
 );
-
-MOTION_TRACKABLE_VFX.push('energyBlade');
 
 VFX_EFFECTS.push(
   { id: 'shatteredGlass', label: 'Shattered Glass', hint: 'Procedural radial cracks and flying shards', duration: 1.8 },
@@ -1506,7 +1504,7 @@ function drawExplosion(
   ctx.fill();
 
   // Chispas incandescentes con gravedad
-  const sparkCount = family === 'sparkShower' ? 62 : family === 'smokeBloom' ? 14 : family === 'concussive' ? 42 : 30;
+  const sparkCount = Math.min(32, family === 'sparkShower' ? 62 : family === 'smokeBloom' ? 14 : family === 'concussive' ? 42 : 30);
   for (let i = 0; i < sparkCount; i++) {
     const a = (i / sparkCount) * Math.PI * 2 + rnd(seed + i * 1.7);
     const sp = (220 + rnd(seed + i * 5.1) * 380) * intensity;
@@ -1740,13 +1738,13 @@ function drawTelekinesis(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   ctx.restore();
 }
 
-function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
+function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 40): number {
   const preset = getVfxPresetForMark(mark);
   const family = preset?.family ?? 'wallSplatter';
   const viscosity = preset?.viscosity ?? 1;
   const sprayAngle = (preset?.sprayAngle ?? -90) * Math.PI / 180;
   const gravity = 620 * (1.7 - Math.min(1.65, viscosity) * 0.38);
-  const particleCount = family === 'mistBurst' ? 68 : family === 'drippingBlood' ? 18 : 40;
+  const particleCount = Math.min(particleBudget, family === 'mistBurst' ? 40 : family === 'drippingBlood' ? 18 : 40);
   const spread = family === 'arterialSpray' ? 0.75 : family === 'slashWound' ? 2.8 : family === 'nosebleed' || family === 'drippingBlood' ? 0.38 : Math.PI * 2;
   const darkIchor = family === 'zombieIchor';
   const baseColor = darkIchor ? '64, 90, 12' : '104, 5, 22';
@@ -1827,9 +1825,11 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
   ctx.fill();
   ctx.restore();
 
-  for (let i = 0; i < particleCount; i += 1) {
+  const settled = elapsed >= 1.9;
+  const stainCount = settled ? Math.min(8, particleBudget) : particleCount;
+  for (let i = 0; i < stainCount; i += 1) {
     const seed = getMarkSeed(mark, i * 17 + 101);
-    const direction = sprayAngle + (i / particleCount - 0.5) * spread + (rnd(seed) - 0.5) * 0.28;
+    const direction = sprayAngle + (i / stainCount - 0.5) * spread + (rnd(seed) - 0.5) * 0.28;
     const speed = (family === 'mistBurst' ? 42 : 70) + rnd(seed + 3) * (family === 'arterialSpray' ? 330 : 245) / Math.max(0.7, viscosity);
     const angle = direction;
     const velocityX = Math.cos(angle) * speed;
@@ -1843,7 +1843,7 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
     const shade = 58 + Math.round(rnd(seed + 13) * 48);
 
     ctx.fillStyle = darkIchor ? `rgba(${shade}, ${76 + Math.round(rnd(seed + 19) * 50)}, 8, 0.9)` : `rgba(${shade}, 3, 18, 0.92)`;
-    if (elapsed < flightTime) {
+    if (!settled && elapsed < flightTime) {
       const previousTime = Math.max(0, particleTime - 0.055);
       const previousX = mark.x + velocityX * previousTime;
       const previousY = mark.y + velocityY * previousTime + 0.5 * gravity * previousTime * previousTime;
@@ -1876,6 +1876,7 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
   }
 
   ctx.restore();
+  return particleCount;
 }
 
 function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
@@ -2051,7 +2052,7 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
   ctx.restore();
 }
 
-function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
+function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 24): number {
   const growth = 1 - Math.exp(-Math.max(0, elapsed) / 0.72);
   const stainX = 5 + growth * 23;
   const stainY = 3 + growth * 16;
@@ -2125,15 +2126,18 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
 
   const burstX = mark.burstX ?? mark.x;
   const burstY = mark.burstY ?? mark.y;
+  let renderedMistCount = 0;
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   // The initial pressure burst is brief; individual droplets keep their ballistic arcs and land as small stains.
   if (elapsed < 0.26) {
     const mistFade = 1 - elapsed / 0.26;
     ctx.globalCompositeOperation = 'lighter';
-    for (let i = 0; i < 64; i += 1) {
+    const mistCount = Math.min(24, particleBudget);
+    renderedMistCount = mistCount;
+    for (let i = 0; i < mistCount; i += 1) {
       const seed = mark.id * 191 + i * 29;
-      const angle = (i / 64) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.22;
+      const angle = (i / mistCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.22;
       const speed = 260 + rnd(seed + 3) * 760;
       const distance = speed * elapsed;
       const x = burstX + Math.cos(angle) * distance;
@@ -2148,18 +2152,20 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
 
   ctx.globalCompositeOperation = 'source-over';
   const gravity = 920;
-  for (let i = 0; i < 46; i += 1) {
+  const settled = elapsed >= 1.15;
+  const dropletCount = Math.min(settled ? 8 : 24, particleBudget);
+  for (let i = 0; i < dropletCount; i += 1) {
     const seed = mark.id * 313 + i * 37;
-    const angle = (i / 46) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.32;
+    const angle = (i / dropletCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.32;
     const speed = 180 + rnd(seed + 2) * 620;
     const velocityX = Math.cos(angle) * speed;
     const velocityY = Math.sin(angle) * speed - 42;
     const flightTime = 0.32 + rnd(seed + 5) * 0.82;
-    const travelTime = Math.min(elapsed, flightTime);
+    const travelTime = settled ? flightTime : Math.min(elapsed, flightTime);
     const x = burstX + velocityX * travelTime;
     const y = burstY + velocityY * travelTime + 0.5 * gravity * travelTime * travelTime;
     const size = 1.1 + rnd(seed + 9) * 3.8;
-    if (elapsed < flightTime) {
+    if (!settled && elapsed < flightTime) {
       const previousTime = Math.max(0, travelTime - 0.035);
       ctx.strokeStyle = 'rgba(113, 4, 22, 0.72)';
       ctx.lineWidth = Math.max(0.8, size * 0.62);
@@ -2189,6 +2195,7 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
   ctx.fill();
   ctx.restore();
   ctx.restore();
+  return dropletCount + renderedMistCount;
 }
 
 function facePoint(
@@ -2733,6 +2740,10 @@ export interface VfxFrame {
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
   const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets } = frame;
+  // The trajectories are derived from the playhead time and allocate no particle objects.
+  // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
+  let bloodParticleBudget = 120;
+  let squibParticleBudget = 72;
   for (const m of marks) {
     const e = videoTime - m.time;
     if (e < 0) continue;
@@ -2772,10 +2783,10 @@ export function drawVfxMarks(frame: VfxFrame): void {
         drawTelekinesis(ctx, m, e);
         break;
       case 'blood':
-        drawCinematicBlood(ctx, m, e);
+        bloodParticleBudget -= drawCinematicBlood(ctx, m, e, bloodParticleBudget);
         break;
       case 'squibHit':
-        drawSquibHit(ctx, m, e);
+        squibParticleBudget -= drawSquibHit(ctx, m, e, Math.min(24, squibParticleBudget));
         break;
       case 'zombieEyes':
       case 'greenVeins':

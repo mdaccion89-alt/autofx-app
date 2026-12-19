@@ -210,7 +210,8 @@ class SparklesLayer {
   }
 
   draw(frame: FxFrame): void {
-    const target = Math.round((this.width * this.height) / 26000);
+    // Keep a fixed upper bound even on 4K timelines; the array is a reusable pool.
+    const target = Math.min(96, Math.round((this.width * this.height) / 26000));
     while (this.particles.length < target) {
       this.particles.push({
         x: Math.random() * this.width,

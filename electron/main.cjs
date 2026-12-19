@@ -51,7 +51,8 @@ function createMainWindow() {
     height: 900,
     minWidth: 960,
     minHeight: 640,
-    backgroundColor: '#09090b',
+    backgroundColor: '#07070c',
+    icon: path.join(__dirname, '..', app.isPackaged ? 'dist' : 'public', 'logo.png'),
     title: 'AutoFX — Editor de Video Automático',
     autoHideMenuBar: true,
     webPreferences: {

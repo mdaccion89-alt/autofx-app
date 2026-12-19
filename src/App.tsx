@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
-import { Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard } from 'lucide-react';
+import { Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard, ChevronLeft, ChevronRight } from 'lucide-react';
 import Header from './components/Header';
 import EffectsPanel from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
@@ -46,6 +46,12 @@ import {
   releaseSoundRecordingDestination,
   resumeSoundAudioContext,
   setMediaElementAudioVolume,
+  applyStudioAudioSettings,
+  DEFAULT_STUDIO_AUDIO_SETTINGS,
+  STUDIO_AUDIO_PRESETS,
+  type StudioAudioEngineId,
+  type StudioAudioPresetId,
+  type StudioAudioSettings,
 } from './fx/sound';
 import type { WeaponId } from './fx/sound';
 import { extensionFor, pickVideoMimeType } from './utils/media';
@@ -54,6 +60,7 @@ const MAX_SHAKE_PX = 9;
 type ExportResolution = '720p' | '1080p' | '4k';
 type ProjectAspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 type ProjectMediaKind = 'video' | 'audio' | 'image';
+type AutoEditStyle = 'action' | 'zombie' | 'scifi';
 
 interface ProjectMediaItem {
   id: number;
@@ -533,6 +540,38 @@ function buildFallbackActionIntervals(segments: VideoSegment[], duration: number
   return intervals.sort((a, b) => a.time - b.time).slice(0, 8);
 }
 
+function copyFaceLandmarks(faces: FaceLandmarkPoint[][]): FaceLandmarkPoint[][] {
+  return faces.map((face) => face.map((point) => ({ ...point })));
+}
+
+function interpolateFaceLandmarks(
+  output: FaceLandmarkPoint[][],
+  from: FaceLandmarkPoint[][],
+  to: FaceLandmarkPoint[][],
+  progress: number,
+): FaceLandmarkPoint[][] {
+  if (from.length !== to.length || to.some((face, index) => face.length !== from[index]?.length)) {
+    return copyFaceLandmarks(to);
+  }
+  while (output.length > to.length) output.pop();
+  for (let faceIndex = 0; faceIndex < to.length; faceIndex += 1) {
+    const targetFace = to[faceIndex];
+    const fromFace = from[faceIndex];
+    const currentFace = output[faceIndex] ?? (output[faceIndex] = []);
+    while (currentFace.length > targetFace.length) currentFace.pop();
+    for (let pointIndex = 0; pointIndex < targetFace.length; pointIndex += 1) {
+      const a = fromFace[pointIndex];
+      const b = targetFace[pointIndex];
+      const point = currentFace[pointIndex] ?? (currentFace[pointIndex] = { x: 0, y: 0 });
+      point.x = a.x + (b.x - a.x) * progress;
+      point.y = a.y + (b.y - a.y) * progress;
+      if (a.z !== undefined || b.z !== undefined) point.z = (a.z ?? 0) + ((b.z ?? 0) - (a.z ?? 0)) * progress;
+      else delete point.z;
+    }
+  }
+  return output;
+}
+
 function estimateSkinAnchors(frame: ImageData): MotionAnalysisFrame['person'] {
   const { data, width, height } = frame;
   let minX = width;
@@ -723,6 +762,11 @@ export default function App() {
   const faceLandmarkerPromiseRef = useRef<Promise<FaceLandmarker> | null>(null);
   const faceLandmarksRef = useRef<FaceLandmarkPoint[][]>([]);
   const lastFaceDetectionTimeRef = useRef<number | null>(null);
+  const lastFaceVideoFrameTimeRef = useRef<number | null>(null);
+  const faceVideoFrameCountRef = useRef(0);
+  const faceInterpolationFromRef = useRef<FaceLandmarkPoint[][]>([]);
+  const faceInterpolationToRef = useRef<FaceLandmarkPoint[][]>([]);
+  const faceInterpolationStepRef = useRef(0);
   const faceTrackersRef = useRef(new Map<number, { faceX: number; faceY: number; landmarkIndex: number }>());
   const latestFaceTargetsRef = useRef(new Map<number, FaceVfxTarget>());
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
@@ -753,6 +797,9 @@ export default function App() {
   const [hasSelectedProjectFormat, setHasSelectedProjectFormat] = useState(false);
   const [projectMedia, setProjectMedia] = useState<ProjectMediaItem[]>([]);
   const [isMediaBinDragOver, setIsMediaBinDragOver] = useState(false);
+  const [isPreviewDragOver, setIsPreviewDragOver] = useState(false);
+  const [isMediaBinCollapsed, setIsMediaBinCollapsed] = useState(false);
+  const [isEffectsPanelCollapsed, setIsEffectsPanelCollapsed] = useState(false);
   const [mediaBinMessage, setMediaBinMessage] = useState('');
   const [videoName, setVideoName] = useState('');
   const [isPlaying, setIsPlaying] = useState(false);
@@ -783,6 +830,7 @@ export default function App() {
   const [autoEditMessage, setAutoEditMessage] = useState('');
   const [autoEditProgress, setAutoEditProgress] = useState(0);
   const [autoEditToast, setAutoEditToast] = useState('');
+  const [autoEditStyle, setAutoEditStyle] = useState<AutoEditStyle>('action');
   const [faceTrackingStatus, setFaceTrackingStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [faceTrackingError, setFaceTrackingError] = useState<string | null>(null);
   const [exportResolution, setExportResolution] = useState<ExportResolution>(() => {
@@ -808,6 +856,24 @@ export default function App() {
   const [selectedAudioClipId, setSelectedAudioClipId] = useState<number | null>(null);
   const [videoVolume, setVideoVolume] = useState(100);
   const [masterAudioLevel, setMasterAudioLevel] = useState(0);
+  const [studioAudioSettings, setStudioAudioSettingsState] = useState<StudioAudioSettings>(() => {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem('autofx-studio-audio') || 'null') as Partial<StudioAudioSettings> | null;
+      if (!saved) return { ...DEFAULT_STUDIO_AUDIO_SETTINGS };
+      const preset: StudioAudioPresetId = saved.preset === 'cinema' || saved.preset === 'dialogue' || saved.preset === 'clean' || saved.preset === 'custom'
+        ? saved.preset
+        : 'custom';
+      return {
+        preset,
+        denoise: typeof saved.denoise === 'boolean' ? saved.denoise : DEFAULT_STUDIO_AUDIO_SETTINGS.denoise,
+        voiceEq: typeof saved.voiceEq === 'boolean' ? saved.voiceEq : DEFAULT_STUDIO_AUDIO_SETTINGS.voiceEq,
+        deEsserCompressor: typeof saved.deEsserCompressor === 'boolean' ? saved.deEsserCompressor : DEFAULT_STUDIO_AUDIO_SETTINGS.deEsserCompressor,
+        masteringLimiter: typeof saved.masteringLimiter === 'boolean' ? saved.masteringLimiter : DEFAULT_STUDIO_AUDIO_SETTINGS.masteringLimiter,
+      };
+    } catch {
+      return { ...DEFAULT_STUDIO_AUDIO_SETTINGS };
+    }
+  });
   const [audioTrack, setAudioTrack] = useState<TimelineAudioTrack | null>(null);
   const [selectedVfxMarkId, setSelectedVfxMarkId] = useState<number | null>(null);
   const [pendingTelekinesis, setPendingTelekinesis] = useState<VfxTelekinesisSource | null>(null);
@@ -865,6 +931,47 @@ export default function App() {
     window.localStorage.setItem('autofx-export-resolution', exportResolution);
     window.localStorage.setItem('autofx-auto-save', String(autoSaveEnabled));
   }, [autoSaveEnabled, exportResolution, language, previewPlaybackQuality]);
+
+  useEffect(() => {
+    applyStudioAudioSettings(studioAudioSettings);
+    window.localStorage.setItem('autofx-studio-audio', JSON.stringify(studioAudioSettings));
+  }, [studioAudioSettings]);
+
+  useEffect(() => {
+    const splashWindow = window as Window & {
+      __afxUpdateSplash?: (value: number) => void;
+      __afxFinishSplash?: () => void;
+    };
+    let active = true;
+    const splashLogo = document.getElementById('afx-splash-logo') as HTMLImageElement | null;
+    splashWindow.__afxUpdateSplash?.(28);
+    const logoReady = new Promise<void>((resolve) => {
+      if (!splashLogo || splashLogo.complete) {
+        resolve();
+        return;
+      }
+      splashLogo.addEventListener('load', () => resolve(), { once: true });
+      splashLogo.addEventListener('error', () => resolve(), { once: true });
+    });
+    const fontsReady = Promise.resolve(document.fonts?.ready).then(() => undefined).catch(() => undefined);
+
+    void (async () => {
+      await logoReady;
+      if (!active) return;
+      splashWindow.__afxUpdateSplash?.(66);
+      await Promise.race([fontsReady, new Promise<void>((resolve) => window.setTimeout(resolve, 1400))]);
+      if (!active) return;
+      splashWindow.__afxUpdateSplash?.(92);
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve())));
+      if (!active) return;
+      splashWindow.__afxUpdateSplash?.(100);
+      window.setTimeout(() => {
+        if (active) splashWindow.__afxFinishSplash?.();
+      }, 180);
+    })();
+
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     const updater = window.autoFxUpdater;
@@ -1172,25 +1279,41 @@ export default function App() {
       }
       const editTime = getEditElapsed(time, activeSegments);
       const faceDetectionNeeded = isFaceVfx(activeVfxRef.current) || marksRef.current.some((mark) => isFaceVfx(mark.vfx) && time >= mark.time);
-      if (
-        faceDetectionNeeded &&
-        faceLandmarkerRef.current &&
-        time !== lastFaceDetectionTimeRef.current
-      ) {
-        try {
-          // The RAF loop redraws the canvas continuously; infer once for each distinct video frame.
-          const result = faceLandmarkerRef.current.detectForVideo(video, performance.now());
-          faceLandmarksRef.current = result.faceLandmarks.map((face) => face.map((point) => mapPointToCoverFrame(
-            { x: point.x, y: point.y, z: point.z },
-            video.videoWidth,
-            video.videoHeight,
-            w,
-            h,
-          )));
-          lastFaceDetectionTimeRef.current = time;
-        } catch {
+      if (faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
+        lastFaceVideoFrameTimeRef.current = time;
+        faceVideoFrameCountRef.current += 1;
+        const shouldInferFace = (faceVideoFrameCountRef.current - 1) % 3 === 0;
+        if (shouldInferFace) {
+          faceInterpolationFromRef.current = copyFaceLandmarks(
+            faceInterpolationToRef.current.length > 0 ? faceInterpolationToRef.current : faceLandmarksRef.current,
+          );
+          try {
+            const result = faceLandmarkerRef.current.detectForVideo(video, performance.now());
+            faceInterpolationToRef.current = result.faceLandmarks.map((face) => face.map((point) => mapPointToCoverFrame(
+              { x: point.x, y: point.y, z: point.z },
+              video.videoWidth,
+              video.videoHeight,
+              w,
+              h,
+            )));
+            faceInterpolationStepRef.current = 0;
+            lastFaceDetectionTimeRef.current = time;
+          } catch {
+            faceInterpolationToRef.current = [];
+            faceInterpolationStepRef.current = 0;
+            lastFaceDetectionTimeRef.current = time;
+          }
+        }
+        if (faceInterpolationToRef.current.length > 0) {
+          faceInterpolationStepRef.current = Math.min(3, faceInterpolationStepRef.current + 1);
+          faceLandmarksRef.current = interpolateFaceLandmarks(
+            faceLandmarksRef.current,
+            faceInterpolationFromRef.current,
+            faceInterpolationToRef.current,
+            faceInterpolationStepRef.current / 3,
+          );
+        } else if (shouldInferFace) {
           faceLandmarksRef.current = [];
-          lastFaceDetectionTimeRef.current = time;
         }
       }
       const currentAudioTrack = audioTrackRef.current;
@@ -1217,6 +1340,7 @@ export default function App() {
       if (rewound) {
         soundedMarkIdsRef.current.clear();
         for (const mark of marksRef.current) {
+          if (mark.vfx !== 'squibHit') continue;
           const tracker = motionTrackersRef.current.get(mark.id);
           if (!tracker) continue;
           tracker.lastVideoTime = time;
@@ -1249,7 +1373,7 @@ export default function App() {
       lastSoundTimeRef.current = time;
 
       const frameMarks = marksRef.current.map((mark) => {
-        const position = trackedPositionsRef.current.get(mark.id);
+        const position = mark.vfx === 'squibHit' ? trackedPositionsRef.current.get(mark.id) : undefined;
         const trackingScale = mark.vfx === 'squibHit' ? motionTrackersRef.current.get(mark.id)?.scale ?? 1 : 1;
         if (!position && trackingScale === 1) return mark;
         const x = position?.x ?? mark.x;
@@ -1319,7 +1443,9 @@ export default function App() {
         ctx.restore();
       }
 
-      const shouldTrack = motionTrackEnabledRef.current || motionTrackersRef.current.size > 0;
+      const shouldTrack = marksRef.current.some(
+        (mark) => mark.vfx === 'squibHit' && motionTrackersRef.current.has(mark.id),
+      );
       let trackingFrame = latestTrackingFrameRef.current;
       if (shouldTrack && (!trackingFrame || trackingFrame.time !== time)) {
         const image = chromaActive && latestPreKeyFrameRef.current?.time === time
@@ -1331,7 +1457,7 @@ export default function App() {
         if (recalibrateTrackersRef.current) {
           for (const mark of marksRef.current) {
             const tracker = motionTrackersRef.current.get(mark.id);
-            if (!tracker || (mark.vfx === 'squibHit' && time < mark.time)) continue;
+            if (mark.vfx !== 'squibHit' || !tracker || time < mark.time) continue;
             tracker.template = captureMotionTemplate(image, tracker.x, tracker.y) ?? tracker.template;
             tracker.scale = 1;
           }
@@ -1341,6 +1467,7 @@ export default function App() {
         if (playbackActiveRef.current && motionTrackersRef.current.size > 0) {
           const luma = createMotionLuma(image);
           for (const mark of marksRef.current) {
+            if (mark.vfx !== 'squibHit') continue;
             const tracker = motionTrackersRef.current.get(mark.id);
             if (!tracker || draggingMarkRef.current?.id === mark.id) continue;
             if (time < mark.time) {
@@ -1404,7 +1531,7 @@ export default function App() {
         width: w,
         height: h,
         marks: frameMarks.map((mark) => {
-          const position = trackedPositionsRef.current.get(mark.id);
+          const position = mark.vfx === 'squibHit' ? trackedPositionsRef.current.get(mark.id) : undefined;
           if (!position || (position.x === mark.x && position.y === mark.y)) return mark;
           const deltaX = position.x - mark.x;
           const deltaY = position.y - mark.y;
@@ -1584,6 +1711,11 @@ export default function App() {
     trackedPositionsRef.current.clear();
     faceTrackersRef.current.clear();
     faceLandmarksRef.current = [];
+    faceInterpolationFromRef.current = [];
+    faceInterpolationToRef.current = [];
+    faceInterpolationStepRef.current = 0;
+    faceVideoFrameCountRef.current = 0;
+    lastFaceVideoFrameTimeRef.current = null;
     lastFaceDetectionTimeRef.current = null;
     latestTrackingFrameRef.current = null;
     latestPreKeyFrameRef.current = null;
@@ -1848,6 +1980,15 @@ export default function App() {
     if (audioElementRef.current) setMediaElementAudioVolume(audioElementRef.current, safeVolume / 100);
   };
 
+  const changeStudioAudioEngine = (engine: StudioAudioEngineId, enabled: boolean) => {
+    setStudioAudioSettingsState((current) => ({ ...current, [engine]: enabled, preset: 'custom' }));
+  };
+
+  const changeStudioAudioPreset = (preset: StudioAudioPresetId) => {
+    if (preset === 'custom') return;
+    setStudioAudioSettingsState({ preset, ...STUDIO_AUDIO_PRESETS[preset] });
+  };
+
   const changeAudioOffset = (startOffset: number) => {
     if (!Number.isFinite(startOffset)) return;
     const maxOffset = Math.max(0, segmentsRef.current.reduce((sum, segment) => sum + segment.end - segment.start, 0));
@@ -1992,22 +2133,23 @@ export default function App() {
         if (actionEvents.some((event) => Math.abs(event.time - peak.time) < 0.42)) continue;
         actionEvents.push({ time: peak.time, strength: peak.strength * 2 });
       }
-      let selectedEvents = pickTimedPeaks(actionEvents, 0, 0.72, 8);
+      const targetMomentCount = includedDuration >= 16 ? 5 : includedDuration >= 10 ? 4 : includedDuration >= 2 ? 3 : 1;
+      const minimumMomentSpacing = Math.max(0.45, Math.min(2.4, includedDuration / (targetMomentCount + 1) * 0.7));
+      let selectedEvents = pickTimedPeaks(actionEvents, 0, minimumMomentSpacing, targetMomentCount);
       let fallbackIntervalCount = 0;
-      if (audioPeaks.length === 0 || selectedEvents.length < 2) {
+      if (selectedEvents.length < targetMomentCount) {
         const fallbackIntervals = buildFallbackActionIntervals(includedSegments, includedDuration);
-        const targetMinimum = Math.min(3, fallbackIntervals.length);
         for (const fallback of fallbackIntervals) {
-          if (selectedEvents.every((event) => Math.abs(event.time - fallback.time) >= 0.8)) {
+          if (selectedEvents.every((event) => Math.abs(event.time - fallback.time) >= minimumMomentSpacing * 0.7)) {
             selectedEvents.push(fallback);
             fallbackIntervalCount += 1;
           }
-          if (fallbackIntervalCount >= targetMinimum || selectedEvents.length >= 8) break;
+          if (selectedEvents.length >= targetMomentCount) break;
         }
-        selectedEvents = selectedEvents.sort((a, b) => a.time - b.time).slice(0, 8);
+        selectedEvents = selectedEvents.sort((a, b) => a.time - b.time).slice(0, targetMomentCount);
       }
       if (selectedEvents.length === 0) {
-        selectedEvents = buildFallbackActionIntervals(includedSegments, includedDuration);
+        selectedEvents = buildFallbackActionIntervals(includedSegments, includedDuration).slice(0, targetMomentCount);
         fallbackIntervalCount = selectedEvents.length;
       }
       if (selectedEvents.length === 0 && includedSegments.length > 0) {
@@ -2024,7 +2166,6 @@ export default function App() {
           y: Math.max(0, Math.min(currentCanvas.height, y)),
           time,
           ...(vfx === 'muzzle' ? { weapon: activeWeapon, firingAngle: activeFiringAngle } : {}),
-          ...(vfx === 'energyBlade' ? { motionTrack: true } : {}),
           ...(vfx === 'squibHit' ? { motionTrack: true } : {}),
           ...(vfx === 'zombieEyes' || vfx === 'greenVeins' ? { motionTrack: true } : {}),
           ...(vfx === 'squibHit'
@@ -2068,8 +2209,8 @@ export default function App() {
       let squibHitCount = 0;
       let lightningCount = 0;
       let shockwaveCount = 0;
-      let lensFlareCount = 0;
       let cameraShakeCount = 0;
+      const sciFiEventEffects: VfxId[] = ['teleport', 'lightning', 'shockwave', 'energyBlade', 'explosion'];
       for (const [index, event] of selectedEvents.entries()) {
         setAutoEditProgress(84 + ((index + 1) / selectedEvents.length) * 12);
         const sample = samples.reduce((nearest, candidate) =>
@@ -2077,31 +2218,10 @@ export default function App() {
         if (!sample) continue;
         const x = sample.x * currentCanvas.width / scanWidth;
         const y = sample.y * currentCanvas.height / scanHeight;
-        addAutomaticMark('muzzle', event.time, x, y);
-        muzzleCount += 1;
-        const nearbyPeak = audioPeaks.find((peak) => Math.abs(peak.time - event.time) < 0.18);
-        const heavyGunshot = ['assaultRifle', 'ar15', 'ak47', 'minigun', 'shotgun', 'sniper', 'sniper50'].includes(activeWeapon) || (nearbyPeak?.strength ?? 0) >= 0.2;
-        if (index === 0 || sample.energy >= motionThreshold * 1.55) {
-          addAutomaticMark('lightning', event.time, x, y);
-          lightningCount += 1;
-        }
-        if (heavyGunshot || index === 0) {
-          addAutomaticMark('shockwave', event.time, x, y);
-          addAutomaticMark('lensFlare', event.time, x, y);
-          addAutomaticMark('cameraShake', event.time, x, y);
-          shockwaveCount += 1;
-          lensFlareCount += 1;
-          cameraShakeCount += 1;
-        }
-        if (sample.energy >= motionThreshold || index === 0 || index % 2 === 0) {
-          addAutomaticMark('blood', event.time, x, y);
-          bloodCount += 1;
-        }
-        if (bulletHoleCount < 3 && (index === 0 || index % 2 === 1)) {
-          addAutomaticMark('bulletHole', event.time, x + (index % 2 ? 28 : -28), y - 16);
-          bulletHoleCount += 1;
-        }
-        if (index % 2 === 0) {
+        if (autoEditStyle === 'action') {
+          addAutomaticMark('muzzle', event.time, x, y);
+          muzzleCount += 1;
+        } else if (autoEditStyle === 'zombie') {
           const face = sample.faces[0];
           let bodyX = sample.person ? sample.person.torsoX * currentCanvas.width / scanWidth : x;
           let bodyY = sample.person ? sample.person.torsoY * currentCanvas.height / scanHeight : Math.min(currentCanvas.height - 8, y + currentCanvas.height * 0.12);
@@ -2115,19 +2235,41 @@ export default function App() {
           const squibMark = addAutomaticMark('squibHit', event.time, bodyX, bodyY);
           await attachMotionTracker(squibMark, event.time);
           squibHitCount += 1;
+        } else {
+          const effect = sciFiEventEffects[index % sciFiEventEffects.length];
+          addAutomaticMark(effect, event.time, x, y);
+          if (effect === 'lightning') lightningCount += 1;
+          if (effect === 'shockwave') shockwaveCount += 1;
         }
       }
 
-      const bladeSample = [...samples]
-        .filter((sample) => sample.energy >= motionThreshold * 1.35)
-        .sort((a, b) => b.energy - a.energy)[0];
-      let energyBladeCount = 0;
-      if (bladeSample) {
-        const bladeX = bladeSample.x * currentCanvas.width / scanWidth;
-        const bladeY = bladeSample.y * currentCanvas.height / scanHeight;
-        const bladeMark = addAutomaticMark('energyBlade', bladeSample.time, bladeX, bladeY);
-        await attachMotionTracker(bladeMark, bladeSample.time);
-        energyBladeCount = 1;
+      const strongestEvent = selectedEvents.reduce<TimedPeak | null>(
+        (best, event) => !best || event.strength > best.strength ? event : best,
+        null,
+      );
+      const strongestSample = strongestEvent
+        ? samples.reduce((nearest, candidate) =>
+            Math.abs(candidate.time - strongestEvent.time) < Math.abs(nearest.time - strongestEvent.time) ? candidate : nearest,
+            samples[0],
+          )
+        : undefined;
+      if (autoEditStyle === 'action' && strongestEvent && strongestSample) {
+        const x = strongestSample.x * currentCanvas.width / scanWidth;
+        const y = strongestSample.y * currentCanvas.height / scanHeight;
+        addAutomaticMark('blood', strongestEvent.time, x, y);
+        bloodCount += 1;
+        if (selectedEvents.length >= 3) {
+          addAutomaticMark('bulletHole', strongestEvent.time, x + currentCanvas.width * 0.035, y - currentCanvas.height * 0.025);
+          bulletHoleCount += 1;
+        }
+      } else if (autoEditStyle === 'scifi' && strongestEvent && strongestSample) {
+        addAutomaticMark(
+          'cameraShake',
+          strongestEvent.time,
+          strongestSample.x * currentCanvas.width / scanWidth,
+          strongestSample.y * currentCanvas.height / scanHeight,
+        );
+        cameraShakeCount += 1;
       }
 
       const faceSample = [...samples]
@@ -2136,7 +2278,7 @@ export default function App() {
           (a.energy + (audioPeaks.some((peak) => Math.abs(peak.time - a.time) < 0.25) ? 0.2 : 0)))[0];
       let faceEffectCount = 0;
       let faceFallbackUsed = false;
-      if (faceSample) {
+      if (autoEditStyle === 'zombie' && faceSample) {
         const anchor = createFaceVfxAnchor(faceSample.faces, scanWidth / 2, scanHeight / 2, scanWidth, scanHeight);
         const faceX = anchor.faceX * currentCanvas.width;
         const faceY = anchor.faceY * currentCanvas.height;
@@ -2159,7 +2301,7 @@ export default function App() {
           );
           faceEffectCount += 1;
         }
-      } else {
+      } else if (autoEditStyle === 'zombie') {
         // Skin-color bounds are a cheap fallback when FaceLandmarker cannot see a low-contrast face.
         const estimatedFaceSample = [...samples]
           .filter((sample) => sample.person)
@@ -2167,12 +2309,9 @@ export default function App() {
         if (estimatedFaceSample) {
           const headX = (estimatedFaceSample.person?.faceX ?? estimatedFaceSample.x) * currentCanvas.width / scanWidth;
           const headY = Math.max(16, ((estimatedFaceSample.person?.faceY ?? estimatedFaceSample.y - scanHeight * 0.18) * currentCanvas.height) / scanHeight);
-          const eyesMark = addAutomaticMark('zombieEyes', estimatedFaceSample.time, headX, headY);
-          const veinsMark = addAutomaticMark('greenVeins', estimatedFaceSample.time, headX, headY);
-          const woundMark = addAutomaticMark('faceWound', estimatedFaceSample.time, headX + currentCanvas.width * 0.055, headY + currentCanvas.height * 0.035);
-          await attachMotionTracker(eyesMark, estimatedFaceSample.time);
-          await attachMotionTracker(veinsMark, estimatedFaceSample.time);
-          await attachMotionTracker(woundMark, estimatedFaceSample.time);
+          addAutomaticMark('zombieEyes', estimatedFaceSample.time, headX, headY);
+          addAutomaticMark('greenVeins', estimatedFaceSample.time, headX, headY);
+          addAutomaticMark('faceWound', estimatedFaceSample.time, headX + currentCanvas.width * 0.055, headY + currentCanvas.height * 0.035);
           faceEffectCount += 3;
           faceFallbackUsed = true;
         }
@@ -2207,10 +2346,6 @@ export default function App() {
         setSegments(nextSegments);
         return true;
       };
-      const strongestEvent = selectedEvents.reduce<TimedPeak | null>(
-        (best, event) => !best || event.strength > best.strength ? event : best,
-        null,
-      );
       const slowMotionCount = strongestEvent ? Number(applySlowMotionMoment(strongestEvent.time)) : 0;
       setVfxMarks((previous) => [...previous, ...generatedMarks]);
       setSelectedVfxMarkId(null);
@@ -2234,7 +2369,7 @@ export default function App() {
       }
       setIsAutoEditing(false);
     }
-  }, [activeFiringAngle, activeWeapon, duration, ensureFaceLandmarker, isAutoEditing, language]);
+  }, [activeFiringAngle, activeWeapon, autoEditStyle, duration, ensureFaceLandmarker, isAutoEditing, language]);
 
   /* ---------- Marcas VFX ---------- */
   const addVfxMark = useCallback(
@@ -2249,7 +2384,7 @@ export default function App() {
       const cy = ((y - rect.top) / rect.height) * canvas.height;
       const normalizedX = Math.max(0, Math.min(canvas.width, cx));
       const normalizedY = Math.max(0, Math.min(canvas.height, cy));
-      const shouldMotionTrack = activeVfx === 'squibHit' || (motionTrackEnabled && isMotionTrackableVfx(activeVfx));
+      const shouldMotionTrack = activeVfx === 'squibHit' && isMotionTrackableVfx(activeVfx);
       let trackingFrame = (chromaEnabledRef.current || chromaEyedropperActiveRef.current)
         ? latestPreKeyFrameRef.current?.image
         : latestTrackingFrameRef.current?.image;
@@ -2364,7 +2499,7 @@ export default function App() {
     const toScreenX = (canvasX: number) => (canvasX / canvas.width) * rect.width;
     const toScreenY = (canvasY: number) => (canvasY / canvas.height) * rect.height;
     if (selected) {
-      const position = trackedPositionsRef.current.get(selected.id) ?? selected;
+      const position = (selected.vfx === 'squibHit' ? trackedPositionsRef.current.get(selected.id) : undefined) ?? selected;
       const positioned = { ...selected, x: position.x, y: position.y };
       const bounds = getVfxBounds(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(selected.id));
       const handleRadius = 14;
@@ -2383,7 +2518,7 @@ export default function App() {
 
     for (let i = marksRef.current.length - 1; i >= 0; i -= 1) {
       const mark = marksRef.current[i];
-      const position = trackedPositionsRef.current.get(mark.id) ?? mark;
+      const position = (mark.vfx === 'squibHit' ? trackedPositionsRef.current.get(mark.id) : undefined) ?? mark;
       const positioned = { ...mark, x: position.x, y: position.y };
       const bounds = getVfxBounds(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(mark.id));
       const insideBounds = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
@@ -2402,7 +2537,7 @@ export default function App() {
     if (!hit) return;
     const { mark, mode } = hit;
 
-    const position = trackedPositionsRef.current.get(mark.id) ?? mark;
+    const position = (mark.vfx === 'squibHit' ? trackedPositionsRef.current.get(mark.id) : undefined) ?? mark;
     draggingMarkRef.current = {
       id: mark.id,
       pointerId: event.pointerId,
@@ -2555,6 +2690,8 @@ export default function App() {
   };
 
   const handleTimelineMediaDrop = (event: React.DragEvent<HTMLElement>, target: 'video' | 'music') => {
+    event.preventDefault();
+    event.stopPropagation();
     const mediaId = Number(event.dataTransfer.getData('application/x-autofx-media-id'));
     const mediaItem = Number.isFinite(mediaId) && mediaId > 0
       ? projectMediaRef.current.find((item) => item.id === mediaId)
@@ -2575,6 +2712,23 @@ export default function App() {
     setMediaBinMessage(target === 'video'
       ? 'Suelta un video en la pista Video.'
       : 'Suelta un archivo de música en la pista Música.');
+  };
+
+  const handlePreviewMediaDrop = (event: React.DragEvent<HTMLElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setIsPreviewDragOver(false);
+    const mediaId = Number(event.dataTransfer.getData('application/x-autofx-media-id'));
+    const mediaItem = Number.isFinite(mediaId) && mediaId > 0
+      ? projectMediaRef.current.find((item) => item.id === mediaId)
+      : undefined;
+    const file = mediaItem?.file ?? event.dataTransfer.files[0];
+    if (!file) return;
+    const kind = mediaItem?.kind ?? getMediaKind(file);
+    setMediaBinMessage('');
+    if (kind === 'video') handleFile(file);
+    else if (kind === 'audio') handleAudioSelect(file);
+    else handleChromaBackgroundSelect(file);
   };
 
   const changeProjectAspectRatio = (nextRatio: ProjectAspectRatio) => {
@@ -2720,6 +2874,11 @@ export default function App() {
       faceTrackersRef.current = new Map(state.faceTrackers);
       latestFaceTargetsRef.current.clear();
       faceLandmarksRef.current = [];
+      faceInterpolationFromRef.current = [];
+      faceInterpolationToRef.current = [];
+      faceInterpolationStepRef.current = 0;
+      faceVideoFrameCountRef.current = 0;
+      lastFaceVideoFrameTimeRef.current = null;
       lastFaceDetectionTimeRef.current = null;
       latestTrackingFrameRef.current = null;
       latestPreKeyFrameRef.current = null;
@@ -3014,6 +3173,7 @@ export default function App() {
       latestTrackingFrameRef.current = null;
       const firstStart = getSegmentEntrySourceTime(currentSegments[0], 1);
       for (const mark of marksRef.current) {
+        if (mark.vfx !== 'squibHit') continue;
         const tracker = motionTrackersRef.current.get(mark.id);
         if (!tracker) continue;
         tracker.x = mark.x;
@@ -3287,13 +3447,19 @@ export default function App() {
             if (!(related instanceof Node) || !event.currentTarget.contains(related)) setIsMediaBinDragOver(false);
           }}
           onDrop={handleMediaBinDrop}
-          className={`flex h-44 w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 transition-colors md:h-full md:w-56 md:border-b-0 md:border-r ${isMediaBinDragOver ? 'bg-neon-blue/10' : ''}`}
+          className={`flex ${isMediaBinCollapsed ? 'h-10 md:w-12 [&>*:not(.media-bin-toggle)]:hidden' : 'h-44 md:w-56'} w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 transition-all md:h-full md:border-b-0 md:border-r ${isMediaBinDragOver ? 'bg-neon-blue/10' : ''}`}
         >
+          <button type="button" onClick={() => setIsMediaBinCollapsed(false)} aria-expanded={false} aria-label="Expand project media" title="Expand media" className={`media-bin-toggle h-full items-center justify-center text-gray-400 transition hover:bg-night-800 hover:text-white ${isMediaBinCollapsed ? 'flex' : 'hidden'}`}>
+            <ChevronRight className="h-4 w-4" />
+          </button>
           <div className="flex items-center justify-between border-b border-night-700 px-3 py-3">
             <div className="min-w-0">
               <h2 className="text-xs font-semibold uppercase tracking-widest text-gray-200">Medios del Proyecto</h2>
               <p className="mt-0.5 text-[10px] text-gray-500">{projectMedia.length} archivos · arrastra a la línea de tiempo</p>
             </div>
+            <button type="button" onClick={() => setIsMediaBinCollapsed(true)} aria-expanded={true} aria-label="Collapse project media" title="Collapse media" className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-gray-500 transition hover:bg-night-800 hover:text-white">
+              <ChevronLeft className="h-4 w-4" />
+            </button>
             <button
               type="button"
               onClick={() => mediaBinInputRef.current?.click()}
@@ -3368,6 +3534,10 @@ export default function App() {
         </aside>
         <EffectsPanel
           language={language}
+          collapsed={isEffectsPanelCollapsed}
+          onToggleCollapsed={() => setIsEffectsPanelCollapsed((collapsed) => !collapsed)}
+          autoEditStyle={autoEditStyle}
+          onAutoEditStyleChange={setAutoEditStyle}
           hasVideo={hasVideo && !!duration}
           autoEditBusy={isAutoEditing}
           autoEditMessage={autoEditMessage}
@@ -3388,6 +3558,7 @@ export default function App() {
           chromaEdgeSmoothness={chromaEdgeSmoothness}
           chromaEyedropperActive={chromaEyedropperActive}
           chromaBackgroundName={chromaBackgroundName}
+          studioAudioSettings={studioAudioSettings}
           onFilterChange={(id) => {
             setActiveFilter(id);
             latestTrackingFrameRef.current = null;
@@ -3430,6 +3601,8 @@ export default function App() {
           onChromaEyedropperClick={handleChromaEyedropperClick}
           onChromaBackgroundSelect={handleChromaBackgroundSelect}
           onChromaBackgroundClear={handleChromaBackgroundClear}
+          onStudioAudioEngineChange={changeStudioAudioEngine}
+          onStudioAudioPresetChange={changeStudioAudioPreset}
           onVfxChange={(id) => {
             setActiveVfx(id);
             setActiveHollywoodPreset(null);
@@ -3441,7 +3614,7 @@ export default function App() {
         />
 
         <main className="flex min-h-0 flex-1 flex-col">
-          <div className="bg-editor-grid relative flex min-h-0 flex-1 items-center justify-center p-4 md:p-6">
+          <div className="bg-editor-grid relative flex min-h-0 flex-1 items-center justify-center p-2 md:p-4">
             {/* Elemento de video oculto: alimenta el canvas */}
             <video ref={videoRef} src="" className="hidden" playsInline crossOrigin="anonymous" />
             <canvas
@@ -3450,7 +3623,17 @@ export default function App() {
               height={720}
               className="hidden"
             />
-            <div ref={previewStageRef} className={`relative flex min-h-0 min-w-0 items-center justify-center ${isFullscreen ? 'h-screen w-screen bg-black p-6' : 'h-full w-full'}`}>
+            <div
+              ref={previewStageRef}
+              onDragEnter={(event) => { event.preventDefault(); setIsPreviewDragOver(true); }}
+              onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; }}
+              onDragLeave={(event) => {
+                const related = event.relatedTarget;
+                if (!(related instanceof Node) || !event.currentTarget.contains(related)) setIsPreviewDragOver(false);
+              }}
+              onDrop={handlePreviewMediaDrop}
+              className={`relative flex min-h-0 min-w-0 items-center justify-center ${isFullscreen ? 'h-screen w-screen bg-black p-6' : 'h-full w-full'} ${isPreviewDragOver ? 'rounded-xl ring-2 ring-inset ring-neon-cyan bg-neon-cyan/10' : ''}`}
+            >
               <canvas
                 ref={previewCanvasRef}
                 width={1280}
@@ -3475,6 +3658,7 @@ export default function App() {
                   hasVideo ? 'block' : 'hidden'
                 } touch-none ${selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
               />
+              {isPreviewDragOver && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-black/45 text-sm font-semibold text-cyan-100">Suelta para cargar en la vista previa</div>}
               <button type="button" onClick={toggleFullscreen} disabled={!hasVideo} title={language === 'es' ? 'Pantalla Completa (F)' : 'Fullscreen (F)'} aria-label={language === 'es' ? 'Pantalla Completa' : 'Fullscreen'} className="absolute right-3 top-3 z-20 flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-2 text-xs text-white/80 backdrop-blur transition hover:border-white/40 hover:bg-black/80 hover:text-white disabled:hidden">
                 {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}<kbd className="text-[9px] text-white/50">F</kbd>
               </button>
