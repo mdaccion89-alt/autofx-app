@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { Film, Sparkles, Video, Trash2, Scissors, Music2, Volume2, X, Plus, Gauge, Keyboard } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
-import { vfxColor, vfxLabel, type VfxMark } from '../fx/vfx';
+import { getVfxDefaultDuration, vfxColor, vfxLabel, type VfxMark } from '../fx/vfx';
 
 export interface VideoSegment {
   id: number;
@@ -61,6 +61,7 @@ interface TimelineProps {
   onSegmentReverseChange: (id: number, reverse: boolean) => void;
   onOpenShortcuts: () => void;
   onMoveVfxMark: (id: number, time: number) => void;
+  onTrimVfxMark: (id: number, edge: 'start' | 'end', time: number) => void;
   onMoveTitleMark: (id: number, time: number) => void;
   onTrimTitleMark: (id: number, edge: 'start' | 'end', time: number) => void;
   onSeek: (time: number) => void;
@@ -80,7 +81,7 @@ interface TimelineProps {
 }
 
 interface PointerDrag { kind: 'video' | 'audio' | 'vfx' | 'title'; id: number; pointerId: number; offset: number }
-interface EdgeDrag { kind: 'video' | 'audio' | 'title'; id: number; edge: 'start' | 'end'; pointerId: number }
+interface EdgeDrag { kind: 'video' | 'audio' | 'vfx' | 'title'; id: number; edge: 'start' | 'end'; pointerId: number }
 interface ScrubDrag { pointerId: number; lane: HTMLDivElement; editTimeline: boolean }
 
 function effectLabel(id: FilterId | OverlayId): string {
@@ -100,7 +101,7 @@ export default function Timeline(props: TimelineProps) {
     automaticEffectIntegration, onAutomaticEffectIntegrationChange,
     onSelectVfxMark, selectedVfxMarkId, segments, selectedSegmentId, selectedAudioClipId, manualMode,
     language, editDuration, editCurrentTime, onSplit, onSelectSegment, onTrimSegment,
-    onMoveSegment, onSegmentSpeedChange, onSegmentReverseChange, onOpenShortcuts, onMoveVfxMark, onMoveTitleMark, onTrimTitleMark, onSeek, onSeekEditTime, audioTrack, onAudioSelect, onAudioRemove, onAudioVolumeChange,
+    onMoveSegment, onSegmentSpeedChange, onSegmentReverseChange, onOpenShortcuts, onMoveVfxMark, onTrimVfxMark, onMoveTitleMark, onTrimTitleMark, onSeek, onSeekEditTime, audioTrack, onAudioSelect, onAudioRemove, onAudioVolumeChange,
     onAudioOffsetChange, onSelectAudioClip, onMoveAudioClip, onTrimAudioClip,
     videoVolume, onVideoVolumeChange, masterAudioLevel, onMediaDrop,
   } = props;
@@ -194,7 +195,7 @@ export default function Timeline(props: TimelineProps) {
     event.preventDefault();
     event.stopPropagation();
     edgeDragRef.current = { kind, id, edge, pointerId: event.pointerId };
-    const lane = kind === 'audio' ? audioLaneRef.current : kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
+    const lane = kind === 'audio' ? audioLaneRef.current : kind === 'vfx' ? vfxLaneRef.current : kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
     const span = kind === 'audio' ? editDuration : duration;
     if (lane && span > 0) {
       const rect = lane.getBoundingClientRect();
@@ -210,7 +211,7 @@ export default function Timeline(props: TimelineProps) {
 
   const moveEdge = (event: React.PointerEvent<HTMLButtonElement>) => {
     const drag = edgeDragRef.current;
-    const lane = drag?.kind === 'audio' ? audioLaneRef.current : drag?.kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
+    const lane = drag?.kind === 'audio' ? audioLaneRef.current : drag?.kind === 'vfx' ? vfxLaneRef.current : drag?.kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
     const span = drag?.kind === 'audio' ? editDuration : duration;
     if (!manualMode || !drag || drag.pointerId !== event.pointerId || !lane || span <= 0) return;
     const rect = lane.getBoundingClientRect();
@@ -218,6 +219,7 @@ export default function Timeline(props: TimelineProps) {
     if (drag.kind === 'audio') onSeekEditTime(time);
     else onSeek(time);
     if (drag.kind === 'audio') onTrimAudioClip(drag.id, drag.edge, time);
+    else if (drag.kind === 'vfx') onTrimVfxMark(drag.id, drag.edge, time);
     else if (drag.kind === 'title') onTrimTitleMark(drag.id, drag.edge, time);
     else onTrimSegment(drag.id, drag.edge, time);
   };
@@ -291,7 +293,20 @@ export default function Timeline(props: TimelineProps) {
 
         <div ref={effectLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-8 touch-none overflow-hidden rounded-md border border-night-600 bg-night-850">{hasVideo ? <div className="pointer-events-none flex h-full items-center gap-2 px-3"><Sparkles className="h-3.5 w-3.5 flex-shrink-0 text-neon-pink"/><span className="truncate text-xs text-gray-300">{language === 'es' ? 'Efecto' : 'Effect'}: {effectLabel(activeFilter)}{(activeFilter !== 'none' || activeOverlay !== 'none') && ' + '}{activeOverlay !== 'none' && effectLabel(activeOverlay)}</span></div> : <div className="pointer-events-none flex h-full items-center justify-center text-[11px] text-gray-600">{language === 'es' ? 'Sin efectos' : 'No effects'}</div>}{hasVideo && <div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-red-500" style={{ left: `${progress}%` }}/>}</div>
 
-        <div ref={vfxLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-8 touch-none overflow-hidden rounded-md border border-night-600 bg-night-850"><span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-medium text-gray-500">VFX</span>{duration > 0 && vfxMarks.filter((mark) => mark.vfx !== 'title').map((mark) => <button key={mark.id} title={`${vfxLabel(mark.vfx)} @ ${mark.time.toFixed(2)}s`} onClick={() => onSelectVfxMark(mark.id)} onPointerDown={(event) => beginDrag(event, 'vfx', mark.id, mark.time)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute top-1 h-6 w-3 touch-none -translate-x-1/2 rounded-sm transition ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${mark.id === selectedVfxMarkId ? 'ring-2 ring-white' : ''}`} style={{ left: `${Math.min(100, mark.time / duration * 100)}%`, backgroundColor: vfxColor(mark.vfx) }}/>) }{hasVideo && <div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-red-500" style={{ left: `${progress}%` }}/>}</div>
+        <div ref={vfxLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-8 touch-none overflow-hidden rounded-md border border-night-600 bg-night-850" aria-label={language === 'es' ? 'Pista de efectos VFX; arrastra los bordes para alargar o recortar' : 'VFX effects track; drag the edges to stretch or trim'}>
+          <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-medium text-gray-500">VFX</span>
+          {duration > 0 && vfxMarks.filter((mark) => mark.vfx !== 'title').map((mark) => {
+            const markDuration = Math.max(0.2, Math.min(duration - mark.time, mark.duration ?? getVfxDefaultDuration(mark.vfx, duration - mark.time)));
+            const left = Math.min(100, mark.time / duration * 100);
+            const clipWidth = Math.max(markDuration / duration * 100, 2.2);
+            return <div key={mark.id} role="group" aria-label={`${vfxLabel(mark.vfx)} · ${markDuration.toFixed(1)}s`} title={`${vfxLabel(mark.vfx)} · ${mark.time.toFixed(2)}s–${(mark.time + markDuration).toFixed(2)}s`} onClick={() => onSelectVfxMark(mark.id)} onPointerDown={(event) => beginDrag(event, 'vfx', mark.id, mark.time)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-1 touch-none overflow-hidden rounded-sm border border-white/15 text-[9px] leading-6 text-white/90 ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${mark.id === selectedVfxMarkId ? 'ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, width: `${Math.min(100 - left, clipWidth)}%`, minWidth: 18, backgroundColor: vfxColor(mark.vfx) }}>
+              <span className="pointer-events-none absolute inset-y-0 left-2 right-2 truncate drop-shadow">{vfxLabel(mark.vfx)}</span>
+              <button type="button" aria-label={language === 'es' ? `Alargar o recortar inicio de ${vfxLabel(mark.vfx)}` : `Stretch or trim start of ${vfxLabel(mark.vfx)}`} onPointerDown={(event) => beginEdge(event, 'vfx', mark.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-white/70 hover:bg-white" />
+              <button type="button" aria-label={language === 'es' ? `Alargar o recortar final de ${vfxLabel(mark.vfx)}` : `Stretch or trim end of ${vfxLabel(mark.vfx)}`} onPointerDown={(event) => beginEdge(event, 'vfx', mark.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-white/70 hover:bg-white" />
+            </div>;
+          })}
+          {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500" style={{ left: `${progress}%` }}/>}
+        </div>
 
         <div ref={titleLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-9 touch-none overflow-hidden rounded-md border border-fuchsia-500/30 bg-night-850" aria-label={language === 'es' ? 'Pista de títulos y texto' : 'Titles and text track'}>
           <span className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded bg-night-900/80 px-1.5 py-0.5 text-[10px] font-semibold text-fuchsia-200">{language === 'es' ? 'TÍTULOS' : 'TITLES'}</span>

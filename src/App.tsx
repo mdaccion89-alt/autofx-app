@@ -19,10 +19,12 @@ import {
   drawVfxMarks,
   captureMotionEchoFrame,
   createMotionEchoBuffer,
+  estimateBodyFloorLine,
   findScaleMotionMatch,
   findTrackedBodyPose,
   findTrackedFace,
   getVfxSelectionGeometry,
+  getVfxDefaultDuration,
   isBodyTrackedVfx,
   getVfxScale,
   getVfxCamera,
@@ -943,6 +945,7 @@ export default function App() {
   const lastPoseVideoFrameTimeRef = useRef<number | null>(null);
   const posePersonDetectedRef = useRef(false);
   const bodyPoseTrackersRef = useRef(new Map<number, { centerX: number; centerY: number }>());
+  const bodyPatchTrackersRef = useRef(new Map<number, MotionTrackerState>());
   const bodyVfxTargetsRef = useRef(new Map<number, BodyVfxTarget>());
   const faceTrackersRef = useRef(new Map<number, { faceX: number; faceY: number; landmarkIndex: number }>());
   const latestFaceTargetsRef = useRef(new Map<number, FaceVfxTarget>());
@@ -1373,9 +1376,9 @@ export default function App() {
         baseOptions: { modelAssetBuffer, delegate: 'GPU' as const },
         runningMode: 'VIDEO' as const,
         numPoses: 4,
-        minPoseDetectionConfidence: 0.42,
-        minPosePresenceConfidence: 0.42,
-        minTrackingConfidence: 0.42,
+        minPoseDetectionConfidence: 0.25,
+        minPosePresenceConfidence: 0.25,
+        minTrackingConfidence: 0.25,
       };
       try {
         return await PoseLandmarker.createFromOptions(vision, options);
@@ -1651,7 +1654,9 @@ export default function App() {
         }
       }
       const bodyDetectionNeeded = isBodyTrackedVfx(activeVfxRef.current)
-        || marksRef.current.some((mark) => !!mark.bodyAnchor && time >= mark.time);
+        || marksRef.current.some((mark) => isBodyTrackedVfx(mark.vfx)
+          && time >= mark.time
+          && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY));
       if (bodyDetectionNeeded && poseLandmarkerRef.current && time !== lastPoseVideoFrameTimeRef.current) {
         lastPoseVideoFrameTimeRef.current = time;
         try {
@@ -1686,19 +1691,35 @@ export default function App() {
       const bodyTargets = new Map<number, BodyVfxTarget>();
       const activeBodyMarkIds = new Set<number>();
       for (const mark of marksRef.current) {
-        if (!mark.bodyAnchor || time < mark.time) continue;
+        if (!isBodyTrackedVfx(mark.vfx) || time < mark.time || time > mark.time + (mark.duration ?? Number.POSITIVE_INFINITY)) continue;
         activeBodyMarkIds.add(mark.id);
+        let anchor = mark.bodyAnchor;
+        if (!anchor && time - mark.time <= 0.45 && poseLandmarksRef.current.length > 0) {
+          const deferredAnchor = createBodyVfxAnchor(poseLandmarksRef.current, mark.x, mark.y, w, h);
+          if (deferredAnchor) {
+            let patch: Uint8Array | null = null;
+            try { patch = captureMotionTemplate(ctx.getImageData(0, 0, w, h), mark.x, mark.y); } catch { patch = null; }
+            anchor = { ...deferredAnchor, ...(patch ? { pixelPatch: Array.from(patch) } : {}) };
+            setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id && !candidate.bodyAnchor
+              ? { ...candidate, bodyAnchor: anchor }
+              : candidate));
+          }
+        }
+        if (!anchor) continue;
         let tracker = bodyPoseTrackersRef.current.get(mark.id);
         if (!tracker) {
-          tracker = { centerX: mark.bodyAnchor.poseCenterX, centerY: mark.bodyAnchor.poseCenterY };
+          tracker = { centerX: anchor.poseCenterX, centerY: anchor.poseCenterY };
           bodyPoseTrackersRef.current.set(mark.id, tracker);
         }
         const pose = findTrackedBodyPose(poseLandmarksRef.current, tracker.centerX, tracker.centerY, w, h);
-        const target = pose ? resolveBodyVfxAnchor(pose.landmarks, mark.bodyAnchor) : null;
+        const target = pose ? resolveBodyVfxAnchor(pose.landmarks, anchor) : null;
         if (target) {
           tracker.centerX = target.poseCenterX;
           tracker.centerY = target.poseCenterY;
           bodyTargets.set(mark.id, target);
+        } else {
+          const previousTarget = bodyVfxTargetsRef.current.get(mark.id);
+          if (previousTarget) bodyTargets.set(mark.id, previousTarget);
         }
       }
       for (const markId of bodyPoseTrackersRef.current.keys()) {
@@ -1706,6 +1727,9 @@ export default function App() {
       }
       for (const markId of bodyVfxTargetsRef.current.keys()) {
         if (!activeBodyMarkIds.has(markId)) bodyVfxTargetsRef.current.delete(markId);
+      }
+      for (const markId of bodyPatchTrackersRef.current.keys()) {
+        if (!activeBodyMarkIds.has(markId)) bodyPatchTrackersRef.current.delete(markId);
       }
       bodyVfxTargetsRef.current = bodyTargets;
       const subjectEffectNeeded = activeVfxRef.current === 'cinemaBokeh' || activeVfxRef.current === 'cloneScene' || marksRef.current.some((mark) => (mark.vfx === 'cinemaBokeh' || mark.vfx === 'cloneScene') && time >= mark.time);
@@ -1944,7 +1968,9 @@ export default function App() {
       }
 
       const shouldTrack = marksRef.current.some(
-        (mark) => usesMotionTracking(mark) && time >= mark.time,
+        (mark) => (usesMotionTracking(mark) || (!!mark.bodyAnchor?.pixelPatch?.length && isBodyTrackedVfx(mark.vfx)))
+          && time >= mark.time
+          && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY),
       );
       let trackingFrame = latestTrackingFrameRef.current;
       if (shouldTrack && (!trackingFrame || trackingFrame.time !== time)) {
@@ -1989,7 +2015,8 @@ export default function App() {
           recalibrateTrackersRef.current = false;
         }
 
-        if (playbackActiveRef.current && motionTrackersRef.current.size > 0) {
+        const hasActiveBodyPatch = marksRef.current.some((mark) => !!mark.bodyAnchor?.pixelPatch?.length && bodyTargets.get(mark.id)?.horizontal);
+        if (playbackActiveRef.current && (motionTrackersRef.current.size > 0 || hasActiveBodyPatch)) {
           const luma = createMotionLuma(image);
           for (const mark of marksRef.current) {
             if (!usesMotionTracking(mark)) continue;
@@ -2050,11 +2077,54 @@ export default function App() {
             }
             tracker.lastVideoTime = time;
           }
+          for (const mark of marksRef.current) {
+            const target = bodyTargets.get(mark.id);
+            const patchValues = mark.bodyAnchor?.pixelPatch;
+            if (!target?.horizontal || !patchValues || time < mark.time || draggingMarkRef.current?.id === mark.id) continue;
+            let tracker = bodyPatchTrackersRef.current.get(mark.id);
+            if (!tracker) {
+              tracker = {
+                template: Uint8Array.from(patchValues),
+                x: target.x,
+                y: target.y,
+                lastVideoTime: time,
+                scale: 1,
+                misses: 0,
+                confidence: 1,
+              };
+              bodyPatchTrackersRef.current.set(mark.id, tracker);
+            }
+            if (Math.abs(time - tracker.lastVideoTime) <= 0.0001) continue;
+            const match = findScaleMotionMatch(luma, w, h, tracker.template, target.x, target.y, 1, 30);
+            if (match && match.sad <= 72) {
+              const opticalWeight = match.sad < 42 ? 0.22 : 0.08;
+              target.x = target.x * (1 - opticalWeight) + match.x * opticalWeight;
+              target.y = target.y * (1 - opticalWeight) + match.y * opticalWeight;
+              tracker.x = target.x;
+              tracker.y = target.y;
+              tracker.scale = Math.max(0.82, Math.min(1.18, match.scale));
+              tracker.misses = 0;
+              tracker.confidence = Math.max(0, Math.min(1, 1 - match.sad / 100));
+              if (match.sad < 34) {
+                const refreshed = captureMotionTemplate(image, match.x, match.y);
+                if (refreshed) {
+                  for (let pixel = 0; pixel < tracker.template.length; pixel += 1) {
+                    tracker.template[pixel] = Math.round(tracker.template[pixel] * 0.97 + refreshed[pixel] * 0.03);
+                  }
+                }
+              }
+            } else {
+              tracker.misses = (tracker.misses ?? 0) + 1;
+              tracker.confidence = Math.max(0, (tracker.confidence ?? 0.5) * 0.82);
+            }
+            tracker.lastVideoTime = time;
+          }
         }
       }
 
       for (const mark of marksRef.current) {
         if (mark.vfx !== 'objectRemoval' || !mark.objectRemoval) continue;
+        if (time < mark.time || time > mark.time + (mark.duration ?? Number.POSITIVE_INFINITY)) continue;
         const position = mark.motionTrack ? trackedPositionsRef.current.get(mark.id) : undefined;
         applyObjectRemovalMask(
           ctx,
@@ -2334,6 +2404,7 @@ export default function App() {
     setActiveOverlay('none');
     setMuzzleRelightingEnabled(true);
     setVfxMarks([]);
+    bodyPatchTrackersRef.current.clear();
     setSegments([]);
     setSelectedSegmentId(null);
     setSelectedAudioClipId(null);
@@ -2474,6 +2545,7 @@ export default function App() {
     if (markId !== null && vfxMarks.some((mark) => mark.id === markId)) {
       setVfxMarks((previous) => previous.filter((mark) => mark.id !== markId));
       motionTrackersRef.current.delete(markId);
+      bodyPatchTrackersRef.current.delete(markId);
       trackedPositionsRef.current.delete(markId);
       faceTrackersRef.current.delete(markId);
       bodyPoseTrackersRef.current.delete(markId);
@@ -2490,6 +2562,20 @@ export default function App() {
     setAudioTrack(snapshot.audioTrack ? { ...snapshot.audioTrack, clips: snapshot.audioTrack.clips?.map((clip) => ({ ...clip })) } : null);
     setVfxMarks([...snapshot.vfxMarks]);
     motionTrackersRef.current = new Map(Array.from(snapshot.motionTrackers, ([id, tracker]) => [id, { ...tracker, template: new Uint8Array(tracker.template) }]));
+    bodyPatchTrackersRef.current.clear();
+    for (const mark of snapshot.vfxMarks) {
+      if (mark.bodyAnchor?.pixelPatch) {
+        bodyPatchTrackersRef.current.set(mark.id, {
+          template: Uint8Array.from(mark.bodyAnchor.pixelPatch),
+          x: mark.x,
+          y: mark.y,
+          lastVideoTime: mark.time,
+          scale: 1,
+          misses: 0,
+          confidence: 1,
+        });
+      }
+    }
     trackedPositionsRef.current = new Map(Array.from(snapshot.trackedPositions, ([id, position]) => [id, { ...position }]));
     faceTrackersRef.current = new Map(Array.from(snapshot.faceTrackers, ([id, tracker]) => [id, { ...tracker }]));
     if (selectedSegmentId !== null && !snapshot.segments.some((segment) => segment.id === selectedSegmentId)) setSelectedSegmentId(snapshot.segments[0]?.id ?? null);
@@ -2572,8 +2658,26 @@ export default function App() {
   };
 
   const moveVfxMark = (id: number, time: number) => {
-    const nextTime = Math.max(0, Math.min(duration, time));
-    setVfxMarks((previous) => previous.map((mark) => mark.id === id ? { ...mark, time: nextTime } : mark));
+    setVfxMarks((previous) => previous.map((mark) => {
+      if (mark.id !== id) return mark;
+      const markDuration = mark.vfx === 'title' ? mark.title?.duration ?? 4.5 : mark.duration ?? getVfxDefaultDuration(mark.vfx, duration - mark.time);
+      const nextTime = Math.max(0, Math.min(Math.max(0, duration - markDuration), time));
+      return { ...mark, time: nextTime };
+    }));
+  };
+
+  const trimVfxMark = (id: number, edge: 'start' | 'end', time: number) => {
+    setVfxMarks((previous) => previous.map((mark) => {
+      if (mark.id !== id || mark.vfx === 'title') return mark;
+      const oldDuration = Math.max(0.2, mark.duration ?? getVfxDefaultDuration(mark.vfx, duration - mark.time));
+      const oldEnd = Math.min(duration, mark.time + oldDuration);
+      if (edge === 'start') {
+        const nextTime = Math.max(0, Math.min(oldEnd - 0.2, time));
+        return { ...mark, time: nextTime, duration: oldEnd - nextTime };
+      }
+      const nextEnd = Math.max(mark.time + 0.2, Math.min(duration, time));
+      return { ...mark, duration: nextEnd - mark.time };
+    }));
   };
 
   const moveTitleMark = (id: number, time: number) => {
@@ -2865,6 +2969,7 @@ export default function App() {
           ...(vfx === 'muzzle' ? { weapon: activeWeapon, firingAngle: activeFiringAngle, burstMode: activeBurstMode } : {}),
           motionTrack: automaticEffectIntegrationRef.current && !isBodyTrackedVfx(vfx) && isMotionTrackableVfx(vfx),
           realisticBlend: automaticEffectIntegrationRef.current,
+          duration: getVfxDefaultDuration(vfx, Math.max(0.2, duration - time)),
           ...(vfx === 'squibHit'
             ? {
                 burstX: Math.max(0, Math.min(currentCanvas.width, x)),
@@ -3234,16 +3339,26 @@ export default function App() {
           setPosePersonDetected(detected);
           setPoseTrackingStatus('ready');
           bodyAnchor = createBodyVfxAnchor(poseLandmarksRef.current, normalizedX, normalizedY, canvas.width, canvas.height) ?? undefined;
+          if (bodyAnchor) {
+            let bodyFrame = trackingFrame;
+            if (!bodyFrame) {
+              try { bodyFrame = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height); } catch { bodyFrame = undefined; }
+            }
+            const patch = bodyFrame ? captureMotionTemplate(bodyFrame, normalizedX, normalizedY) : null;
+            if (patch) bodyAnchor = { ...bodyAnchor, pixelPatch: Array.from(patch) };
+          }
         } catch {
           bodyAnchor = undefined;
         }
       }
+      const markDuration = getVfxDefaultDuration(activeVfx, Math.max(0.2, duration - placementTime));
       const mark: VfxMark = {
         id: ++vfxIdCounter.current,
         vfx: activeVfx,
         x: telekinesisSource?.x ?? normalizedX,
         y: telekinesisSource?.y ?? normalizedY,
         time: placementTime,
+        duration: markDuration,
           ...(activeVfx === 'muzzle' ? { weapon: activeWeapon, burstMode: activeBurstMode } : {}),
         ...(activeVfx === 'muzzle' ? { firingAngle: activeFiringAngle } : {}),
         ...(activeHollywoodPreset ? { presetId: activeHollywoodPreset.id } : {}),
@@ -3253,6 +3368,12 @@ export default function App() {
         realisticBlend: automaticEffectIntegration,
         ...(faceAnchor ? { faceAnchor } : {}),
         ...(bodyAnchor ? { bodyAnchor } : {}),
+        ...(activeVfx === 'arterialPump'
+          ? {
+              floorX: normalizedX,
+              floorY: estimateBodyFloorLine(poseLandmarksRef.current[0] ?? [], canvas.height) ?? canvas.height * 0.84,
+            }
+          : {}),
         ...(telekinesisSource
           ? {
               telekinesis: {
@@ -3276,6 +3397,17 @@ export default function App() {
         });
       }
       if (bodyAnchor) {
+        if (bodyAnchor.pixelPatch) {
+          bodyPatchTrackersRef.current.set(mark.id, {
+            template: Uint8Array.from(bodyAnchor.pixelPatch),
+            x: mark.x,
+            y: mark.y,
+            lastVideoTime: placementTime,
+            scale: 1,
+            misses: 0,
+            confidence: 1,
+          });
+        }
         bodyPoseTrackersRef.current.set(mark.id, {
           centerX: bodyAnchor.poseCenterX,
           centerY: bodyAnchor.poseCenterY,
@@ -3310,7 +3442,7 @@ export default function App() {
       soundedMarkIdsRef.current.add(mark.id);
       if (telekinesisSource) setPendingTelekinesis(null);
     },
-    [activeBurstMode, activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, automaticEffectIntegration, ensurePoseLandmarker, motionTrackEnabled, pendingTelekinesis],
+    [activeBurstMode, activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, automaticEffectIntegration, duration, ensurePoseLandmarker, motionTrackEnabled, pendingTelekinesis],
   );
 
   const clearVfxMarks = () => {
@@ -3318,6 +3450,7 @@ export default function App() {
     setSelectedVfxMarkId(null);
     setPendingTelekinesis(null);
     motionTrackersRef.current.clear();
+    bodyPatchTrackersRef.current.clear();
     trackedPositionsRef.current.clear();
     faceTrackersRef.current.clear();
     bodyPoseTrackersRef.current.clear();
@@ -3848,6 +3981,7 @@ export default function App() {
     try {
       const { project, audio, chromaBackground } = pending;
       const state = project.state;
+      bodyPatchTrackersRef.current.clear();
       const restoredMarks: VfxMark[] = await Promise.all(state.vfxMarks.map(async (mark) => {
         const { telekinesis, ...markWithoutTelekinesis } = mark;
         if (!telekinesis) return {
@@ -4779,10 +4913,31 @@ export default function App() {
           titlePlacementArmed={titlePlacementArmed}
           selectedTitleId={vfxMarks.find((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')?.id ?? null}
           selectedTitle={vfxMarks.find((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')?.title ?? null}
+          selectedMarkDuration={(() => {
+            const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
+            if (!selected) return null;
+            const maxDuration = Math.max(0.2, duration - selected.time);
+            const selectedDuration = selected.vfx === 'title'
+              ? selected.title?.duration ?? 4.5
+              : selected.duration ?? getVfxDefaultDuration(selected.vfx, maxDuration);
+            return Math.max(0.2, Math.min(maxDuration, selectedDuration));
+          })()}
+          selectedMarkMaxDuration={(() => {
+            const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
+            return selected ? Math.max(0.2, duration - selected.time) : 0.2;
+          })()}
           selectedMarkTransform={(() => {
             const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
             return selected ? { rotation: selected.rotation ?? 0, flipX: selected.flipX ?? false, flipY: selected.flipY ?? false } : null;
           })()}
+          onSelectedMarkDurationChange={(nextDuration) => setVfxMarks((previous) => previous.map((mark) => {
+            if (mark.id !== selectedVfxMarkId) return mark;
+            const maxDuration = Math.max(0.2, duration - mark.time);
+            const next = Math.max(0.2, Math.min(maxDuration, nextDuration));
+            return mark.vfx === 'title' && mark.title
+              ? { ...mark, title: { ...mark.title, duration: next } }
+              : { ...mark, duration: next };
+          }))}
           onRotateSelectedMark={(degrees) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId
             ? { ...mark, rotation: ((mark.rotation ?? 0) + degrees + 360) % 360 }
             : mark))}
@@ -4930,6 +5085,7 @@ export default function App() {
             onSegmentReverseChange={changeSegmentReverse}
             onOpenShortcuts={() => setIsShortcutsOpen(true)}
             onMoveVfxMark={moveVfxMark}
+            onTrimVfxMark={trimVfxMark}
             onMoveTitleMark={moveTitleMark}
             onTrimTitleMark={trimTitleMark}
             onSeek={seekFromTimeline}

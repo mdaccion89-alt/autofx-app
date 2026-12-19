@@ -8,6 +8,7 @@ export type VfxId =
   | 'aura'
   | 'telekinesis'
   | 'blood'
+  | 'arterialPump'
   | 'bulletHole'
   | 'zombieEyes'
   | 'greenVeins'
@@ -26,6 +27,11 @@ export type VfxId =
   | 'laserBeam'
   | 'forcePush'
   | 'muzzleSmoke'
+  | 'fireSparks'
+  | 'volumetricSmoke'
+  | 'wallCracks'
+  | 'bodyElectricity'
+  | 'ashDisintegration'
   | 'cinemaBokeh'
   | 'speedEcho'
   | 'cloneScene'
@@ -49,7 +55,8 @@ export const VFX_EFFECTS: VfxDef[] = [
   { id: 'aura', label: 'Aura de Energía / Poder', hint: 'Rayos y llamas continuos en el punto', duration: Infinity },
   { id: 'telekinesis', label: 'Telequinesis: Atracción', hint: 'Selecciona el objeto y después su destino · 1.8 s', duration: 1.8 },
   { id: 'objectRemoval', label: 'Borrador Mágico de Objetos (Object Removal)', hint: 'Rellena una región seleccionada con textura limpia del video', duration: Infinity },
-  { id: 'blood', label: 'Sangre Cinemática', hint: 'Salpicadura de 40 partículas con manchas persistentes', duration: 1.1 },
+  { id: 'blood', label: 'Sangre Cinemática', hint: 'Salpicadura orgánica con manchas persistentes integradas en la luz de la toma', duration: Infinity },
+  { id: 'arterialPump', label: 'Herida Bombeando Sangre (Arterial Pump + Charco en Piso)', hint: 'Jets rítmicos con gravedad y charco persistente anclado al suelo', duration: Infinity },
   { id: 'squibHit', label: 'Impacto en Cuerpo (Squib Hit)', hint: 'Impacto con niebla de sangre, herida húmeda y seguimiento del torso', duration: Infinity },
 ];
 
@@ -69,6 +76,17 @@ VFX_EFFECTS.push(
   { id: 'cameraShake', label: 'Temblor de Cámara (Camera Shake)', hint: 'Sacudida de cámara ligada al tiempo del impacto', duration: 0.72 },
 );
 
+export function getVfxNominalDuration(id: VfxId): number {
+  return VFX_EFFECTS.find((effect) => effect.id === id)?.duration ?? 4.5;
+}
+
+export function getVfxDefaultDuration(id: VfxId, remainingDuration = 4.5): number {
+  const duration = getVfxNominalDuration(id);
+  return Number.isFinite(duration)
+    ? Math.max(0.2, duration)
+    : Math.max(0.2, remainingDuration);
+}
+
 VFX_EFFECTS.push(
   { id: 'shatteredGlass', label: 'Shattered Glass', hint: 'Procedural radial cracks and flying shards', duration: 1.8 },
   { id: 'flyingDebris', label: 'Flying Debris', hint: 'Impact-driven fragments with gravity', duration: 1.6 },
@@ -78,6 +96,11 @@ VFX_EFFECTS.push(
   { id: 'laserBeam', label: 'Laser Beam', hint: 'Energy core, bloom, and a seeded direction', duration: 0.8 },
   { id: 'forcePush', label: 'Force Push Wave', hint: 'Expanding pressure rings and radial dust', duration: 1.2 },
   { id: 'muzzleSmoke', label: 'Muzzle Smoke Trail', hint: 'Fine smoke drifting from the barrel', duration: 2.2 },
+  { id: 'fireSparks', label: 'Fuego Realista y Chispas', hint: 'Llamas turbulentas con chispas balísticas', duration: Infinity },
+  { id: 'volumetricSmoke', label: 'Humo Volumétrico Denso', hint: 'Capas de humo volumétrico con dispersión suave', duration: Infinity },
+  { id: 'wallCracks', label: 'Grietas y Escombros en Pared', hint: 'Grietas fractales con escombros de impacto', duration: 4 },
+  { id: 'bodyElectricity', label: 'Electricidad en el Cuerpo', hint: 'Arcos eléctricos adheridos al movimiento del cuerpo', duration: Infinity },
+  { id: 'ashDisintegration', label: 'Desintegración en Cenizas', hint: 'Silueta que se fragmenta en cenizas y brasas', duration: 5 },
   { id: 'cinemaBokeh', label: 'Enfoque Cine / Bokeh AI', hint: 'Aísla al sujeto y desenfoca el fondo con bokeh cinematográfico', duration: Infinity },
   { id: 'speedEcho', label: 'Supervelocidad (Estela + Rayos)', hint: 'Estelas de movimiento con arcos eléctricos', duration: 2.4 },
   { id: 'cloneScene', label: 'Clonar Persona (Doble en Escena)', hint: 'Duplica al sujeto con una máscara de bordes suaves', duration: Infinity },
@@ -87,6 +110,7 @@ const MOTION_TRACKABLE_VFX = new Set<VfxId>([
   'muzzle', 'teleport', 'impact', 'explosion', 'aura', 'telekinesis',
   'energyBlade', 'lightning', 'shockwave', 'lensFlare', 'shatteredGlass', 'flyingDebris',
   'dustPlume', 'cinematicRain', 'embers', 'laserBeam', 'forcePush', 'muzzleSmoke',
+  'fireSparks', 'volumetricSmoke', 'wallCracks', 'ashDisintegration',
 ]);
 
 export function isMotionTrackableVfx(id: VfxId | null): boolean {
@@ -168,6 +192,12 @@ export const REALTIME_AFTER_EFFECT_PRESETS: HollywoodVfxPreset[] = [
   { id: 'realtime-cinema-bokeh', category: 'atmosphere-action', effect: 'cinemaBokeh', name: 'Enfoque Cine / Bokeh AI', family: 'subject-bokeh', seed: 47001, intensity: 0.9, color: '#93c5fd', tags: ['bokeh', 'cinema', 'portrait'] },
   { id: 'realtime-speed-echo', category: 'atmosphere-action', effect: 'speedEcho', name: 'Supervelocidad (Estela + Rayos)', family: 'speed-echo', seed: 47002, intensity: 0.9, color: '#67e8f9', tags: ['speed', 'echo', 'electric'] },
   { id: 'realtime-clone-scene', category: 'atmosphere-action', effect: 'cloneScene', name: 'Clonar Persona (Doble en Escena)', family: 'split-clone', seed: 47003, intensity: 0.9, color: '#c4b5fd', tags: ['clone', 'split-screen', 'double'] },
+  { id: 'realtime-realistic-fire', category: 'atmosphere-action', effect: 'fireSparks', name: 'Fuego Realista y Chispas', family: 'realistic-fire', seed: 47004, intensity: 0.95, color: '#fb923c', tags: ['fire', 'flame', 'sparks', 'cinema'] },
+  { id: 'realtime-volumetric-smoke', category: 'atmosphere-action', effect: 'volumetricSmoke', name: 'Humo Volumétrico Denso', family: 'volumetric-smoke', seed: 47005, intensity: 0.9, color: '#9ca3af', tags: ['smoke', 'volumetric', 'haze'] },
+  { id: 'realtime-slowmo-glass', category: 'atmosphere-action', effect: 'shatteredGlass', name: 'Vidrio Estallando (Slow-Mo Shards)', family: 'slowmo-shards', seed: 47006, intensity: 0.95, color: '#a5f3fc', tags: ['glass', 'slow motion', 'shards'] },
+  { id: 'realtime-wall-cracks', category: 'atmosphere-action', effect: 'wallCracks', name: 'Grietas y Escombros en Pared', family: 'wall-fracture', seed: 47007, intensity: 0.88, color: '#d6d3d1', tags: ['wall', 'cracks', 'debris'] },
+  { id: 'realtime-body-electricity', category: 'atmosphere-action', effect: 'bodyElectricity', name: 'Electricidad en el Cuerpo', family: 'body-electricity', seed: 47008, intensity: 0.92, color: '#67e8f9', tags: ['electricity', 'body', 'arcs'] },
+  { id: 'realtime-ash-disintegration', category: 'atmosphere-action', effect: 'ashDisintegration', name: 'Desintegración en Cenizas', family: 'ash-disintegration', seed: 47009, intensity: 0.84, color: '#f97316', tags: ['ash', 'disintegration', 'embers'] },
 ];
 
 const muzzleGeometries: Array<{ id: MuzzleGeometry['id']; label: string; color: string }> = [
@@ -344,6 +374,8 @@ export interface BodyVfxAnchor {
   poseCenterY: number;
   torsoUv?: { u: number; v: number };
   initialTorsoCorners?: [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number }];
+  /** Compact local grayscale patch used to stabilize a torso wound during a horizontal fall. */
+  pixelPatch?: number[];
 }
 
 export interface BodyVfxTarget {
@@ -355,6 +387,7 @@ export interface BodyVfxTarget {
   poseCenterY: number;
   /** Canvas affine basis mapping the original torso patch into this frame. */
   affine?: [number, number, number, number];
+  horizontal?: boolean;
 }
 
 export interface VfxMark {
@@ -365,6 +398,8 @@ export interface VfxMark {
   y: number;
   /** Segundo del video donde se activa. */
   time: number;
+  /** Visible timeline duration; persistent effects default to the remaining clip duration. */
+  duration?: number;
   /** Uniform manual scale, constrained to 0.2x–4x. */
   scale?: number;
   /** User transform applied around the effect center and persisted with the project. */
@@ -395,6 +430,9 @@ export interface VfxMark {
   faceAnchor?: FaceVfxAnchor;
   /** Body effects bound to a torso or limb segment; absent anchors remain static in the scene. */
   bodyAnchor?: BodyVfxAnchor;
+  /** Static scene-space floor coordinates for the arterial-pump blood pool. */
+  floorX?: number;
+  floorY?: number;
   /** Region erased from each video frame using surrounding texture synthesis. */
   objectRemoval?: ObjectRemovalSelection;
   /** Editable text overlay rendered on the title track. */
@@ -429,8 +467,8 @@ export function isFaceVfx(id: VfxId | null): boolean {
   return id === 'zombieEyes' || id === 'greenVeins' || id === 'faceWound';
 }
 
-export function isBodyTrackedVfx(id: VfxId | null): id is 'blood' | 'squibHit' {
-  return id === 'blood' || id === 'squibHit';
+export function isBodyTrackedVfx(id: VfxId | null): id is 'blood' | 'squibHit' | 'arterialPump' | 'bodyElectricity' {
+  return id === 'blood' || id === 'squibHit' || id === 'arterialPump' || id === 'bodyElectricity';
 }
 
 const POSE_BODY_SEGMENTS: Array<{ id: PoseBodySegment; start: number; end: number }> = [
@@ -449,9 +487,30 @@ const POSE_BODY_SEGMENTS: Array<{ id: PoseBodySegment; start: number; end: numbe
 ];
 
 function isVisiblePosePoint(point: PoseLandmarkPoint | undefined): point is PoseLandmarkPoint {
-  return !!point && (point.visibility === undefined || point.visibility >= 0.28)
-    && (point.presence === undefined || point.presence >= 0.22)
+  return !!point && (point.visibility === undefined || point.visibility >= 0.25)
+    && (point.presence === undefined || point.presence >= 0.25)
     && Number.isFinite(point.x) && Number.isFinite(point.y);
+}
+
+export function isPoseHorizontal(landmarks: PoseLandmarkPoint[]): boolean {
+  const leftShoulder = landmarks[11];
+  const rightShoulder = landmarks[12];
+  const leftHip = landmarks[23];
+  const rightHip = landmarks[24];
+  if (![leftShoulder, rightShoulder, leftHip, rightHip].every(isVisiblePosePoint)) return false;
+  const shoulderX = (leftShoulder.x + rightShoulder.x) * 0.5;
+  const shoulderY = (leftShoulder.y + rightShoulder.y) * 0.5;
+  const hipX = (leftHip.x + rightHip.x) * 0.5;
+  const hipY = (leftHip.y + rightHip.y) * 0.5;
+  return Math.abs(hipX - shoulderX) > Math.abs(hipY - shoulderY) * 1.12;
+}
+
+export function estimateBodyFloorLine(landmarks: PoseLandmarkPoint[], height: number): number | null {
+  const feet = [27, 28, 29, 30, 31, 32]
+    .map((index) => landmarks[index])
+    .filter(isVisiblePosePoint);
+  if (feet.length === 0) return null;
+  return Math.min(height, Math.max(...feet.map((point) => point.y)) + Math.max(8, height * 0.015));
 }
 
 function getPoseCenter(landmarks: PoseLandmarkPoint[]): { x: number; y: number } | null {
@@ -690,6 +749,7 @@ export function resolveBodyVfxAnchor(
       poseCenterX: center.x,
       poseCenterY: center.y,
       affine: torsoAffineBetween(anchor.initialTorsoCorners, currentTorso, u, v),
+      horizontal: isPoseHorizontal(landmarks),
     };
   }
   const segment = POSE_BODY_SEGMENTS.find((candidate) => candidate.id === anchor.segment);
@@ -713,6 +773,7 @@ export function resolveBodyVfxAnchor(
     scale: length / Math.max(1, anchor.initialSegmentLength),
     poseCenterX: center.x,
     poseCenterY: center.y,
+    horizontal: isPoseHorizontal(landmarks),
   };
 }
 
@@ -882,6 +943,8 @@ export function vfxColor(id: VfxId): string {
       return '#38bdf8';
     case 'blood':
       return '#991b1b';
+    case 'arterialPump':
+      return '#7f1d1d';
     case 'bulletHole':
       return '#4b5563';
     case 'zombieEyes':
@@ -908,7 +971,16 @@ export function vfxColor(id: VfxId): string {
       return '#d6d3d1';
     case 'dustPlume':
     case 'muzzleSmoke':
+    case 'volumetricSmoke':
       return '#9ca3af';
+    case 'fireSparks':
+      return '#fb923c';
+    case 'wallCracks':
+      return '#a8a29e';
+    case 'bodyElectricity':
+      return '#67e8f9';
+    case 'ashDisintegration':
+      return '#d6d3d1';
     case 'objectRemoval':
       return '#34d399';
     case 'title':
@@ -965,6 +1037,7 @@ export function getVfxBounds(
     aura: [190, 190],
     telekinesis: [Math.max(100, (mark.telekinesis?.radius ?? 52) * 2.5), Math.max(100, (mark.telekinesis?.radius ?? 52) * 2.5)],
     blood: [150, 150],
+    arterialPump: [210, 190],
     bulletHole: [76, 76],
     zombieEyes: [130, 155],
     greenVeins: [150, 180],
@@ -983,6 +1056,11 @@ export function getVfxBounds(
     laserBeam: [Math.max(width, height), 70],
     forcePush: [360, 360],
     muzzleSmoke: [150, 220],
+    fireSparks: [260, 340],
+    volumetricSmoke: [380, 420],
+    wallCracks: [280, 280],
+    bodyElectricity: [280, 400],
+    ashDisintegration: [360, 440],
     cinemaBokeh: [width, height],
     speedEcho: [280, 240],
     cloneScene: [width, height],
@@ -1744,6 +1822,48 @@ function rnd(seed: number): number {
   return fract(Math.sin(seed * 127.1 + 311.7) * 43758.5453);
 }
 
+function organicNoise(seed: number, angle: number, frequency: number): number {
+  const phase = ((angle / (Math.PI * 2)) * frequency) % frequency;
+  const index = Math.floor(phase);
+  const blend = phase - index;
+  const smooth = blend * blend * (3 - 2 * blend);
+  const left = rnd(seed + index * 37 + frequency * 101) * 2 - 1;
+  const right = rnd(seed + ((index + 1) % frequency) * 37 + frequency * 101) * 2 - 1;
+  return left + (right - left) * smooth;
+}
+
+/** Deterministic multi-octave radial edge displacement for torn, non-vector contours. */
+function traceFractalEllipse(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radiusX: number,
+  radiusY: number,
+  seed: number,
+  roughness = 0.2,
+  segments = 64,
+  rotation = 0,
+): void {
+  const cosine = Math.cos(rotation);
+  const sine = Math.sin(rotation);
+  ctx.beginPath();
+  for (let index = 0; index < segments; index += 1) {
+    const angle = (index / segments) * Math.PI * 2;
+    const noise = organicNoise(seed, angle, 3) * 0.48
+      + organicNoise(seed + 1, angle, 7) * 0.27
+      + organicNoise(seed + 2, angle, 15) * 0.16
+      + organicNoise(seed + 3, angle, 29) * 0.09;
+    const radial = Math.max(0.52, 1 + noise * roughness);
+    const localX = Math.cos(angle) * radiusX * radial;
+    const localY = Math.sin(angle) * radiusY * radial;
+    const pointX = x + localX * cosine - localY * sine;
+    const pointY = y + localX * sine + localY * cosine;
+    if (index === 0) ctx.moveTo(pointX, pointY);
+    else ctx.lineTo(pointX, pointY);
+  }
+  ctx.closePath();
+}
+
 function boltPath(
   ctx: CanvasRenderingContext2D,
   x0: number,
@@ -2175,7 +2295,7 @@ function drawMuzzle(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: numbe
   drawShellCasings(ctx, mark, elapsed, height);
 }
 
-function drawBulletHole(ctx: CanvasRenderingContext2D, mark: VfxMark): void {
+function drawBulletHole(ctx: CanvasRenderingContext2D, mark: VfxMark, lighting?: SurfaceLightingSample): void {
   const seed = mark.id * 19;
   const radius = 7 + rnd(seed) * 2.5;
   ctx.save();
@@ -2192,18 +2312,12 @@ function drawBulletHole(ctx: CanvasRenderingContext2D, mark: VfxMark): void {
   ctx.fill();
 
   ctx.fillStyle = 'rgba(38, 39, 41, 0.96)';
-  ctx.strokeStyle = 'rgba(135, 132, 123, 0.8)';
+  const rimRed = lighting ? Math.round(54 + lighting.red * 0.25) : 135;
+  const rimGreen = lighting ? Math.round(50 + lighting.green * 0.22) : 132;
+  const rimBlue = lighting ? Math.round(47 + lighting.blue * 0.2) : 123;
+  ctx.strokeStyle = `rgba(${rimRed}, ${rimGreen}, ${rimBlue}, 0.8)`;
   ctx.lineWidth = 2.2;
-  ctx.beginPath();
-  for (let i = 0; i < 16; i += 1) {
-    const angle = (i / 16) * Math.PI * 2;
-    const edge = radius * (0.84 + rnd(seed + i * 2) * 0.32);
-    const px = Math.cos(angle) * edge;
-    const py = Math.sin(angle) * edge * (0.8 + rnd(seed + i * 3) * 0.25);
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
-  ctx.closePath();
+  traceFractalEllipse(ctx, 0, 0, radius, radius * 0.84, seed + 11, 0.34, 48);
   ctx.fill();
   ctx.stroke();
 
@@ -2213,8 +2327,7 @@ function drawBulletHole(ctx: CanvasRenderingContext2D, mark: VfxMark): void {
   crater.addColorStop(0.88, '#242426');
   crater.addColorStop(1, '#090a0c');
   ctx.fillStyle = crater;
-  ctx.beginPath();
-  ctx.ellipse(0, 0, radius * 0.92, radius * 0.76, 0, 0, Math.PI * 2);
+  traceFractalEllipse(ctx, 0, 0, radius * 0.92, radius * 0.76, seed + 41, 0.19, 42);
   ctx.fill();
 
   ctx.lineCap = 'round';
@@ -2686,8 +2799,7 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
   }
 
   ctx.fillStyle = `rgba(${baseColor}, 0.88)`;
-  ctx.beginPath();
-  ctx.ellipse(mark.x, mark.y, 7 + viscosity * 2, 5 + viscosity, family === 'slashWound' ? -0.12 : 0.3, 0, Math.PI * 2);
+  traceFractalEllipse(ctx, mark.x, mark.y, 7 + viscosity * 2, 5 + viscosity, getMarkSeed(mark, 401), 0.32, 48, family === 'slashWound' ? -0.12 : 0.3);
   ctx.fill();
 
   if (family === 'exitWound' || family === 'wallSplatter') {
@@ -2696,8 +2808,7 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
     crater.addColorStop(0.42, `rgba(${baseColor},0.38)`);
     crater.addColorStop(1, `rgba(${baseColor},0)`);
     ctx.fillStyle = crater;
-    ctx.beginPath();
-    ctx.arc(mark.x, mark.y, 28 * viscosity, 0, Math.PI * 2);
+    traceFractalEllipse(ctx, mark.x, mark.y, 28 * viscosity, 28 * viscosity, getMarkSeed(mark, 419), 0.17, 72);
     ctx.fill();
   }
 
@@ -2790,6 +2901,8 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
   ctx.save();
   switch (mark.vfx) {
     case 'shatteredGlass': {
+      const slowMotion = getVfxPresetForMark(mark)?.family === 'slowmo-shards';
+      const shardTimeScale = slowMotion ? 0.34 : 1;
       ctx.globalCompositeOperation = 'screen';
       ctx.strokeStyle = `rgba(210,248,255,${0.78 * fade})`;
       ctx.lineWidth = 1.5;
@@ -2805,8 +2918,8 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
       }
       for (let i = 0; i < 26; i += 1) {
         const shardAngle = rnd(seed + i * 11) * Math.PI * 2;
-        const speed = 65 + rnd(seed + i * 19) * 210;
-        const t = Math.min(elapsed, 1.25 + rnd(seed + i * 29) * 0.6);
+        const speed = (slowMotion ? 108 : 65) + rnd(seed + i * 19) * (slowMotion ? 140 : 210);
+        const t = Math.min(elapsed * shardTimeScale, (slowMotion ? 2.1 : 1.25) + rnd(seed + i * 29) * (slowMotion ? 1.1 : 0.6));
         const x = mark.x + Math.cos(shardAngle) * speed * t;
         const y = mark.y + Math.sin(shardAngle) * speed * t + 0.5 * 550 * t * t;
         if (x < -12 || x > width + 12 || y < -12 || y > height + 12) continue;
@@ -2822,6 +2935,150 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
         ctx.fill();
         ctx.restore();
       }
+      break;
+    }
+    case 'fireSparks': {
+      ctx.globalCompositeOperation = 'lighter';
+      const flicker = 0.82 + 0.18 * Math.sin(elapsed * 13 + seed);
+      for (let layer = 0; layer < 12; layer += 1) {
+        const phase = (elapsed * (0.72 + rnd(seed + layer * 11) * 0.4) + rnd(seed + layer * 17)) % 1;
+        const sway = Math.sin(elapsed * 2.4 + layer * 1.8) * (10 + layer * 1.1);
+        const x = mark.x + sway + (rnd(seed + layer * 23) - 0.5) * 42;
+        const y = mark.y - phase * (150 + rnd(seed + layer * 29) * 80);
+        const radiusX = (18 + rnd(seed + layer * 31) * 24) * (1 - phase * 0.45) * intensity;
+        const radiusY = (32 + rnd(seed + layer * 37) * 35) * (1 - phase * 0.35) * intensity;
+        const flame = ctx.createRadialGradient(x, y, 1, x, y, Math.max(radiusX, radiusY));
+        flame.addColorStop(0, `rgba(255,246,190,${0.56 * flicker})`);
+        flame.addColorStop(0.22, `rgba(255,173,58,${0.44 * flicker})`);
+        flame.addColorStop(0.62, `rgba(227,55,18,${0.24 * flicker})`);
+        flame.addColorStop(1, 'rgba(72,10,4,0)');
+        ctx.fillStyle = flame;
+        traceFractalEllipse(ctx, x, y, radiusX, radiusY, seed + layer * 43, 0.23, 36, sway * 0.008);
+        ctx.fill();
+      }
+      for (let spark = 0; spark < 34; spark += 1) {
+        const cycle = (elapsed + rnd(seed + spark * 47) * 1.7) % 1.7;
+        const angle = -Math.PI / 2 + (rnd(seed + spark * 53) - 0.5) * 1.5;
+        const speed = 65 + rnd(seed + spark * 59) * 175;
+        const x = mark.x + Math.cos(angle) * speed * cycle + Math.sin(cycle * 12 + spark) * 5;
+        const y = mark.y + Math.sin(angle) * speed * cycle + 0.5 * 270 * cycle * cycle;
+        const alpha = (1 - cycle / 1.7) * (0.62 + rnd(seed + spark * 61) * 0.38);
+        if (x < -8 || x > width + 8 || y < -8 || y > height + 8) continue;
+        ctx.strokeStyle = `rgba(255,${142 + Math.round(rnd(seed + spark * 67) * 90)},72,${alpha})`;
+        ctx.lineWidth = 0.8 + rnd(seed + spark * 71) * 1.8;
+        ctx.beginPath();
+        ctx.moveTo(x - Math.cos(angle) * 4, y - Math.sin(angle) * 4);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+      }
+      break;
+    }
+    case 'volumetricSmoke': {
+      ctx.globalCompositeOperation = 'screen';
+      for (let layer = 0; layer < 17; layer += 1) {
+        const phase = (elapsed * (0.14 + rnd(seed + layer * 7) * 0.12) + rnd(seed + layer * 13)) % 1;
+        const drift = Math.sin(elapsed * 0.72 + layer * 2.1) * (22 + phase * 34);
+        const x = mark.x + drift + (rnd(seed + layer * 19) - 0.5) * (42 + phase * 28);
+        const y = mark.y - phase * (225 + rnd(seed + layer * 23) * 130);
+        const radius = (34 + rnd(seed + layer * 29) * 44 + phase * 22) * intensity;
+        const puff = ctx.createRadialGradient(x - radius * 0.16, y - radius * 0.2, 2, x, y, radius);
+        const opacity = (0.09 + rnd(seed + layer * 31) * 0.07) * (0.78 + Math.sin(elapsed * 1.1 + layer) * 0.12);
+        puff.addColorStop(0, `rgba(215,220,226,${opacity})`);
+        puff.addColorStop(0.45, `rgba(134,143,153,${opacity * 0.76})`);
+        puff.addColorStop(0.82, `rgba(74,82,92,${opacity * 0.38})`);
+        puff.addColorStop(1, 'rgba(38,43,50,0)');
+        ctx.fillStyle = puff;
+        ctx.beginPath();
+        ctx.ellipse(x, y, radius * (0.82 + rnd(seed + layer * 37) * 0.42), radius * (0.62 + rnd(seed + layer * 41) * 0.38), Math.sin(elapsed * 0.32 + layer) * 0.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+    case 'wallCracks': {
+      const crackProgress = Math.min(1, elapsed / 0.22);
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.strokeStyle = `rgba(24,22,21,${0.84 * crackProgress})`;
+      ctx.lineWidth = 2.4;
+      for (let crack = 0; crack < 13; crack += 1) {
+        const angle = crack / 13 * Math.PI * 2 + (rnd(seed + crack * 7) - 0.5) * 0.24;
+        const length = 42 + rnd(seed + crack * 11) * 122;
+        boltPath(ctx, mark.x, mark.y, mark.x + Math.cos(angle) * length, mark.y + Math.sin(angle) * length, 4, 9, seed + crack * 31);
+        if (crack % 2 === 0) {
+          const branchDistance = length * (0.35 + rnd(seed + crack * 17) * 0.34);
+          const branchAngle = angle + (rnd(seed + crack * 23) > 0.5 ? 1 : -1) * (0.55 + rnd(seed + crack * 29) * 0.72);
+          const branchX = mark.x + Math.cos(angle) * branchDistance;
+          const branchY = mark.y + Math.sin(angle) * branchDistance;
+          boltPath(ctx, branchX, branchY, branchX + Math.cos(branchAngle) * length * 0.46, branchY + Math.sin(branchAngle) * length * 0.46, 3, 7, seed + crack * 47);
+        }
+      }
+      ctx.strokeStyle = `rgba(202,190,175,${0.36 * crackProgress})`;
+      ctx.lineWidth = 0.9;
+      boltPath(ctx, mark.x - 1, mark.y - 1, mark.x + 4, mark.y + 3, 3, 7, seed + 891);
+      ctx.restore();
+      for (let chip = 0; chip < 20; chip += 1) {
+        const life = Math.min(elapsed, 0.35 + rnd(seed + chip * 53) * 0.35);
+        const angle = rnd(seed + chip * 59) * Math.PI * 2;
+        const speed = 28 + rnd(seed + chip * 61) * 130;
+        const x = mark.x + Math.cos(angle) * speed * life;
+        const y = mark.y + Math.sin(angle) * speed * life + life * life * 320;
+        const alpha = Math.max(0, 1 - life / 0.78);
+        ctx.fillStyle = `rgba(148,139,126,${alpha})`;
+        ctx.fillRect(x, y, 2 + rnd(seed + chip * 67) * 4, 2 + rnd(seed + chip * 71) * 3);
+      }
+      break;
+    }
+    case 'bodyElectricity': {
+      ctx.globalCompositeOperation = 'lighter';
+      const pulse = 0.58 + 0.42 * Math.sin(elapsed * 14 + seed);
+      ctx.strokeStyle = `rgba(105,238,255,${0.82 * pulse})`;
+      ctx.lineWidth = 1.8 + pulse * 1.5;
+      ctx.shadowColor = '#67e8f9';
+      ctx.shadowBlur = 11 + pulse * 9;
+      for (let arc = 0; arc < 8; arc += 1) {
+        const angle = elapsed * (arc % 2 === 0 ? 0.24 : -0.19) + arc * Math.PI / 4;
+        const reachX = Math.cos(angle) * (44 + rnd(seed + arc * 11) * 40);
+        const reachY = Math.sin(angle) * (66 + rnd(seed + arc * 17) * 58);
+        boltPath(ctx, mark.x + Math.cos(angle) * 10, mark.y + Math.sin(angle) * 12, mark.x + reachX, mark.y + reachY, 4, 8, seed + arc * 43 + Math.floor(elapsed * 18));
+      }
+      for (let spark = 0; spark < 16; spark += 1) {
+        const phase = (elapsed * 2.4 + rnd(seed + spark * 47)) % 1;
+        const angle = rnd(seed + spark * 53) * Math.PI * 2;
+        const distance = 18 + phase * (36 + rnd(seed + spark * 59) * 44);
+        ctx.fillStyle = `rgba(225,252,255,${(1 - phase) * pulse})`;
+        ctx.beginPath();
+        ctx.arc(mark.x + Math.cos(angle) * distance, mark.y + Math.sin(angle) * distance, 1 + rnd(seed + spark * 61) * 1.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      break;
+    }
+    case 'ashDisintegration': {
+      const dissolve = Math.min(1, elapsed / 5);
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+      const bodyGlow = ctx.createRadialGradient(mark.x, mark.y, 8, mark.x, mark.y, 92 * intensity);
+      bodyGlow.addColorStop(0, `rgba(88,84,82,${0.28 * (1 - dissolve * 0.62)})`);
+      bodyGlow.addColorStop(0.68, `rgba(57,55,54,${0.14 * (1 - dissolve * 0.62)})`);
+      bodyGlow.addColorStop(1, 'rgba(36,34,33,0)');
+      ctx.fillStyle = bodyGlow;
+      ctx.beginPath();
+      ctx.ellipse(mark.x, mark.y, 58, 105, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'screen';
+      for (let ash = 0; ash < 56; ash += 1) {
+        const life = (elapsed * (0.22 + rnd(seed + ash * 11) * 0.3) + rnd(seed + ash * 17)) % 1;
+        const rise = life * (130 + rnd(seed + ash * 23) * 120);
+        const dissolveOffset = dissolve * (20 + rnd(seed + ash * 29) * 48);
+        const x = mark.x + (rnd(seed + ash * 31) - 0.5) * (44 + dissolveOffset) + Math.sin(elapsed + ash) * 4;
+        const y = mark.y + (rnd(seed + ash * 37) - 0.5) * 120 - rise;
+        const radius = 0.8 + rnd(seed + ash * 41) * 2.3;
+        const alpha = (0.75 - life * 0.55) * Math.max(0.12, dissolve);
+        ctx.fillStyle = ash % 7 === 0 ? `rgba(255,138,48,${alpha})` : `rgba(157,153,147,${alpha * 0.72})`;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
       break;
     }
     case 'flyingDebris':
@@ -3019,21 +3276,11 @@ function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
   stain.addColorStop(0.82, 'rgba(104, 7, 22, 0.52)');
   stain.addColorStop(1, 'rgba(65, 2, 13, 0)');
   ctx.fillStyle = stain;
-  ctx.beginPath();
-  ctx.ellipse(mark.x, mark.y + 3, stainWidth * 1.3, stainHeight * 1.45, 0.08, 0, Math.PI * 2);
+  traceFractalEllipse(ctx, mark.x, mark.y + 3, stainWidth * 1.3, stainHeight * 1.45, seed + 13, 0.21, 56, 0.08);
   ctx.fill();
 
   ctx.fillStyle = 'rgba(77, 2, 16, 0.9)';
-  ctx.beginPath();
-  for (let index = 0; index < 36; index += 1) {
-    const angle = index / 36 * Math.PI * 2;
-    const radius = 0.78 + rnd(seed + index * 7) * 0.42;
-    const x = mark.x + Math.cos(angle) * stainWidth * radius;
-    const y = mark.y + Math.sin(angle) * stainHeight * radius;
-    if (index === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.closePath();
+  traceFractalEllipse(ctx, mark.x, mark.y, stainWidth, stainHeight, seed + 31, 0.28, 64);
   ctx.fill();
 
   // A few deterministic runs and satellites are part of the stain, not independent particles.
@@ -3074,8 +3321,7 @@ function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
 
   ctx.globalCompositeOperation = 'multiply';
   ctx.fillStyle = 'rgba(42, 2, 10, 0.48)';
-  ctx.beginPath();
-  ctx.ellipse(mark.x, mark.y, 8, 5.2, -0.14, 0, Math.PI * 2);
+  traceFractalEllipse(ctx, mark.x, mark.y, 8, 5.2, seed + 47, 0.3, 36, -0.14);
   ctx.fill();
   ctx.globalCompositeOperation = 'screen';
   ctx.fillStyle = 'rgba(255, 186, 190, 0.56)';
@@ -3099,21 +3345,11 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
   diffuse.addColorStop(0.54, `rgba(113, 4, 20, ${0.38 * stainAlpha})`);
   diffuse.addColorStop(1, 'rgba(64, 0, 10, 0)');
   ctx.fillStyle = diffuse;
-  ctx.beginPath();
-  ctx.ellipse(mark.x, mark.y + stainY * 0.18, stainX * 1.9, stainY * 1.65, 0.12, 0, Math.PI * 2);
+  traceFractalEllipse(ctx, mark.x, mark.y + stainY * 0.18, stainX * 1.9, stainY * 1.65, mark.id * 67 + 3, 0.17, 64, 0.12);
   ctx.fill();
 
   ctx.fillStyle = `rgba(85, 2, 17, ${stainAlpha})`;
-  ctx.beginPath();
-  for (let point = 0; point < 32; point += 1) {
-    const angle = (point / 32) * Math.PI * 2;
-    const irregular = 0.84 + rnd(mark.id * 23 + point * 5) * 0.29;
-    const x = mark.x + Math.cos(angle) * stainX * irregular;
-    const y = mark.y + Math.sin(angle) * stainY * irregular;
-    if (point === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.closePath();
+  traceFractalEllipse(ctx, mark.x, mark.y, stainX, stainY, mark.id * 23 + 19, 0.34, 60);
   ctx.fill();
 
   const wetCenter = ctx.createRadialGradient(mark.x - stainX * 0.18, mark.y - stainY * 0.16, 0, mark.x, mark.y, stainX * 1.06);
@@ -3122,24 +3358,14 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
   wetCenter.addColorStop(0.76, 'rgba(48, 1, 10, 0.94)');
   wetCenter.addColorStop(1, 'rgba(30, 1, 5, 0.9)');
   ctx.fillStyle = wetCenter;
-  ctx.beginPath();
-  ctx.ellipse(mark.x, mark.y, Math.max(3, stainX * 0.82), Math.max(2.5, stainY * 0.8), -0.16, 0, Math.PI * 2);
+  traceFractalEllipse(ctx, mark.x, mark.y, Math.max(3, stainX * 0.82), Math.max(2.5, stainY * 0.8), mark.id * 23 + 31, 0.22, 48, -0.16);
   ctx.fill();
 
   // Torn cloth fibers around the dark entry point.
   ctx.fillStyle = 'rgba(19, 7, 9, 0.98)';
   ctx.strokeStyle = 'rgba(207, 139, 124, 0.72)';
   ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  for (let point = 0; point < 20; point += 1) {
-    const angle = (point / 20) * Math.PI * 2;
-    const radius = 5 + rnd(mark.id * 31 + point * 7) * (point % 2 === 0 ? 4.4 : 2.2);
-    const x = mark.x + Math.cos(angle) * radius;
-    const y = mark.y + Math.sin(angle) * radius * 0.72;
-    if (point === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.closePath();
+  traceFractalEllipse(ctx, mark.x, mark.y, 7.4, 5.3, mark.id * 31 + 7, 0.45, 38);
   ctx.fill();
   ctx.stroke();
 
@@ -3149,8 +3375,7 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
   cavity.addColorStop(0.82, 'rgba(41, 8, 15, 0.96)');
   cavity.addColorStop(1, 'rgba(5, 3, 4, 0.98)');
   ctx.fillStyle = cavity;
-  ctx.beginPath();
-  ctx.ellipse(mark.x, mark.y, 3.6, 2.4, -0.12, 0, Math.PI * 2);
+  traceFractalEllipse(ctx, mark.x, mark.y, 3.6, 2.4, mark.id * 31 + 53, 0.34, 34, -0.12);
   ctx.fill();
   ctx.strokeStyle = 'rgba(244, 176, 153, 0.72)';
   ctx.lineWidth = 0.9;
@@ -3172,6 +3397,93 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
   ctx.restore();
   ctx.restore();
   return 0;
+}
+
+function drawArterialPumpJets(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, duration: number): void {
+  const jetWindow = Math.min(duration, 5.2);
+  if (elapsed < 0 || elapsed > jetWindow) return;
+  const pulsePeriod = 0.68;
+  const currentPulse = Math.floor(elapsed / pulsePeriod);
+  const gravity = 650;
+  const floorY = mark.floorY ?? ctx.canvas.height * 0.84;
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  for (let pulseOffset = 0; pulseOffset < 4; pulseOffset += 1) {
+    const pulseIndex = currentPulse - pulseOffset;
+    if (pulseIndex < 0) continue;
+    const pulseSeed = getMarkSeed(mark, pulseIndex * 101 + 819);
+    for (let index = 0; index < 12; index += 1) {
+      const age = elapsed - pulseIndex * pulsePeriod - rnd(pulseSeed + index * 23) * 0.075;
+      if (age < 0 || age > 1.8) continue;
+      const spread = (index / 11 - 0.5) * 0.75;
+      const angle = -Math.PI / 2 + spread + (rnd(pulseSeed + index * 11) - 0.5) * 0.12;
+      const speed = 210 + rnd(pulseSeed + index * 17) * 270;
+      const vx = Math.cos(angle) * speed;
+      const vy = Math.sin(angle) * speed;
+      const x = mark.x + vx * age;
+      const y = mark.y + vy * age + 0.5 * gravity * age * age;
+      const radius = 1.1 + rnd(pulseSeed + index * 29) * 2.4;
+      const previousAge = Math.max(0, age - 0.045);
+      const previousX = mark.x + vx * previousAge;
+      const previousY = mark.y + vy * previousAge + 0.5 * gravity * previousAge * previousAge;
+      const landed = y >= floorY;
+      const pointX = Math.min(ctx.canvas.width - 2, Math.max(2, landed ? x : x));
+      const pointY = landed ? floorY : y;
+      const pulse = age < 0.42 ? Math.sin(Math.PI * Math.min(1, age / 0.42)) : Math.exp(-(age - 0.42) * 0.58);
+      ctx.strokeStyle = `rgba(123, 4, 20, ${Math.max(0, 0.82 * pulse)})`;
+      ctx.lineWidth = radius * (landed ? 0.75 : 0.95);
+      ctx.beginPath();
+      ctx.moveTo(previousX, Math.min(floorY, previousY));
+      ctx.lineTo(pointX, pointY);
+      ctx.stroke();
+      ctx.fillStyle = `rgba(${92 + Math.round(rnd(pulseSeed + index * 31) * 38)}, 3, 17, ${Math.max(0, 0.94 * pulse)})`;
+      ctx.beginPath();
+      ctx.ellipse(pointX, pointY, radius * (landed ? 1.9 : 1.05), radius * (landed ? 0.68 : 1.65), landed ? 0 : angle + Math.PI / 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawArterialFloorPool(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
+  const poolAge = Math.max(0, elapsed - 1.05);
+  if (poolAge <= 0) return;
+  const x = mark.floorX ?? mark.x;
+  const y = mark.floorY ?? ctx.canvas.height * 0.84;
+  const lighting = sampleSurfaceLighting(ctx, x, y);
+  const growth = Math.min(1, Math.sqrt(poolAge / 3.2));
+  const radiusX = 12 + growth * 72;
+  const radiusY = 4 + growth * 20;
+  const seed = getMarkSeed(mark, 9901);
+  ctx.save();
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.globalAlpha = lighting ? 0.6 + (1 - lighting.luminance) * 0.24 : 0.78;
+  const contact = ctx.createRadialGradient(x, y, 0, x, y, radiusX * 1.35);
+  contact.addColorStop(0, 'rgba(38, 2, 10, 0.62)');
+  contact.addColorStop(0.72, 'rgba(65, 3, 14, 0.42)');
+  contact.addColorStop(1, 'rgba(35, 2, 8, 0)');
+  ctx.fillStyle = contact;
+  traceFractalEllipse(ctx, x, y, radiusX * 1.35, radiusY * 1.9, seed + 1, 0.22, 64);
+  ctx.fill();
+
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  const pool = ctx.createRadialGradient(x - radiusX * 0.2, y - radiusY * 0.35, 1, x, y, radiusX);
+  pool.addColorStop(0, 'rgba(112, 5, 24, 0.9)');
+  pool.addColorStop(0.42, 'rgba(72, 2, 17, 0.88)');
+  pool.addColorStop(0.78, 'rgba(45, 1, 10, 0.82)');
+  pool.addColorStop(1, 'rgba(30, 1, 6, 0.72)');
+  ctx.fillStyle = pool;
+  ctx.globalAlpha = lighting ? 0.76 + (1 - lighting.luminance) * 0.16 : 0.88;
+  traceFractalEllipse(ctx, x, y, radiusX, radiusY, seed + 7, 0.3, 72);
+  ctx.fill();
+
+  ctx.globalCompositeOperation = 'overlay';
+  ctx.globalAlpha = lighting ? 0.12 + lighting.highlight * 0.38 : 0.2 + growth * 0.15;
+  ctx.fillStyle = 'rgba(255, 192, 197, 0.72)';
+  traceFractalEllipse(ctx, x - radiusX * 0.18, y - radiusY * 0.38, radiusX * 0.46, Math.max(1, radiusY * 0.16), seed + 13, 0.18, 42, -0.08);
+  ctx.fill();
+  ctx.restore();
 }
 
 function facePoint(
@@ -3941,7 +4253,9 @@ function drawStaticDecal(
   height: number,
   mark: VfxMark,
   draw: (target: CanvasRenderingContext2D) => void,
+  lighting?: SurfaceLightingSample,
 ): void {
+  const transformedCenter = new DOMPoint(mark.x, mark.y).matrixTransform(ctx.getTransform());
   const extent = mark.vfx === 'bulletHole' ? 56 : 216;
   const key = `${mark.id}:${mark.vfx}:${width}x${height}:${Math.round(mark.x)}:${Math.round(mark.y)}:${mark.presetId ?? ''}`;
   let decal = staticDecalCache.get(key);
@@ -3985,12 +4299,82 @@ function drawStaticDecal(
   }
   ctx.save();
   ctx.globalCompositeOperation = 'multiply';
-  ctx.globalAlpha = 0.78;
+  ctx.globalAlpha = lighting ? 0.64 + (1 - lighting.luminance) * 0.2 : 0.78;
   ctx.drawImage(decal, mark.x - extent, mark.y - extent);
   ctx.globalCompositeOperation = 'overlay';
-  ctx.globalAlpha = 0.16;
+  ctx.globalAlpha = lighting ? 0.1 + lighting.highlight * 0.34 : 0.16;
   ctx.drawImage(decal, mark.x - extent, mark.y - extent);
+  if (lighting && lighting.highlight > 0.08) {
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = Math.min(0.16, lighting.highlight * 0.2);
+    ctx.drawImage(decal, mark.x - extent, mark.y - extent);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = Math.min(0.11, 0.025 + lighting.highlight * 0.14);
+    ctx.fillStyle = `rgb(${Math.round(lighting.red)}, ${Math.round(lighting.green)}, ${Math.round(lighting.blue)})`;
+    ctx.beginPath();
+    const sheenRadius = mark.vfx === 'bulletHole' ? 4 : 11;
+    ctx.ellipse(transformedCenter.x + lighting.highlightX, transformedCenter.y + lighting.highlightY, sheenRadius, Math.max(1.2, sheenRadius * 0.23), -0.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.restore();
+}
+
+interface SurfaceLightingSample {
+  red: number;
+  green: number;
+  blue: number;
+  luminance: number;
+  highlight: number;
+  highlightX: number;
+  highlightY: number;
+}
+
+function sampleSurfaceLighting(ctx: CanvasRenderingContext2D, x: number, y: number): SurfaceLightingSample | undefined {
+  const centerX = Math.round(x);
+  const centerY = Math.round(y);
+  const left = Math.max(0, Math.min(ctx.canvas.width - 1, centerX - 4));
+  const top = Math.max(0, Math.min(ctx.canvas.height - 1, centerY - 4));
+  const sampleWidth = Math.max(1, Math.min(9, ctx.canvas.width - left));
+  const sampleHeight = Math.max(1, Math.min(9, ctx.canvas.height - top));
+  try {
+    const pixels = ctx.getImageData(left, top, sampleWidth, sampleHeight).data;
+    let red = 0;
+    let green = 0;
+    let blue = 0;
+    let luminance = 0;
+    let brightest = 0;
+    let brightestX = 0;
+    let brightestY = 0;
+    let count = 0;
+    for (let index = 0; index < pixels.length; index += 4) {
+      if (pixels[index + 3] < 32) continue;
+      red += pixels[index];
+      green += pixels[index + 1];
+      blue += pixels[index + 2];
+      const value = (pixels[index] * 0.299 + pixels[index + 1] * 0.587 + pixels[index + 2] * 0.114) / 255;
+      luminance += value;
+      if (value > brightest) {
+        brightest = value;
+        const pixel = index / 4;
+        brightestX = pixel % sampleWidth;
+        brightestY = Math.floor(pixel / sampleWidth);
+      }
+      count += 1;
+    }
+    if (count === 0) return undefined;
+    const averageLuminance = luminance / count;
+    return {
+      red: red / count,
+      green: green / count,
+      blue: blue / count,
+      luminance: averageLuminance,
+      highlight: Math.max(0, brightest - averageLuminance),
+      highlightX: brightestX - sampleWidth * 0.5,
+      highlightY: brightestY - sampleHeight * 0.5,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Composites blood, wounds, and bullet holes through the clicked frame's light and texture. */
@@ -3999,15 +4383,18 @@ function drawRealisticSurfaceMark(
   width: number,
   height: number,
   mark: VfxMark,
-  draw: (target: CanvasRenderingContext2D) => void,
+  draw: (target: CanvasRenderingContext2D, lighting?: SurfaceLightingSample) => void,
   elapsed = 0,
 ): void {
   if (typeof document === 'undefined') {
     draw(ctx);
     return;
   }
+  const transform = ctx.getTransform();
+  const transformedCenter = new DOMPoint(mark.x, mark.y).matrixTransform(transform);
+  const lighting = sampleSurfaceLighting(ctx, transformedCenter.x, transformedCenter.y);
   if (mark.vfx === 'bulletHole' || (mark.vfx === 'blood' && elapsed >= 1.9 && !mark.bodyAnchor)) {
-    drawStaticDecal(ctx, width, height, mark, draw);
+    drawStaticDecal(ctx, width, height, mark, (target) => draw(target, lighting), lighting);
     return;
   }
   realisticBlendCanvas ??= document.createElement('canvas');
@@ -4018,11 +4405,10 @@ function drawRealisticSurfaceMark(
   }
   const layerCtx = layer.getContext('2d');
   if (!layerCtx) {
-    draw(ctx);
+    draw(ctx, lighting);
     return;
   }
 
-  const transform = ctx.getTransform();
   layerCtx.setTransform(1, 0, 0, 1, 0, 0);
   layerCtx.clearRect(0, 0, width, height);
   layerCtx.setTransform(transform);
@@ -4038,7 +4424,7 @@ function drawRealisticSurfaceMark(
   layerCtx.fill();
   layerCtx.restore();
 
-  draw(layerCtx);
+  draw(layerCtx, lighting);
 
   // Fine deterministic grain breaks up the clean vector edge without allocating particles.
   layerCtx.save();
@@ -4055,9 +4441,8 @@ function drawRealisticSurfaceMark(
   }
   layerCtx.restore();
 
-  const transformedCenter = new DOMPoint(mark.x, mark.y).matrixTransform(transform);
   const transformScale = Math.max(Math.hypot(transform.a, transform.b), Math.hypot(transform.c, transform.d), 1);
-  const effectExtent = mark.vfx === 'squibHit' ? 360 : mark.vfx === 'blood' ? 200 : 96;
+  const effectExtent = mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' ? 360 : mark.vfx === 'blood' ? 200 : 96;
   const extent = effectExtent * transformScale;
   const cropX = Math.max(0, Math.floor(transformedCenter.x - extent));
   const cropY = Math.max(0, Math.floor(transformedCenter.y - extent));
@@ -4070,11 +4455,22 @@ function drawRealisticSurfaceMark(
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.globalCompositeOperation = 'multiply';
-  ctx.globalAlpha = 0.78;
+  ctx.globalAlpha = lighting ? 0.64 + (1 - lighting.luminance) * 0.2 : 0.78;
   ctx.drawImage(layer, cropX, cropY, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
   ctx.globalCompositeOperation = 'overlay';
-  ctx.globalAlpha = 0.16;
+  ctx.globalAlpha = lighting ? 0.1 + lighting.highlight * 0.34 : 0.16;
   ctx.drawImage(layer, cropX, cropY, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
+  if (lighting && lighting.highlight > 0.08) {
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = Math.min(0.16, lighting.highlight * 0.2);
+    ctx.drawImage(layer, cropX, cropY, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
+    ctx.globalAlpha = Math.min(0.11, 0.025 + lighting.highlight * 0.14);
+    ctx.fillStyle = `rgb(${Math.round(lighting.red)}, ${Math.round(lighting.green)}, ${Math.round(lighting.blue)})`;
+    ctx.beginPath();
+    const sheenRadius = mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' ? 16 : 11;
+    ctx.ellipse(transformedCenter.x + lighting.highlightX, transformedCenter.y + lighting.highlightY, sheenRadius, Math.max(1.2, sheenRadius * 0.23), -0.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.restore();
 }
 
@@ -4263,17 +4659,23 @@ export function drawVfxMarks(frame: VfxFrame): void {
     const m = bodyTarget
       ? { ...sourceMark, x: bodyTarget.x, y: bodyTarget.y }
       : sourceMark;
-    const e = videoTime - m.time;
-    if (e < 0) continue;
+    const rawElapsed = videoTime - m.time;
+    if (rawElapsed < 0) continue;
     if (m.vfx === 'title') {
-      if (!m.title || e > m.title.duration) continue;
+      if (!m.title || rawElapsed > m.title.duration) continue;
       ctx.save();
       if (selectionTransform) ctx.transform(selectionTransform.a, selectionTransform.b, selectionTransform.c, selectionTransform.d, selectionTransform.e, selectionTransform.f);
       applyVfxTransform(ctx, m);
-      drawTitleMark(ctx, m, e, width, height);
+      drawTitleMark(ctx, m, rawElapsed, width, height);
       ctx.restore();
       continue;
     }
+    const nominalDuration = getVfxNominalDuration(m.vfx);
+    const duration = m.duration ?? nominalDuration;
+    if (rawElapsed > duration) continue;
+    const e = Number.isFinite(nominalDuration) && Number.isFinite(duration)
+      ? Math.min(nominalDuration * 0.999, rawElapsed / Math.max(0.2, duration) * nominalDuration)
+      : rawElapsed;
     ctx.save();
     applyVfxTransform(ctx, m, bodyTarget);
     const realisticBlend = m.realisticBlend ?? frame.automaticEffectIntegration ?? true;
@@ -4288,7 +4690,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         }
         break;
       case 'bulletHole':
-        if (realisticBlend) drawRealisticSurfaceMark(ctx, width, height, m, (target) => drawBulletHole(target, m));
+        if (realisticBlend) drawRealisticSurfaceMark(ctx, width, height, m, (target, lighting) => drawBulletHole(target, m, lighting));
         else drawBulletHole(ctx, m);
         break;
       case 'teleport':
@@ -4323,6 +4725,23 @@ export function drawVfxMarks(frame: VfxFrame): void {
         } else {
           bloodParticleBudget -= drawBlood(ctx);
         }
+        break;
+      }
+      case 'arterialPump': {
+        let spawned = 0;
+        if (realisticBlend) {
+          drawRealisticSurfaceMark(ctx, width, height, m, (target) => {
+            spawned = drawSquibHit(target, m, e, Math.min(24, squibParticleBudget));
+          }, e);
+        } else {
+          spawned = drawSquibHit(ctx, m, e, Math.min(24, squibParticleBudget));
+        }
+        squibParticleBudget -= spawned;
+        const screenOrigin = new DOMPoint(m.x, m.y).matrixTransform(ctx.getTransform());
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        drawArterialPumpJets(ctx, { ...m, x: screenOrigin.x, y: screenOrigin.y }, rawElapsed, duration);
+        ctx.restore();
         break;
       }
       case 'cinemaBokeh':
@@ -4385,6 +4804,13 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'muzzleSmoke':
         if (e <= (m.vfx === 'dustPlume' ? 2.8 : 2.2)) drawAtmosphereAction(ctx, m, e, width, height);
         break;
+      case 'fireSparks':
+      case 'volumetricSmoke':
+      case 'wallCracks':
+      case 'bodyElectricity':
+      case 'ashDisintegration':
+        drawAtmosphereAction(ctx, m, e, width, height);
+        break;
       case 'cinematicRain':
         if (e <= 2.6) drawAtmosphereAction(ctx, m, e, width, height);
         break;
@@ -4396,6 +4822,12 @@ export function drawVfxMarks(frame: VfxFrame): void {
         break;
     }
     ctx.restore();
+    if (m.vfx === 'arterialPump') {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      drawArterialFloorPool(ctx, sourceMark, rawElapsed);
+      ctx.restore();
+    }
   }
 
   if (pendingTelekinesis && videoTime >= pendingTelekinesis.time) {
@@ -4474,8 +4906,13 @@ export function getVfxCamera(marks: VfxMark[], videoTime: number): VfxCamera {
   let shakeY = 0;
   let zoom = 1;
   for (const m of marks) {
-    const e = videoTime - m.time;
-    if (e < 0) continue;
+    const rawElapsed = videoTime - m.time;
+    const nominalDuration = getVfxNominalDuration(m.vfx);
+    const duration = m.vfx === 'title' ? m.title?.duration ?? 4.5 : m.duration ?? nominalDuration;
+    if (rawElapsed < 0 || rawElapsed > duration) continue;
+    const e = Number.isFinite(nominalDuration) && Number.isFinite(duration)
+      ? rawElapsed / Math.max(0.2, duration) * nominalDuration
+      : rawElapsed;
     const pairedCameraShake = marks.some((candidate) => candidate.vfx === 'cameraShake' && Math.abs(candidate.time - m.time) < 0.12 && Math.hypot(candidate.x - m.x, candidate.y - m.y) < 80);
     if (m.vfx === 'muzzle' && e < 0.15) {
       const amp = pairedCameraShake ? 0 : (m.weapon === 'shotgun' || m.weapon === 'sniper' || m.weapon === 'assaultRifle' ? 12 : 6) * (1 - e / 0.15);

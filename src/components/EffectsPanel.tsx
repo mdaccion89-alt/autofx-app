@@ -62,7 +62,10 @@ interface EffectsPanelProps {
   titlePlacementArmed: boolean;
   selectedTitleId: number | null;
   selectedTitle: VfxTitle | null;
+  selectedMarkDuration: number | null;
+  selectedMarkMaxDuration: number;
   selectedMarkTransform: { rotation: number; flipX: boolean; flipY: boolean } | null;
+  onSelectedMarkDurationChange: (duration: number) => void;
   onRotateSelectedMark: (degrees: number) => void;
   onFlipSelectedMark: (axis: 'x' | 'y') => void;
   onPlaceTitle: (title: VfxTitle) => void;
@@ -145,7 +148,10 @@ export default function EffectsPanel({
   titlePlacementArmed,
   selectedTitleId,
   selectedTitle,
+  selectedMarkDuration,
+  selectedMarkMaxDuration,
   selectedMarkTransform,
+  onSelectedMarkDurationChange,
   onRotateSelectedMark,
   onFlipSelectedMark,
   onPlaceTitle,
@@ -207,8 +213,8 @@ export default function EffectsPanel({
         )}
         <span className="min-w-0 flex-1 truncate">
           {posePersonDetected
-            ? 'Motor v1.4.3 • Pose AI: Listo (Cuerpo Enganchado)'
-            : `Motor v1.4.3 • Pose AI: ${poseTrackingStatus === 'loading' ? 'Cargando' : poseTrackingStatus === 'error' ? 'No disponible' : poseTrackingStatus === 'ready' ? 'Buscando cuerpo' : 'En espera'}`}
+            ? 'Motor v1.4.4 • Pose AI: Listo (Cuerpo Enganchado)'
+            : `Motor v1.4.4 • Pose AI: ${poseTrackingStatus === 'loading' ? 'Cargando' : poseTrackingStatus === 'error' ? 'No disponible' : poseTrackingStatus === 'ready' ? 'Buscando cuerpo' : 'En espera'}`}
         </span>
       </div>
       {faceTrackingStatus !== 'idle' && (
@@ -258,6 +264,15 @@ export default function EffectsPanel({
               <button type="button" onClick={() => onFlipSelectedMark('x')} aria-pressed={selectedMarkTransform.flipX} className={`rounded-md border px-3 py-2 text-left text-xs font-semibold transition ${selectedMarkTransform.flipX ? 'border-neon-cyan bg-neon-cyan/15 text-cyan-100' : 'border-night-600 bg-night-850 text-gray-200 hover:border-neon-cyan/50'}`}>⇄ Voltear Horizontal (Flip X)</button>
               <button type="button" onClick={() => onFlipSelectedMark('y')} aria-pressed={selectedMarkTransform.flipY} className={`rounded-md border px-3 py-2 text-left text-xs font-semibold transition ${selectedMarkTransform.flipY ? 'border-neon-cyan bg-neon-cyan/15 text-cyan-100' : 'border-night-600 bg-night-850 text-gray-200 hover:border-neon-cyan/50'}`}>⇅ Voltear Vertical (Flip Y)</button>
             </div>
+            {selectedMarkDuration !== null && (
+              <label className="mt-3 block rounded-md border border-night-600 bg-night-900/80 px-2.5 py-2">
+                <span className="mb-1.5 flex items-center justify-between gap-2 text-[10px] text-gray-300">
+                  <span>Duración / Estirar efecto</span>
+                  <span className="font-mono tabular-nums text-cyan-200">{selectedMarkDuration.toFixed(1)} s</span>
+                </span>
+                <input type="range" min="0.2" max={Math.max(0.2, selectedMarkMaxDuration)} step="0.1" value={Math.min(selectedMarkDuration, Math.max(0.2, selectedMarkMaxDuration))} onChange={(event) => onSelectedMarkDurationChange(Number(event.target.value))} aria-label="Duración del efecto seleccionado" className="w-full accent-cyan-400" />
+              </label>
+            )}
           </section>
         )}
         {tab === 'auto' && (
