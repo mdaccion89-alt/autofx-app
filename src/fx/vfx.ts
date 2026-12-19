@@ -229,6 +229,15 @@ const bloodFamilies = [
   { id: 'drippingBlood', label: 'Dripping Blood', color: '#b91c1c' },
   { id: 'zombieIchor', label: 'Zombie Dark Ichor', color: '#365314' },
 ];
+
+export const ARTERIAL_BLOOD_WOUND_PRESETS: HollywoodVfxPreset[] = [
+  { id: 'arterial-wound-pulsing-jet', category: 'blood-gore', effect: 'arterialPump', name: 'Agujero Bombeo Arterial (Chorro Pulsante)', family: 'arterial-pulse-streams', seed: 48101, viscosity: 0.72, sprayAngle: 0, intensity: 1, color: '#8f071b', tags: ['arterial', 'pulsing', 'bullet wound', 'blood'] },
+  { id: 'arterial-wound-slow-ooze', category: 'blood-gore', effect: 'arterialPump', name: 'Agujero Sangrando Lento (Escurrimiento Espeso)', family: 'slow-ooze', seed: 48102, viscosity: 1.65, sprayAngle: 90, intensity: 0.88, color: '#5b0613', tags: ['slow', 'ooze', 'thick', 'bullet wound', 'blood'] },
+  { id: 'arterial-wound-double-chest', category: 'blood-gore', effect: 'arterialPump', name: 'Doble Impacto en Pecho (Bombeo Doble)', family: 'double-chest', seed: 48103, viscosity: 1, sprayAngle: 0, intensity: 0.94, color: '#780718', tags: ['double', 'chest', 'bullet wound', 'blood'] },
+  { id: 'arterial-wound-neck-shoulder', category: 'blood-gore', effect: 'arterialPump', name: 'Herida de Cuello / Hombro (Spray + Goteo)', family: 'neck-shoulder-spray', seed: 48104, viscosity: 0.62, sprayAngle: 24, intensity: 0.96, color: '#a10b20', tags: ['neck', 'shoulder', 'mist', 'drip', 'bullet wound', 'blood'] },
+  { id: 'arterial-wound-abdomen', category: 'blood-gore', effect: 'arterialPump', name: 'Disparo en Abdomen (Mancha Expansiva + Goteo)', family: 'abdomen-soak', seed: 48105, viscosity: 1.18, sprayAngle: 90, intensity: 0.9, color: '#6e0718', tags: ['abdomen', 'soak', 'drip', 'bullet wound', 'blood'] },
+  { id: 'arterial-wound-head-trickle', category: 'blood-gore', effect: 'arterialPump', name: 'Agujero en Cabeza / Frente (Hilo de Sangre)', family: 'head-trickle', seed: 48106, viscosity: 0.9, sprayAngle: 90, intensity: 0.76, color: '#75091c', tags: ['head', 'forehead', 'trickle', 'bullet wound', 'blood'] },
+];
 const bloodViscosities = [0.55, 0.8, 1, 1.3, 1.65];
 const atmosphereFamilies: Array<{ id: Extract<VfxId, 'shatteredGlass' | 'flyingDebris' | 'dustPlume' | 'cinematicRain' | 'embers' | 'laserBeam' | 'forcePush' | 'muzzleSmoke'>; label: string; color: string; tags: string[] }> = [
   { id: 'shatteredGlass', label: 'Shattered Glass', color: '#a5f3fc', tags: ['glass', 'crack', 'shard'] },
@@ -242,6 +251,7 @@ const atmosphereFamilies: Array<{ id: Extract<VfxId, 'shatteredGlass' | 'flyingD
 ];
 
 export const HOLLYWOOD_VFX_PRESETS: HollywoodVfxPreset[] = [
+  ...ARTERIAL_BLOOD_WOUND_PRESETS,
   ...WEAPONS.flatMap((weapon) => muzzleGeometries.flatMap((geometry, geometryIndex) => hollywoodAngles.map((firingAngle, angleIndex) => ({
     id: `muzzle:${weapon.id}:${geometry.id}:${firingAngle}`,
     category: 'muzzle-explosion' as const,
@@ -298,7 +308,7 @@ const hollywoodPresetIndex = new Map(HOLLYWOOD_VFX_PRESETS.map((preset) => [pres
 export const HOLLYWOOD_VFX_PRESET_COUNTS = {
   muzzle: WEAPONS.length * muzzleGeometries.length * hollywoodAngles.length,
   explosion: explosionFamilies.length * 8,
-  blood: bloodFamilies.length * bloodViscosities.length * 5,
+  blood: bloodFamilies.length * bloodViscosities.length * 5 + ARTERIAL_BLOOD_WOUND_PRESETS.length,
   atmosphere: atmosphereFamilies.length * 13,
   total: HOLLYWOOD_VFX_PRESETS.length,
 };
@@ -426,6 +436,16 @@ export interface SurfaceLumaPyramid {
   levels: Array<{ data: Uint8Array; width: number; height: number; scale: number }>;
 }
 
+export interface VfxKeyframePath {
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  startTime: number;
+  duration: number;
+  easing: 'linear' | 'easeInOut';
+}
+
 export interface VfxMark {
   id: number;
   vfx: VfxId;
@@ -475,6 +495,21 @@ export interface VfxMark {
   objectRemoval?: ObjectRemovalSelection;
   /** Editable text overlay rendered on the title track. */
   title?: VfxTitle;
+  /** Optional, deterministic two-point screen-space animation path. */
+  keyframePath?: VfxKeyframePath;
+}
+
+export function getVfxMarkPositionAtTime(mark: VfxMark, time: number): { x: number; y: number } {
+  const path = mark.keyframePath;
+  if (!path) return { x: mark.x, y: mark.y };
+  const progress = path.duration > 0
+    ? Math.max(0, Math.min(1, (time - path.startTime) / path.duration))
+    : time < path.startTime ? 0 : 1;
+  const eased = path.easing === 'linear' ? progress : progress * progress * (3 - 2 * progress);
+  return {
+    x: path.startX + (path.endX - path.startX) * eased,
+    y: path.startY + (path.endY - path.startY) * eased,
+  };
 }
 
 export type VfxTitlePreset = 'lowerThird' | 'viralSubtitle' | 'cinematic' | 'credits';
@@ -513,6 +548,16 @@ export function isBodyTrackedVfx(id: VfxId | null): id is 'blood' | 'squibHit' |
 export function isOpticalSurfaceVfx(id: VfxId | null): boolean {
   return id === 'bulletHole' || id === 'blood' || id === 'squibHit' || id === 'arterialPump'
     || id === 'bodyElectricity' || id === 'greenVeins' || id === 'faceWound';
+}
+
+/** Wounds remain locked to the placement coordinate unless the user adds a keyframe path. */
+export function isStaticLockedWoundVfx(id: VfxId | null): boolean {
+  return id === 'blood' || id === 'bulletHole' || id === 'squibHit' || id === 'arterialPump' || id === 'faceWound';
+}
+
+/** Optical tracking stays enabled for non-wound surface effects such as body electricity and veins. */
+export function isOpticalSurfaceTrackableVfx(id: VfxId | null): boolean {
+  return isOpticalSurfaceVfx(id) && !isStaticLockedWoundVfx(id);
 }
 
 const POSE_BODY_SEGMENTS: Array<{ id: PoseBodySegment; start: number; end: number }> = [
@@ -3970,46 +4015,146 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
 }
 
 function drawArterialPumpJets(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, duration: number): void {
-  const jetWindow = Math.min(duration, 0.15);
-  if (elapsed < 0 || elapsed >= jetWindow) return;
-  const pulsePeriod = 0.68;
+  if (elapsed < 0 || elapsed > duration) return;
+  const preset = getVfxPresetForMark(mark);
+  const family = preset?.family ?? 'arterial-pulse-streams';
+  const floorY = Math.min(ctx.canvas.height - 2, mark.floorY ?? ctx.canvas.height * 0.84);
+  const emitters = family === 'double-chest' ? [mark.x - 14, mark.x + 14] : [mark.x];
+  const gravity = 590;
+  const pulsePeriod = family === 'arterial-pulse-streams' || family === 'double-chest' ? 0.68
+    : family === 'neck-shoulder-spray' ? 0.16
+      : family === 'abdomen-soak' ? 0.34
+        : family === 'head-trickle' ? 0.38 : 0.46;
+  const dropsPerPulse = family === 'arterial-pulse-streams' ? 10
+    : family === 'double-chest' ? 7
+      : family === 'neck-shoulder-spray' ? 2
+        : family === 'abdomen-soak' ? 3
+          : family === 'head-trickle' ? 1 : 2;
+  const dropLifetime = family === 'arterial-pulse-streams' || family === 'double-chest' ? 1.65 : 1.9;
   const currentPulse = Math.floor(elapsed / pulsePeriod);
-  const gravity = 650;
-  const floorY = mark.floorY ?? ctx.canvas.height * 0.84;
+  const pulseCount = Math.ceil(dropLifetime / pulsePeriod) + 1;
+
+  const drawDrop = (x: number, y: number, vx: number, vy: number, age: number, radius: number, seed: number, opacity: number) => {
+    if (age < 0 || age > dropLifetime) return;
+    const nextAge = Math.max(0, age - 0.04);
+    const rawY = y + vy * age + 0.5 * gravity * age * age;
+    const landed = rawY >= floorY;
+    const pointY = landed ? floorY - radius * 0.2 : rawY;
+    const pointX = Math.max(2, Math.min(ctx.canvas.width - 2, x + vx * age));
+    const previousY = Math.min(floorY, y + vy * nextAge + 0.5 * gravity * nextAge * nextAge);
+    const previousX = Math.max(2, Math.min(ctx.canvas.width - 2, x + vx * nextAge));
+    const fade = Math.min(1, age * 7) * Math.max(0, 1 - Math.max(0, age - dropLifetime * 0.72) / (dropLifetime * 0.28));
+    ctx.strokeStyle = `rgba(91, 2, 15, ${opacity * fade * (landed ? 0.42 : 0.82)})`;
+    ctx.lineWidth = radius * (landed ? 0.8 : 0.72);
+    ctx.beginPath();
+    ctx.moveTo(previousX, previousY);
+    ctx.lineTo(pointX, pointY);
+    ctx.stroke();
+    ctx.fillStyle = `rgba(${74 + Math.round(rnd(seed + 5) * 33)}, 2, 14, ${opacity * fade * 0.94})`;
+    ctx.beginPath();
+    ctx.ellipse(pointX, pointY, radius * (landed ? 1.8 : 0.84), radius * (landed ? 0.62 : 1.6), landed ? 0 : Math.atan2(vy + gravity * age, vx) + Math.PI / 2, 0, Math.PI * 2);
+    ctx.fill();
+    if (!landed && radius > 2.1) {
+      ctx.globalCompositeOperation = 'screen';
+      ctx.fillStyle = `rgba(255, 174, 177, ${opacity * fade * 0.28})`;
+      ctx.beginPath();
+      ctx.ellipse(pointX - radius * 0.2, pointY - radius * 0.32, radius * 0.25, radius * 0.65, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+    }
+  };
+
+  const drawTaperedStream = (x: number, y: number, length: number, thickness: number, seed: number, opacity = 0.88) => {
+    if (length <= 1) return;
+    const endY = Math.min(floorY, y + length);
+    const actualLength = endY - y;
+    if (actualLength <= 1) return;
+    const swayA = (rnd(seed + 1) - 0.5) * 4;
+    const swayB = (rnd(seed + 2) - 0.5) * 7;
+    const swayC = (rnd(seed + 3) - 0.5) * 8;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = `rgba(72, 2, 14, ${opacity})`;
+    ctx.lineWidth = thickness;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(x + swayA, y + actualLength * 0.34, x + swayB, y + actualLength * 0.66);
+    ctx.quadraticCurveTo(x + swayC, y + actualLength * 0.9, x + swayC, endY);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(207, 38, 55, ${opacity * 0.36})`;
+    ctx.lineWidth = Math.max(0.55, thickness * 0.22);
+    ctx.beginPath();
+    ctx.moveTo(x - thickness * 0.18, y + 2);
+    ctx.quadraticCurveTo(x + swayA - thickness * 0.18, y + actualLength * 0.34, x + swayB - thickness * 0.18, y + actualLength * 0.66);
+    ctx.quadraticCurveTo(x + swayC - thickness * 0.18, y + actualLength * 0.9, x + swayC - thickness * 0.18, endY - 1);
+    ctx.stroke();
+  };
+
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
-  for (let pulseOffset = 0; pulseOffset < 4; pulseOffset += 1) {
-    const pulseIndex = currentPulse - pulseOffset;
-    if (pulseIndex < 0) continue;
-    const pulseSeed = getMarkSeed(mark, pulseIndex * 101 + 819);
-    for (let index = 0; index < 12; index += 1) {
-      const age = elapsed - pulseIndex * pulsePeriod - rnd(pulseSeed + index * 23) * 0.075;
-      if (age < 0 || age > 1.8) continue;
-      const spread = (index / 11 - 0.5) * 0.75;
-      const angle = -Math.PI / 2 + spread + (rnd(pulseSeed + index * 11) - 0.5) * 0.12;
-      const speed = 210 + rnd(pulseSeed + index * 17) * 270;
-      const vx = Math.cos(angle) * speed;
-      const vy = Math.sin(angle) * speed;
-      const x = mark.x + vx * age;
-      const y = mark.y + vy * age + 0.5 * gravity * age * age;
-      const radius = 1.1 + rnd(pulseSeed + index * 29) * 2.4;
-      const previousAge = Math.max(0, age - 0.045);
-      const previousX = mark.x + vx * previousAge;
-      const previousY = mark.y + vy * previousAge + 0.5 * gravity * previousAge * previousAge;
-      const landed = y >= floorY;
-      const pointX = Math.min(ctx.canvas.width - 2, Math.max(2, landed ? x : x));
-      const pointY = landed ? floorY : y;
-      const pulse = age < 0.42 ? Math.sin(Math.PI * Math.min(1, age / 0.42)) : Math.exp(-(age - 0.42) * 0.58);
-      ctx.strokeStyle = `rgba(123, 4, 20, ${Math.max(0, 0.82 * pulse)})`;
-      ctx.lineWidth = radius * (landed ? 0.75 : 0.95);
-      ctx.beginPath();
-      ctx.moveTo(previousX, Math.min(floorY, previousY));
-      ctx.lineTo(pointX, pointY);
-      ctx.stroke();
-      ctx.fillStyle = `rgba(${92 + Math.round(rnd(pulseSeed + index * 31) * 38)}, 3, 17, ${Math.max(0, 0.94 * pulse)})`;
-      ctx.beginPath();
-      ctx.ellipse(pointX, pointY, radius * (landed ? 1.9 : 1.05), radius * (landed ? 0.68 : 1.65), landed ? 0 : angle + Math.PI / 2, 0, Math.PI * 2);
-      ctx.fill();
+
+  if (family === 'arterial-pulse-streams' || family === 'double-chest') {
+    for (let emitterIndex = 0; emitterIndex < emitters.length; emitterIndex += 1) {
+      const emitterX = emitters[emitterIndex];
+      for (let pulseOffset = 0; pulseOffset < pulseCount; pulseOffset += 1) {
+        const pulseIndex = currentPulse - pulseOffset;
+        if (pulseIndex < 0) continue;
+        const pulseSeed = getMarkSeed(mark, pulseIndex * 101 + 819 + emitterIndex * 131);
+        for (let index = 0; index < dropsPerPulse; index += 1) {
+          const delay = rnd(pulseSeed + index * 23) * 0.11;
+          const age = elapsed - pulseIndex * pulsePeriod - delay;
+          const spread = (index / Math.max(1, dropsPerPulse - 1) - 0.5) * (family === 'double-chest' ? 0.46 : 0.72);
+          const angle = -Math.PI / 2 + spread + (rnd(pulseSeed + index * 11) - 0.5) * 0.08;
+          const speed = 190 + rnd(pulseSeed + index * 17) * (family === 'double-chest' ? 210 : 260);
+          drawDrop(emitterX, mark.y + 1, Math.cos(angle) * speed, Math.sin(angle) * speed, age, 1.1 + rnd(pulseSeed + index * 29) * 2.2, pulseSeed + index * 31, 0.96);
+        }
+      }
+    }
+  } else {
+    for (const [emitterIndex, emitterX] of emitters.entries()) {
+      if (family === 'slow-ooze') {
+        drawTaperedStream(emitterX, mark.y + 6, 18 + elapsed * 20, 4.1, getMarkSeed(mark, 840 + emitterIndex), 0.92);
+      } else if (family === 'neck-shoulder-spray') {
+        if (elapsed <= 0.72) {
+          const mistSeed = getMarkSeed(mark, 910 + emitterIndex);
+          for (let index = 0; index < 22; index += 1) {
+            const angle = -Math.PI / 2 + (rnd(mistSeed + index * 3) - 0.5) * 1.65;
+            const speed = 90 + rnd(mistSeed + index * 7) * 250;
+            drawDrop(emitterX, mark.y, Math.cos(angle) * speed, Math.sin(angle) * speed, elapsed - rnd(mistSeed + index * 11) * 0.06, 0.65 + rnd(mistSeed + index * 13) * 1.1, mistSeed + index, 0.62);
+          }
+        }
+        drawTaperedStream(emitterX, mark.y + 5, 20 + elapsed * 19, 3.4, getMarkSeed(mark, 920 + emitterIndex), 0.9);
+      } else if (family === 'abdomen-soak') {
+        const soak = Math.min(1, elapsed / 4.5);
+        const stainRadiusX = 10 + soak * 28;
+        const stainRadiusY = 6 + soak * 18;
+        const stain = ctx.createRadialGradient(emitterX, mark.y + 8, 1, emitterX, mark.y + 8, stainRadiusX);
+        stain.addColorStop(0, `rgba(54, 2, 12, ${0.72 * soak})`);
+        stain.addColorStop(0.68, `rgba(92, 4, 17, ${0.44 * soak})`);
+        stain.addColorStop(1, 'rgba(50, 0, 8, 0)');
+        ctx.globalCompositeOperation = 'multiply';
+        ctx.fillStyle = stain;
+        traceFractalEllipse(ctx, emitterX, mark.y + 9, stainRadiusX, stainRadiusY, getMarkSeed(mark, 930 + emitterIndex), 0.24, 42, 0.08);
+        ctx.fill();
+        ctx.globalCompositeOperation = 'source-over';
+        drawTaperedStream(emitterX, mark.y + 12, 12 + elapsed * 17, 3.1, getMarkSeed(mark, 940 + emitterIndex), 0.88);
+      } else {
+        drawTaperedStream(emitterX, mark.y + 4, 14 + elapsed * 22, 1.65, getMarkSeed(mark, 950 + emitterIndex), 0.86);
+      }
+
+      for (let pulseOffset = 0; pulseOffset < pulseCount; pulseOffset += 1) {
+        const pulseIndex = currentPulse - pulseOffset;
+        if (pulseIndex < 0) continue;
+        const pulseSeed = getMarkSeed(mark, pulseIndex * 101 + 977 + emitterIndex * 131);
+        for (let index = 0; index < dropsPerPulse; index += 1) {
+          const age = elapsed - pulseIndex * pulsePeriod - rnd(pulseSeed + index * 19) * 0.08;
+          const drift = (rnd(pulseSeed + index * 23) - 0.5) * (family === 'head-trickle' ? 7 : 15);
+          const speed = family === 'slow-ooze' ? 38 + rnd(pulseSeed + index * 29) * 42
+            : family === 'head-trickle' ? 58 + rnd(pulseSeed + index * 29) * 38
+              : 76 + rnd(pulseSeed + index * 29) * 64;
+          drawDrop(emitterX + drift, mark.y + 5, drift * 0.16, speed, age, family === 'slow-ooze' ? 2.1 : family === 'head-trickle' ? 1.1 : 1.65, pulseSeed + index, family === 'head-trickle' ? 0.8 : 0.94);
+        }
+      }
     }
   }
   ctx.restore();
@@ -4958,7 +5103,7 @@ function isCachedSurfaceWound(mark: VfxMark): boolean {
     || mark.vfx === 'arterialPump'
     || mark.vfx === 'faceWound'
     || mark.vfx === 'greenVeins'
-    || (mark.vfx === 'blood' && (!!mark.surfaceTrack || !!mark.bodyAnchor));
+    || mark.vfx === 'blood';
 }
 
 function getStaticSurfaceWoundExtent(mark: VfxMark): number {
@@ -5010,8 +5155,15 @@ export function prepareStaticSurfaceWound(mark: VfxMark, width: number, height: 
       drawWeldedBodyBlood(context, localMark, 0.15, 0);
       break;
     case 'squibHit':
-    case 'arterialPump':
       drawSquibHit(context, localMark, 0.15, 0);
+      break;
+    case 'arterialPump':
+      if (getVfxPresetForMark(mark)?.family === 'double-chest') {
+        drawSquibHit(context, { ...localMark, id: mark.id * 2 + 1, x: -14 }, 0.15, 0);
+        drawSquibHit(context, { ...localMark, id: mark.id * 2 + 2, x: 14 }, 0.15, 0);
+      } else {
+        drawSquibHit(context, localMark, 0.15, 0);
+      }
       break;
     case 'faceWound': {
       const faceWidth = Math.max(42, Math.min(width * 0.11, height * 0.22));
@@ -5047,7 +5199,7 @@ function drawCachedSurfaceWound(
   realisticBlend: boolean,
   particleBudget = 30,
 ): number {
-  const hasInitialBurst = mark.vfx === 'blood' || mark.vfx === 'squibHit' || mark.vfx === 'arterialPump';
+  const hasInitialBurst = mark.vfx === 'blood' || mark.vfx === 'squibHit';
   if (hasInitialBurst && elapsed < 0.15) {
     return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
   }
@@ -5249,9 +5401,11 @@ export function drawVfxMarks(frame: VfxFrame): void {
   let bloodParticleBudget = 120;
   let squibParticleBudget = 72;
   for (const sourceMark of marks) {
-    const surfaceTarget = surfaceTargets?.get(sourceMark.id);
-    const bodyTarget = surfaceTarget ? undefined : bodyTargets?.get(sourceMark.id);
-    const m = sourceMark;
+    const position = getVfxMarkPositionAtTime(sourceMark, videoTime);
+    const m = sourceMark.keyframePath ? { ...sourceMark, ...position } : sourceMark;
+    const canUseTrackTargets = !sourceMark.keyframePath && !isStaticLockedWoundVfx(sourceMark.vfx);
+    const surfaceTarget = canUseTrackTargets ? surfaceTargets?.get(sourceMark.id) : undefined;
+    const bodyTarget = surfaceTarget || !canUseTrackTargets ? undefined : bodyTargets?.get(sourceMark.id);
     const rawElapsed = videoTime - m.time;
     if (rawElapsed < 0) continue;
     if (m.vfx === 'title') {
@@ -5305,25 +5459,16 @@ export function drawVfxMarks(frame: VfxFrame): void {
         drawTelekinesis(ctx, m, e);
         break;
       case 'blood': {
-        if (m.surfaceTrack || m.bodyAnchor) {
-          bloodParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, bloodParticleBudget);
-        } else if (realisticBlend && e >= 1.9) {
-          const transformedCenter = new DOMPoint(m.x, m.y).matrixTransform(ctx.getTransform());
-          const lighting = sampleSurfaceLighting(ctx, transformedCenter.x, transformedCenter.y);
-          drawStaticDecal(ctx, width, height, m, (target) => {
-            drawCinematicBlood(target, m, e, 8);
-          }, lighting);
-        } else {
-          bloodParticleBudget -= drawCinematicBlood(ctx, m, e, bloodParticleBudget);
-        }
+        bloodParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, bloodParticleBudget);
         break;
       }
       case 'arterialPump': {
         squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget));
         const screenOrigin = new DOMPoint(m.x, m.y).matrixTransform(ctx.getTransform());
+        const screenFloor = new DOMPoint(m.floorX ?? m.x, m.floorY ?? height * 0.84).matrixTransform(ctx.getTransform());
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-        drawArterialPumpJets(ctx, { ...m, x: screenOrigin.x, y: screenOrigin.y }, rawElapsed, duration);
+        drawArterialPumpJets(ctx, { ...m, x: screenOrigin.x, y: screenOrigin.y, floorY: screenFloor.y }, rawElapsed, duration);
         ctx.restore();
         break;
       }
@@ -5343,7 +5488,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         break;
       case 'zombieEyes':
       {
-        const target = (!surfaceTarget ? faceTargets?.get(m.id) : undefined) ?? {
+        const target = (!surfaceTarget && !m.keyframePath ? faceTargets?.get(m.id) : undefined) ?? {
           landmarks: createApproximateFaceLandmarks(m, width, height),
           landmarkIndex: m.faceAnchor?.landmarkIndex ?? 205,
         };
@@ -5421,17 +5566,21 @@ export function drawVfxMarks(frame: VfxFrame): void {
       if (selected.vfx === 'title' && selectionTransform) {
         ctx.transform(selectionTransform.a, selectionTransform.b, selectionTransform.c, selectionTransform.d, selectionTransform.e, selectionTransform.f);
       }
-      const selectedSurfaceTarget = surfaceTargets?.get(selected.id);
-      const selectedBodyTarget = selectedSurfaceTarget ? undefined : bodyTargets?.get(selected.id);
+      const selectedPosition = getVfxMarkPositionAtTime(selected, videoTime);
+      const selectedMark = selected.keyframePath ? { ...selected, ...selectedPosition } : selected;
+      const canUseTrackTargets = !selected.keyframePath && !isStaticLockedWoundVfx(selected.vfx);
+      const selectedSurfaceTarget = canUseTrackTargets ? surfaceTargets?.get(selected.id) : undefined;
+      const selectedBodyTarget = selectedSurfaceTarget || !canUseTrackTargets ? undefined : bodyTargets?.get(selected.id);
       const selectedTarget = selectedSurfaceTarget ?? selectedBodyTarget;
       const selectionMark = selectedTarget
         ? {
-            ...selected,
+            ...selectedMark,
             x: selectedTarget.x,
             y: selectedTarget.y,
           }
-        : selected;
-      const geometry = getVfxSelectionGeometry(selectionMark, width, height, faceTargets?.get(selected.id), selectedTarget);
+        : selectedMark;
+      const selectedFaceTarget = selected.keyframePath ? undefined : faceTargets?.get(selected.id);
+      const geometry = getVfxSelectionGeometry(selectionMark, width, height, selectedFaceTarget, selectedTarget);
       const handleSize = Math.max(12, Math.min(width, height) * 0.025);
       ctx.strokeStyle = '#67e8f9';
       ctx.fillStyle = '#ecfeff';
