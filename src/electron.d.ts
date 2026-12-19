@@ -16,5 +16,10 @@ declare global {
       restartAndInstall: () => Promise<boolean>;
       getUpdateStatus: () => Promise<AutoFxUpdateStatus | null>;
     };
+    autoFxWindow?: {
+      minimize: () => Promise<void>;
+      toggleMaximize: () => Promise<boolean>;
+      close: () => Promise<void>;
+    };
   }
 }

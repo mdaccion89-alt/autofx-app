@@ -18,3 +18,15 @@ contextBridge.exposeInMainWorld('autoFxUpdater', {
     return ipcRenderer.invoke('autofx:get-update-status');
   },
 });
+
+contextBridge.exposeInMainWorld('autoFxWindow', {
+  minimize() {
+    return ipcRenderer.invoke('autofx:window-minimize');
+  },
+  toggleMaximize() {
+    return ipcRenderer.invoke('autofx:window-toggle-maximize');
+  },
+  close() {
+    return ipcRenderer.invoke('autofx:window-close');
+  },
+});

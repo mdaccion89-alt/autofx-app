@@ -1,4 +1,4 @@
-import { Clapperboard, Upload, Download, Loader2, Save, FolderOpen, Crop, Settings, RefreshCw } from 'lucide-react';
+import { Clapperboard, Upload, Download, Loader2, Save, FolderOpen, Crop, Settings, RefreshCw, Minus, Maximize2, X as CloseIcon } from 'lucide-react';
 
 interface HeaderProps {
   onUploadClick: () => void;
@@ -32,7 +32,7 @@ export default function Header({
   onRestartAndUpdate,
 }: HeaderProps) {
   return (
-    <header className="flex items-center justify-between gap-4 border-b border-night-700 bg-night-900/80 px-4 py-3 backdrop-blur-md md:px-6">
+    <header className="electron-titlebar flex items-center justify-between gap-4 border-b border-night-700 bg-night-900/80 px-4 py-3 backdrop-blur-md md:px-6">
       <div className="flex items-center gap-3">
         <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-neon-purple to-neon-blue shadow-neon-sm">
           <Clapperboard className="h-5 w-5 text-white" />
@@ -45,7 +45,7 @@ export default function Header({
         </div>
       </div>
 
-      <div className="flex items-center gap-3">
+      <div className="electron-no-drag flex items-center gap-3">
         <button
           type="button"
           onClick={onSettingsClick}
@@ -124,6 +124,17 @@ export default function Header({
             {isExporting ? 'Exportando…' : 'Exportar Video'}
           </span>
         </button>
+        {window.autoFxWindow && <div className="ml-1 flex flex-shrink-0 items-center gap-1 border-l border-night-700 pl-2">
+          <button type="button" onClick={() => void window.autoFxWindow?.minimize()} aria-label="Minimizar ventana" title="Minimizar" className="electron-no-drag flex h-8 w-8 items-center justify-center rounded-md text-gray-400 transition hover:bg-white/10 hover:text-white">
+            <Minus className="h-4 w-4" />
+          </button>
+          <button type="button" onClick={() => void window.autoFxWindow?.toggleMaximize()} aria-label="Maximizar o restaurar ventana" title="Maximizar / Restaurar" className="electron-no-drag flex h-8 w-8 items-center justify-center rounded-md text-gray-400 transition hover:bg-white/10 hover:text-white">
+            <Maximize2 className="h-3.5 w-3.5" />
+          </button>
+          <button type="button" onClick={() => void window.autoFxWindow?.close()} aria-label="Cerrar ventana" title="Cerrar" className="electron-no-drag flex h-8 w-8 items-center justify-center rounded-md text-gray-400 transition hover:bg-red-500/80 hover:text-white">
+            <CloseIcon className="h-4 w-4" />
+          </button>
+        </div>}
       </div>
     </header>
   );

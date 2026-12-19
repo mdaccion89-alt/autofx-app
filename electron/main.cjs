@@ -1,7 +1,6 @@
 const { app, BrowserWindow, Menu, net, protocol, ipcMain } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { autoUpdater } = require('electron-updater');
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -18,59 +17,77 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const devServerUrl = process.env.VITE_DEV_SERVER_URL || 'http://127.0.0.1:5173';
-const updateCheckInterval = 5 * 60 * 1000;
-let downloadedUpdateInfo = null;
-let updateStatus = { state: 'idle', progress: 0 };
+const liveAppUrl = 'https://mdaccion89-alt.github.io/autofx-app/';
+const localAppUrl = 'autofx://app/index.html';
+const liveProbeTimeoutMs = 2500;
+const updateStatus = { state: 'idle', progress: 0 };
 
-function publishUpdateStatus(nextStatus) {
-  updateStatus = { ...updateStatus, ...nextStatus };
-  for (const window of BrowserWindow.getAllWindows()) {
-    window.webContents.send('autofx:update-state', updateStatus);
+function withCacheBuster(url) {
+  const cacheBusted = new URL(url);
+  cacheBusted.searchParams.set('autofx_boot', Date.now().toString());
+  return cacheBusted.href;
+}
+
+function isTrustedAppUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol === 'autofx:' && url.hostname === 'app') return true;
+    if (url.origin === new URL(liveAppUrl).origin && url.pathname.startsWith('/autofx-app/')) return true;
+    return url.origin === new URL(devServerUrl).origin;
+  } catch {
+    return false;
   }
 }
 
-autoUpdater.autoDownload = true;
-autoUpdater.autoInstallOnAppQuit = true;
-autoUpdater.on('checking-for-update', () => {
-  publishUpdateStatus({ state: 'checking', progress: 0, version: undefined, transferred: undefined, total: undefined });
-});
-autoUpdater.on('update-available', (info) => {
-  publishUpdateStatus({ state: 'downloading', progress: 0, version: info.version });
-});
-autoUpdater.on('download-progress', (progress) => {
-  publishUpdateStatus({
-    state: 'downloading',
-    progress: Math.max(0, Math.min(100, progress.percent ?? 0)),
-    transferred: progress.transferred,
-    total: progress.total,
-  });
-});
-autoUpdater.on('update-not-available', () => {
-  publishUpdateStatus({ state: 'idle', progress: 0, version: undefined, transferred: undefined, total: undefined });
-});
-autoUpdater.on('update-downloaded', (info) => {
-  downloadedUpdateInfo = { version: info.version };
-  publishUpdateStatus({ state: 'ready', progress: 100, version: info.version });
-  for (const window of BrowserWindow.getAllWindows()) {
-    window.webContents.send('autofx:update-ready', downloadedUpdateInfo);
+async function findReachableLiveApp() {
+  if (!net.isOnline()) return null;
+  const candidateUrl = withCacheBuster(liveAppUrl);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), liveProbeTimeoutMs);
+  try {
+    const response = await net.fetch(candidateUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    const reachable = response.ok && (response.headers.get('content-type') || '').toLowerCase().includes('text/html');
+    await response.body?.cancel();
+    return reachable ? candidateUrl : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
   }
-});
-autoUpdater.on('error', () => {
-  publishUpdateStatus({ state: 'idle', progress: 0, version: undefined, transferred: undefined, total: undefined });
-  // Update checks are best-effort; keep startup quiet when offline or a release is unavailable.
-});
+}
 
-function checkForUpdatesWhenOnline() {
-  if (!app.isPackaged || !net.isOnline()) return;
-  void autoUpdater.checkForUpdates().catch(() => {});
+async function loadPackagedApp(window) {
+  // Render the bundled editor immediately while checking whether Pages is reachable.
+  const localLoad = window.loadURL(localAppUrl).catch(() => {});
+  const liveUrl = await findReachableLiveApp();
+  await localLoad;
+  if (!liveUrl || window.isDestroyed()) return;
+
+  try {
+    await window.loadURL(liveUrl);
+  } catch {
+    if (!window.isDestroyed()) await window.loadURL(localAppUrl).catch(() => {});
+  }
 }
 
 ipcMain.handle('autofx:restart-and-install', () => {
-  if (!app.isPackaged) return false;
-  autoUpdater.quitAndInstall(false, true);
-  return true;
+  // App updates are delivered from Pages; do not download or launch an installer.
+  return false;
 });
 ipcMain.handle('autofx:get-update-status', () => updateStatus);
+ipcMain.handle('autofx:window-minimize', (event) => BrowserWindow.fromWebContents(event.sender)?.minimize());
+ipcMain.handle('autofx:window-toggle-maximize', (event) => {
+  const window = BrowserWindow.fromWebContents(event.sender);
+  if (!window) return false;
+  if (window.isMaximized()) window.unmaximize();
+  else window.maximize();
+  return window.isMaximized();
+});
+ipcMain.handle('autofx:window-close', (event) => BrowserWindow.fromWebContents(event.sender)?.close());
 
 function createMainWindow() {
   const window = new BrowserWindow({
@@ -79,6 +96,7 @@ function createMainWindow() {
     minWidth: 960,
     minHeight: 640,
     backgroundColor: '#07070c',
+    frame: false,
     icon: path.join(__dirname, '..', app.isPackaged ? 'dist' : 'public', 'logo.png'),
     title: 'AutoFX — Editor de Video Automático',
     autoHideMenuBar: true,
@@ -92,9 +110,13 @@ function createMainWindow() {
 
   window.removeMenu();
   window.setMenuBarVisibility(false);
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', (event, url) => {
+    if (!isTrustedAppUrl(url)) event.preventDefault();
+  });
 
   if (app.isPackaged) {
-    void window.loadURL('autofx://app/index.html');
+    void loadPackagedApp(window);
   } else {
     void window.loadURL(devServerUrl);
   }
@@ -108,6 +130,7 @@ function registerAppProtocol() {
     '.js': 'text/javascript; charset=utf-8',
     '.json': 'application/json; charset=utf-8',
     '.task': 'application/octet-stream',
+    '.tflite': 'application/octet-stream',
     '.wasm': 'application/wasm',
   };
 
@@ -136,9 +159,6 @@ Menu.setApplicationMenu(null);
 app.whenReady().then(() => {
   if (app.isPackaged) registerAppProtocol();
   createMainWindow();
-  checkForUpdatesWhenOnline();
-  const updateCheckTimer = setInterval(checkForUpdatesWhenOnline, updateCheckInterval);
-  updateCheckTimer.unref();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
