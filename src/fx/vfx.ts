@@ -342,6 +342,8 @@ export interface BodyVfxAnchor {
   initialAngle: number;
   poseCenterX: number;
   poseCenterY: number;
+  torsoUv?: { u: number; v: number };
+  initialTorsoCorners?: [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number }];
 }
 
 export interface BodyVfxTarget {
@@ -351,6 +353,8 @@ export interface BodyVfxTarget {
   scale: number;
   poseCenterX: number;
   poseCenterY: number;
+  /** Canvas affine basis mapping the original torso patch into this frame. */
+  affine?: [number, number, number, number];
 }
 
 export interface VfxMark {
@@ -363,6 +367,10 @@ export interface VfxMark {
   time: number;
   /** Uniform manual scale, constrained to 0.2x–4x. */
   scale?: number;
+  /** User transform applied around the effect center and persisted with the project. */
+  rotation?: number;
+  flipX?: boolean;
+  flipY?: boolean;
   /** Manual screen-space offset for face effects while their landmarks keep tracking. */
   faceOffsetX?: number;
   faceOffsetY?: number;
@@ -456,6 +464,76 @@ function getPoseCenter(landmarks: PoseLandmarkPoint[]): { x: number; y: number }
   };
 }
 
+type TorsoQuad = [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number }];
+
+function getTorsoQuad(landmarks: PoseLandmarkPoint[]): TorsoQuad | null {
+  const leftShoulder = landmarks[11];
+  const rightShoulder = landmarks[12];
+  const rightHip = landmarks[24];
+  const leftHip = landmarks[23];
+  if (![leftShoulder, rightShoulder, rightHip, leftHip].every(isVisiblePosePoint)) return null;
+  return [leftShoulder, rightShoulder, rightHip, leftHip];
+}
+
+function torsoQuadPoint(corners: TorsoQuad, u: number, v: number): { x: number; y: number } {
+  const [topLeft, topRight, bottomRight, bottomLeft] = corners;
+  const topWeight = 1 - v;
+  const bottomWeight = v;
+  return {
+    x: topLeft.x * (1 - u) * topWeight + topRight.x * u * topWeight + bottomRight.x * u * bottomWeight + bottomLeft.x * (1 - u) * bottomWeight,
+    y: topLeft.y * (1 - u) * topWeight + topRight.y * u * topWeight + bottomRight.y * u * bottomWeight + bottomLeft.y * (1 - u) * bottomWeight,
+  };
+}
+
+function torsoQuadBasis(corners: TorsoQuad, u: number, v: number): { u: { x: number; y: number }; v: { x: number; y: number } } {
+  const [topLeft, topRight, bottomRight, bottomLeft] = corners;
+  return {
+    u: {
+      x: (topRight.x - topLeft.x) * (1 - v) + (bottomRight.x - bottomLeft.x) * v,
+      y: (topRight.y - topLeft.y) * (1 - v) + (bottomRight.y - bottomLeft.y) * v,
+    },
+    v: {
+      x: (bottomLeft.x - topLeft.x) * (1 - u) + (bottomRight.x - topRight.x) * u,
+      y: (bottomLeft.y - topLeft.y) * (1 - u) + (bottomRight.y - topRight.y) * u,
+    },
+  };
+}
+
+function closestTorsoUv(corners: TorsoQuad, x: number, y: number): { u: number; v: number; distance: number } {
+  let u = 0.5;
+  let v = 0.5;
+  for (let iteration = 0; iteration < 10; iteration += 1) {
+    const point = torsoQuadPoint(corners, u, v);
+    const basis = torsoQuadBasis(corners, u, v);
+    const errorX = point.x - x;
+    const errorY = point.y - y;
+    const determinant = basis.u.x * basis.v.y - basis.v.x * basis.u.y;
+    if (Math.abs(determinant) < 0.0001) break;
+    const deltaU = (errorX * basis.v.y - errorY * basis.v.x) / determinant;
+    const deltaV = (basis.u.x * errorY - basis.u.y * errorX) / determinant;
+    u = Math.max(-0.5, Math.min(1.5, u - deltaU));
+    v = Math.max(-0.5, Math.min(1.5, v - deltaV));
+    if (Math.hypot(deltaU, deltaV) < 0.0001) break;
+  }
+  const clampedU = Math.max(0, Math.min(1, u));
+  const clampedV = Math.max(0, Math.min(1, v));
+  const closest = torsoQuadPoint(corners, clampedU, clampedV);
+  return { u: clampedU, v: clampedV, distance: Math.hypot(closest.x - x, closest.y - y) };
+}
+
+function torsoAffineBetween(initial: TorsoQuad, current: TorsoQuad, u: number, v: number): [number, number, number, number] | undefined {
+  const from = torsoQuadBasis(initial, u, v);
+  const to = torsoQuadBasis(current, u, v);
+  const determinant = from.u.x * from.v.y - from.v.x * from.u.y;
+  if (Math.abs(determinant) < 1) return undefined;
+  const inverseDeterminant = 1 / determinant;
+  const a = (to.u.x * from.v.y - to.v.x * from.u.y) * inverseDeterminant;
+  const c = (-to.u.x * from.v.x + to.v.x * from.u.x) * inverseDeterminant;
+  const b = (to.u.y * from.v.y - to.v.y * from.u.y) * inverseDeterminant;
+  const d = (-to.u.y * from.v.x + to.v.y * from.u.x) * inverseDeterminant;
+  return [a, b, c, d].every(Number.isFinite) ? [a, b, c, d] : undefined;
+}
+
 /** Associates a pose with the nearest previously tracked torso center. */
 export function findTrackedBodyPose(
   poses: PoseLandmarkPoint[][],
@@ -498,6 +576,15 @@ export function createBodyVfxAnchor(
     centerY: number;
     bodyHeight: number;
   } | null = null;
+  let bestTorso: {
+    corners: TorsoQuad;
+    u: number;
+    v: number;
+    distance: number;
+    centerX: number;
+    centerY: number;
+    bodyHeight: number;
+  } | null = null;
 
   for (const landmarks of poses) {
     const center = getPoseCenter(landmarks);
@@ -506,6 +593,21 @@ export function createBodyVfxAnchor(
     const bodyHeight = visible.length > 1
       ? Math.max(1, Math.max(...visible.map((point) => point.y)) - Math.min(...visible.map((point) => point.y)))
       : height * 0.2;
+    const torsoCorners = getTorsoQuad(landmarks);
+    if (torsoCorners) {
+      const torsoUv = closestTorsoUv(torsoCorners, x, y);
+      if (!bestTorso || torsoUv.distance < bestTorso.distance) {
+        bestTorso = {
+          corners: torsoCorners,
+          u: torsoUv.u,
+          v: torsoUv.v,
+          distance: torsoUv.distance,
+          centerX: center.x,
+          centerY: center.y,
+          bodyHeight,
+        };
+      }
+    }
     for (const segment of POSE_BODY_SEGMENTS) {
       const start = landmarks[segment.start];
       const end = landmarks[segment.end];
@@ -536,6 +638,25 @@ export function createBodyVfxAnchor(
     }
   }
 
+  if (bestTorso) {
+    const torsoAttachDistance = Math.max(28, Math.min(120, bestTorso.bodyHeight * 0.16, Math.min(width, height) * 0.18));
+    if (bestTorso.distance <= torsoAttachDistance) {
+      const shoulderDx = bestTorso.corners[1].x - bestTorso.corners[0].x;
+      const shoulderDy = bestTorso.corners[1].y - bestTorso.corners[0].y;
+      return {
+        segment: 'leftTorso',
+        ratio: bestTorso.v,
+        normalOffset: 0,
+        initialSegmentLength: Math.hypot(shoulderDx, shoulderDy),
+        initialAngle: Math.atan2(shoulderDy, shoulderDx),
+        poseCenterX: bestTorso.centerX,
+        poseCenterY: bestTorso.centerY,
+        torsoUv: { u: bestTorso.u, v: bestTorso.v },
+        initialTorsoCorners: bestTorso.corners.map((point) => ({ ...point })) as TorsoQuad,
+      };
+    }
+  }
+
   const maxAttachDistance = best ? Math.max(28, Math.min(120, best.bodyHeight * 0.16, Math.min(width, height) * 0.18)) : 0;
   if (!best || best.distance > maxAttachDistance) return null;
   return {
@@ -554,6 +675,23 @@ export function resolveBodyVfxAnchor(
   landmarks: PoseLandmarkPoint[],
   anchor: BodyVfxAnchor,
 ): BodyVfxTarget | null {
+  if (anchor.torsoUv && anchor.initialTorsoCorners) {
+    const currentTorso = getTorsoQuad(landmarks);
+    const center = getPoseCenter(landmarks);
+    if (!currentTorso || !center) return null;
+    const u = Math.max(0, Math.min(1, anchor.torsoUv.u));
+    const v = Math.max(0, Math.min(1, anchor.torsoUv.v));
+    const position = torsoQuadPoint(currentTorso, u, v);
+    return {
+      x: position.x,
+      y: position.y,
+      rotation: 0,
+      scale: 1,
+      poseCenterX: center.x,
+      poseCenterY: center.y,
+      affine: torsoAffineBetween(anchor.initialTorsoCorners, currentTorso, u, v),
+    };
+  }
   const segment = POSE_BODY_SEGMENTS.find((candidate) => candidate.id === anchor.segment);
   const start = segment ? landmarks[segment.start] : undefined;
   const end = segment ? landmarks[segment.end] : undefined;
@@ -918,6 +1056,89 @@ export function getVfxBounds(
   };
 }
 
+export interface VfxSelectionGeometry {
+  center: { x: number; y: number };
+  corners: [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }, { x: number; y: number }];
+  rotationHandle: { x: number; y: number };
+}
+
+/** Selection outline and rotation handle after skeletal, rotation, and flip transforms. */
+export function getVfxSelectionGeometry(
+  mark: VfxMark,
+  width: number,
+  height: number,
+  faceTarget?: FaceVfxTarget,
+  bodyTarget?: BodyVfxTarget,
+): VfxSelectionGeometry {
+  const bounds = getVfxBounds(mark, width, height, faceTarget);
+  const center = { x: mark.x, y: mark.y };
+  const radians = (mark.rotation ?? 0) * Math.PI / 180;
+  const cosine = Math.cos(radians);
+  const sine = Math.sin(radians);
+  const sourceCorners = [
+    { x: bounds.left, y: bounds.top },
+    { x: bounds.right, y: bounds.top },
+    { x: bounds.right, y: bounds.bottom },
+    { x: bounds.left, y: bounds.bottom },
+  ] as const;
+  const corners = sourceCorners.map((point) => {
+    let x = point.x - center.x;
+    let y = point.y - center.y;
+    x *= mark.flipX ? -1 : 1;
+    y *= mark.flipY ? -1 : 1;
+    [x, y] = [x * cosine - y * sine, x * sine + y * cosine];
+    if (bodyTarget?.affine) {
+      const [a, b, c, d] = bodyTarget.affine;
+      [x, y] = [a * x + c * y, b * x + d * y];
+    } else if (bodyTarget) {
+      const bodyCosine = Math.cos(bodyTarget.rotation);
+      const bodySine = Math.sin(bodyTarget.rotation);
+      const bodyX = x * bodyTarget.scale;
+      const bodyY = y * bodyTarget.scale;
+      [x, y] = [bodyX * bodyCosine - bodyY * bodySine, bodyX * bodySine + bodyY * bodyCosine];
+    }
+    return { x: center.x + x, y: center.y + y };
+  }) as unknown as VfxSelectionGeometry['corners'];
+  const topMidpoint = { x: (corners[0].x + corners[1].x) / 2, y: (corners[0].y + corners[1].y) / 2 };
+  const outwardX = topMidpoint.x - center.x;
+  const outwardY = topMidpoint.y - center.y;
+  const outwardLength = Math.max(1, Math.hypot(outwardX, outwardY));
+  const rotationHandle = {
+    x: topMidpoint.x + outwardX / outwardLength * 28,
+    y: topMidpoint.y + outwardY / outwardLength * 28,
+  };
+  return { center, corners, rotationHandle };
+}
+
+function transformMarkPoint(point: { x: number; y: number }, mark: VfxMark, offsetX = 0, offsetY = 0): { x: number; y: number } {
+  const centerX = mark.x + offsetX;
+  const centerY = mark.y + offsetY;
+  let x = point.x + offsetX - centerX;
+  let y = point.y + offsetY - centerY;
+  x *= mark.flipX ? -1 : 1;
+  y *= mark.flipY ? -1 : 1;
+  const angle = (mark.rotation ?? 0) * Math.PI / 180;
+  return {
+    x: centerX + x * Math.cos(angle) - y * Math.sin(angle),
+    y: centerY + x * Math.sin(angle) + y * Math.cos(angle),
+  };
+}
+
+function applyVfxTransform(ctx: CanvasRenderingContext2D, mark: VfxMark, bodyTarget?: BodyVfxTarget): void {
+  ctx.translate(mark.x, mark.y);
+  if (bodyTarget?.affine) {
+    const [a, b, c, d] = bodyTarget.affine;
+    ctx.transform(a, b, c, d, 0, 0);
+  } else if (bodyTarget) {
+    ctx.rotate(bodyTarget.rotation);
+    ctx.scale(bodyTarget.scale, bodyTarget.scale);
+  }
+  ctx.rotate((mark.rotation ?? 0) * Math.PI / 180);
+  ctx.scale(mark.flipX ? -1 : 1, mark.flipY ? -1 : 1);
+  ctx.scale(getVfxScale(mark), getVfxScale(mark));
+  ctx.translate(-mark.x, -mark.y);
+}
+
 interface ObjectRemovalCanvases {
   mask: HTMLCanvasElement;
   feathered: HTMLCanvasElement;
@@ -944,7 +1165,18 @@ export function applyObjectRemovalMask(
   const height = ctx.canvas.height;
   if (!selection?.points.length || width < 2 || height < 2) return;
 
-  const points = selection.points.map((point) => new DOMPoint(point.x + offsetX, point.y + offsetY).matrixTransform(transform));
+  const selectionPoints = selection.mode === 'rectangle' && selection.points.length >= 2
+    ? [
+        { x: selection.points[0].x, y: selection.points[0].y },
+        { x: selection.points[1].x, y: selection.points[0].y },
+        { x: selection.points[1].x, y: selection.points[1].y },
+        { x: selection.points[0].x, y: selection.points[1].y },
+      ]
+    : selection.points;
+  const points = selectionPoints.map((point) => {
+    const rotated = transformMarkPoint(point, mark, offsetX, offsetY);
+    return new DOMPoint(rotated.x, rotated.y).matrixTransform(transform);
+  });
   const transformScale = Math.max(0.1, Math.hypot(transform.a, transform.b));
   const radius = selection.mode === 'brush' ? Math.max(2, selection.radius * transformScale) : 0;
   const feather = Math.max(2, selection.feather * transformScale);
@@ -996,9 +1228,11 @@ export function applyObjectRemovalMask(
   maskCtx.lineCap = 'round';
   maskCtx.lineJoin = 'round';
   if (selection.mode === 'rectangle' && points.length >= 2) {
-    const left = Math.min(points[0].x, points[1].x);
-    const top = Math.min(points[0].y, points[1].y);
-    maskCtx.fillRect(left, top, Math.max(1, Math.abs(points[1].x - points[0].x)), Math.max(1, Math.abs(points[1].y - points[0].y)));
+    maskCtx.beginPath();
+    maskCtx.moveTo(points[0].x, points[0].y);
+    for (let index = 1; index < points.length; index += 1) maskCtx.lineTo(points[index].x, points[index].y);
+    maskCtx.closePath();
+    maskCtx.fill();
   } else {
     maskCtx.lineWidth = radius * 2;
     maskCtx.beginPath();
@@ -1133,6 +1367,10 @@ function drawObjectRemovalOutline(ctx: CanvasRenderingContext2D, mark: VfxMark, 
   if (!selection?.points.length) return;
   ctx.save();
   if (transform) ctx.transform(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f);
+  ctx.translate(mark.x, mark.y);
+  ctx.rotate((mark.rotation ?? 0) * Math.PI / 180);
+  ctx.scale(mark.flipX ? -1 : 1, mark.flipY ? -1 : 1);
+  ctx.translate(-mark.x, -mark.y);
   ctx.strokeStyle = '#34d399';
   ctx.fillStyle = 'rgba(52,211,153,0.12)';
   ctx.lineWidth = 2;
@@ -2718,10 +2956,10 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
 }
 
 function drawWeldedBodyBurst(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget: number): number {
-  if (elapsed < 0 || elapsed >= 0.25 || particleBudget <= 0) return 0;
+  if (elapsed < 0 || elapsed >= 0.2 || particleBudget <= 0) return 0;
   const burstX = mark.burstX ?? mark.x;
   const burstY = mark.burstY ?? mark.y;
-  const age = Math.max(0, Math.min(1, elapsed / 0.25));
+  const age = Math.max(0, Math.min(1, elapsed / 0.2));
   const fade = 1 - age;
   const mistCount = Math.min(12, particleBudget);
   const dropletCount = Math.min(18, particleBudget - mistCount);
@@ -2768,16 +3006,12 @@ function drawWeldedBodyBurst(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
 }
 
 function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 40): number {
-  if (elapsed < 0.25) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
+  if (elapsed < 0.2) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
   const seed = getMarkSeed(mark, 401);
   const stainWidth = 34 + rnd(seed + 1) * 12;
   const stainHeight = 23 + rnd(seed + 2) * 10;
-  const spread = 0.72 + 0.28 * Math.min(1, (elapsed - 0.25) / 0.62);
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
-  ctx.translate(mark.x, mark.y);
-  ctx.scale(spread, spread);
-  ctx.translate(-mark.x, -mark.y);
 
   const stain = ctx.createRadialGradient(mark.x - 2, mark.y - 3, 1, mark.x, mark.y + 3, stainWidth * 1.35);
   stain.addColorStop(0, 'rgba(91, 3, 18, 0.92)');
@@ -2853,16 +3087,12 @@ function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
 }
 
 function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 24): number {
-  if (elapsed < 0.25) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
-  const growth = 0.72 + 0.28 * Math.min(1, (elapsed - 0.25) / 0.62);
-  const stainX = 5 + growth * 23;
-  const stainY = 3 + growth * 16;
-  const stainAlpha = 0.58 + growth * 0.32;
+  if (elapsed < 0.2) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
+  const stainX = 28;
+  const stainY = 19;
+  const stainAlpha = 0.9;
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
-  ctx.translate(mark.x, mark.y);
-  ctx.scale(growth, growth);
-  ctx.translate(-mark.x, -mark.y);
 
   const diffuse = ctx.createRadialGradient(mark.x, mark.y, 1, mark.x, mark.y, stainX * 1.9);
   diffuse.addColorStop(0, `rgba(48, 3, 10, ${0.55 * stainAlpha})`);
@@ -2913,7 +3143,12 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = 'rgba(4, 3, 5, 0.98)';
+  const cavity = ctx.createRadialGradient(mark.x - 0.8, mark.y - 0.7, 0.4, mark.x, mark.y, 5.2);
+  cavity.addColorStop(0, 'rgba(2, 2, 3, 1)');
+  cavity.addColorStop(0.58, 'rgba(7, 4, 6, 0.98)');
+  cavity.addColorStop(0.82, 'rgba(41, 8, 15, 0.96)');
+  cavity.addColorStop(1, 'rgba(5, 3, 4, 0.98)');
+  ctx.fillStyle = cavity;
   ctx.beginPath();
   ctx.ellipse(mark.x, mark.y, 3.6, 2.4, -0.12, 0, Math.PI * 2);
   ctx.fill();
@@ -4034,19 +4269,13 @@ export function drawVfxMarks(frame: VfxFrame): void {
       if (!m.title || e > m.title.duration) continue;
       ctx.save();
       if (selectionTransform) ctx.transform(selectionTransform.a, selectionTransform.b, selectionTransform.c, selectionTransform.d, selectionTransform.e, selectionTransform.f);
-      ctx.translate(m.x, m.y);
-      ctx.scale(getVfxScale(m), getVfxScale(m));
-      ctx.translate(-m.x, -m.y);
+      applyVfxTransform(ctx, m);
       drawTitleMark(ctx, m, e, width, height);
       ctx.restore();
       continue;
     }
     ctx.save();
-    ctx.translate(m.x, m.y);
-    if (bodyTarget) ctx.rotate(bodyTarget.rotation);
-    const effectScale = getVfxScale(m) * (bodyTarget?.scale ?? 1);
-    ctx.scale(effectScale, effectScale);
-    ctx.translate(-m.x, -m.y);
+    applyVfxTransform(ctx, m, bodyTarget);
     const realisticBlend = m.realisticBlend ?? frame.automaticEffectIntegration ?? true;
     switch (m.vfx) {
       case 'muzzle':
@@ -4178,7 +4407,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
     if (selected) {
       if (selected.vfx === 'objectRemoval' && selected.objectRemoval) {
         drawObjectRemovalOutline(ctx, selected, selectionTransform);
-      } else {
+      }
       ctx.save();
       if (selected.vfx === 'title' && selectionTransform) {
         ctx.transform(selectionTransform.a, selectionTransform.b, selectionTransform.c, selectionTransform.d, selectionTransform.e, selectionTransform.f);
@@ -4189,30 +4418,46 @@ export function drawVfxMarks(frame: VfxFrame): void {
             ...selected,
             x: selectedBodyTarget.x,
             y: selectedBodyTarget.y,
-            scale: getVfxScale(selected) * selectedBodyTarget.scale,
           }
         : selected;
-      const bounds = getVfxBounds(selectionMark, width, height, faceTargets?.get(selected.id));
+      const geometry = getVfxSelectionGeometry(selectionMark, width, height, faceTargets?.get(selected.id), selectedBodyTarget);
       const handleSize = Math.max(12, Math.min(width, height) * 0.025);
       ctx.strokeStyle = '#67e8f9';
       ctx.fillStyle = '#ecfeff';
       ctx.lineWidth = Math.max(1, Math.min(width, height) * 0.0025);
       ctx.setLineDash([8, 5]);
       ctx.beginPath();
-      ctx.rect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
+      ctx.moveTo(geometry.corners[0].x, geometry.corners[0].y);
+      for (let index = 1; index < geometry.corners.length; index += 1) {
+        ctx.lineTo(geometry.corners[index].x, geometry.corners[index].y);
+      }
+      ctx.closePath();
       ctx.stroke();
       ctx.setLineDash([]);
-      for (const [x, y] of [
-        [bounds.left, bounds.top],
-        [bounds.right, bounds.top],
-        [bounds.left, bounds.bottom],
-        [bounds.right, bounds.bottom],
-      ]) {
-        ctx.fillRect(x - handleSize / 2, y - handleSize / 2, handleSize, handleSize);
-        ctx.strokeRect(x - handleSize / 2, y - handleSize / 2, handleSize, handleSize);
+      for (const corner of geometry.corners) {
+        ctx.fillRect(corner.x - handleSize / 2, corner.y - handleSize / 2, handleSize, handleSize);
+        ctx.strokeRect(corner.x - handleSize / 2, corner.y - handleSize / 2, handleSize, handleSize);
       }
+      const topMidpoint = {
+        x: (geometry.corners[0].x + geometry.corners[1].x) / 2,
+        y: (geometry.corners[0].y + geometry.corners[1].y) / 2,
+      };
+      ctx.strokeStyle = '#67e8f9';
+      ctx.lineWidth = Math.max(2, handleSize * 0.16);
+      ctx.beginPath();
+      ctx.moveTo(topMidpoint.x, topMidpoint.y);
+      ctx.lineTo(geometry.rotationHandle.x, geometry.rotationHandle.y);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(geometry.rotationHandle.x, geometry.rotationHandle.y, handleSize * 0.54, 0, Math.PI * 2);
+      ctx.fillStyle = '#082f49';
+      ctx.fill();
+      ctx.strokeStyle = '#a5f3fc';
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(geometry.rotationHandle.x, geometry.rotationHandle.y, handleSize * 0.25, -Math.PI * 0.8, Math.PI * 0.8);
+      ctx.stroke();
       ctx.restore();
-      }
     }
   }
 }

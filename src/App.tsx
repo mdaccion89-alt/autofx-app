@@ -22,8 +22,8 @@ import {
   findScaleMotionMatch,
   findTrackedBodyPose,
   findTrackedFace,
+  getVfxSelectionGeometry,
   isBodyTrackedVfx,
-  getVfxBounds,
   getVfxScale,
   getVfxCamera,
   getHollywoodVfxPreset,
@@ -195,13 +195,15 @@ interface MotionTrackerState {
 interface DraggingMark {
   id: number;
   pointerId: number;
-  mode: 'move' | 'resize';
+  mode: 'move' | 'resize' | 'rotate';
   pointerStartX: number;
   pointerStartY: number;
   markStartX: number;
   markStartY: number;
   markStartScale: number;
   pointerStartDistance: number;
+  markStartRotation: number;
+  rotationPointerStartAngle: number;
   faceOffsetStartX: number;
   faceOffsetStartY: number;
 }
@@ -213,6 +215,18 @@ interface ObjectRemovalDraft {
 
 function usesMotionTracking(mark: VfxMark): boolean {
   return isMotionTrackableVfx(mark.vfx) && (mark.motionTrack ?? false);
+}
+
+function isPointInPolygon(x: number, y: number, points: Array<{ x: number; y: number }>): boolean {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+    const a = points[i];
+    const b = points[j];
+    const crosses = (a.y > y) !== (b.y > y)
+      && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y || Number.EPSILON) + a.x;
+    if (crosses) inside = !inside;
+  }
+  return inside;
 }
 
 function mapVideoPointToRender(x: number, y: number, transform: DOMMatrix): { x: number; y: number } {
@@ -448,6 +462,23 @@ interface AutoSaveSnapshot {
   savedAt: number;
 }
 
+interface RecentProjectEntry {
+  id: string;
+  name: string;
+  thumbnail: string;
+  project: AutoFxProject;
+  savedAt: number;
+}
+
+interface RecentProjectSummary {
+  id: string;
+  name: string;
+  thumbnail: string;
+  savedAt: number;
+}
+
+const MAX_RECENT_PROJECTS = 8;
+
 function openAutoSaveDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open('autofx-editor', 1);
@@ -479,6 +510,75 @@ async function readAutoSave(): Promise<AutoSaveSnapshot | null> {
   });
   database.close();
   return snapshot;
+}
+
+function openRecentProjectsDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('AutoFX_RecentProjects', 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('projects')) {
+        request.result.createObjectStore('projects', { keyPath: 'id' });
+      }
+      if (!request.result.objectStoreNames.contains('index')) {
+        request.result.createObjectStore('index', { keyPath: 'id' });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('Recent projects storage could not be opened.'));
+  });
+}
+
+async function readRecentProjects(): Promise<RecentProjectSummary[]> {
+  const database = await openRecentProjectsDatabase();
+  try {
+    const entries = await new Promise<RecentProjectSummary[]>((resolve, reject) => {
+      const request = database.transaction('index', 'readonly').objectStore('index').getAll();
+      request.onsuccess = () => resolve((request.result as RecentProjectSummary[]).sort((a, b) => b.savedAt - a.savedAt));
+      request.onerror = () => reject(request.error ?? new Error('Recent projects could not be read.'));
+    });
+    return entries.slice(0, MAX_RECENT_PROJECTS);
+  } finally {
+    database.close();
+  }
+}
+
+async function readRecentProject(id: string): Promise<RecentProjectEntry | null> {
+  const database = await openRecentProjectsDatabase();
+  try {
+    return await new Promise<RecentProjectEntry | null>((resolve, reject) => {
+      const request = database.transaction('projects', 'readonly').objectStore('projects').get(id);
+      request.onsuccess = () => resolve((request.result as RecentProjectEntry | undefined) ?? null);
+      request.onerror = () => reject(request.error ?? new Error('Recent project could not be opened.'));
+    });
+  } finally {
+    database.close();
+  }
+}
+
+async function writeRecentProject(entry: RecentProjectEntry): Promise<void> {
+  const database = await openRecentProjectsDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(['projects', 'index'], 'readwrite');
+      const store = transaction.objectStore('projects');
+      store.put(entry);
+      const indexStore = transaction.objectStore('index');
+      indexStore.put({ id: entry.id, name: entry.name, thumbnail: entry.thumbnail, savedAt: entry.savedAt } satisfies RecentProjectSummary);
+      const getAll = indexStore.getAll();
+      getAll.onsuccess = () => {
+        const sorted = (getAll.result as RecentProjectSummary[]).sort((a, b) => b.savedAt - a.savedAt);
+        for (const stale of sorted.slice(MAX_RECENT_PROJECTS)) {
+          store.delete(stale.id);
+          indexStore.delete(stale.id);
+        }
+      };
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error('Recent project could not be saved.'));
+      transaction.onabort = () => reject(transaction.error ?? new Error('Recent project storage quota was exceeded.'));
+    });
+  } finally {
+    database.close();
+  }
 }
 
 function fileToProjectAsset(file: File): Promise<ProjectAsset> {
@@ -902,6 +1002,8 @@ export default function App() {
   const [autoSaveEnabled, setAutoSaveEnabled] = useState(() => window.localStorage.getItem('autofx-auto-save') === 'true');
   const [autoSaveAvailable, setAutoSaveAvailable] = useState(false);
   const [autoSaveTimestamp, setAutoSaveTimestamp] = useState<number | null>(null);
+  const [recentProjects, setRecentProjects] = useState<RecentProjectSummary[]>([]);
+  const [recentProjectsLoading, setRecentProjectsLoading] = useState(true);
   const autoSaveSnapshotRef = useRef<AutoSaveSnapshot | null>(null);
   const [exportFrameRate, setExportFrameRate] = useState<ExportFrameRate>(30);
   const [exportQuality, setExportQuality] = useState<ExportQuality>('better');
@@ -1111,6 +1213,16 @@ export default function App() {
       setAutoSaveAvailable(true);
       setAutoSaveTimestamp(snapshot.savedAt);
     }).catch(() => {});
+    return () => { mounted = false; };
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    void readRecentProjects().then((entries) => {
+      if (mounted) setRecentProjects(entries);
+    }).catch(() => {}).finally(() => {
+      if (mounted) setRecentProjectsLoading(false);
+    });
     return () => { mounted = false; };
   }, []);
 
@@ -3235,49 +3347,35 @@ export default function App() {
     } : null;
   };
 
-  const findMarkAtPoint = (x: number, y: number): { mark: VfxMark; mode: 'move' | 'resize' } | null => {
+  const findMarkAtPoint = (x: number, y: number): { mark: VfxMark; mode: 'move' | 'resize' | 'rotate' } | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = previewCanvasRef.current?.getBoundingClientRect() ?? canvas.getBoundingClientRect();
     const selected = marksRef.current.find((mark) => mark.id === selectedVfxMarkIdRef.current);
     const toScreenX = (canvasX: number) => (canvasX / canvas.width) * rect.width;
     const toScreenY = (canvasY: number) => (canvasY / canvas.height) * rect.height;
-    if (selected && selected.vfx !== 'objectRemoval') {
+    if (selected) {
       const bodyPosition = bodyVfxTargetsRef.current.get(selected.id);
       const position = bodyPosition ?? (usesMotionTracking(selected) ? trackedPositionsRef.current.get(selected.id) : undefined) ?? selected;
-      const positioned = {
-        ...selected,
-        x: position.x,
-        y: position.y,
-        ...(bodyPosition ? { scale: getVfxScale(selected) * bodyPosition.scale } : {}),
-      };
-      const bounds = getVfxBounds(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(selected.id));
+      const positioned = { ...selected, x: position.x, y: position.y };
+      const geometry = getVfxSelectionGeometry(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(selected.id), bodyPosition);
       const handleRadius = 14;
-      const corners: Array<[number, number]> = [
-        [bounds.left, bounds.top],
-        [bounds.right, bounds.top],
-        [bounds.left, bounds.bottom],
-        [bounds.right, bounds.bottom],
-      ];
-      if (corners.some(([cornerX, cornerY]) => {
-        const dx = toScreenX(cornerX - x);
-        const dy = toScreenY(cornerY - y);
+      const handleContains = (handle: { x: number; y: number }) => {
+        const dx = toScreenX(handle.x - x);
+        const dy = toScreenY(handle.y - y);
         return dx * dx + dy * dy <= handleRadius * handleRadius;
-      })) return { mark: selected, mode: 'resize' };
+      };
+      if (handleContains(geometry.rotationHandle)) return { mark: selected, mode: 'rotate' };
+      if (geometry.corners.some(handleContains)) return { mark: selected, mode: 'resize' };
     }
 
     for (let i = marksRef.current.length - 1; i >= 0; i -= 1) {
       const mark = marksRef.current[i];
       const bodyPosition = bodyVfxTargetsRef.current.get(mark.id);
       const position = bodyPosition ?? (usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined) ?? mark;
-      const positioned = {
-        ...mark,
-        x: position.x,
-        y: position.y,
-        ...(bodyPosition ? { scale: getVfxScale(mark) * bodyPosition.scale } : {}),
-      };
-      const bounds = getVfxBounds(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(mark.id));
-      const insideBounds = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
+      const positioned = { ...mark, x: position.x, y: position.y };
+      const geometry = getVfxSelectionGeometry(positioned, canvas.width, canvas.height, latestFaceTargetsRef.current.get(mark.id), bodyPosition);
+      const insideBounds = isPointInPolygon(x, y, geometry.corners);
       const dx = toScreenX(position.x - x);
       const dy = toScreenY(position.y - y);
       if (insideBounds || dx * dx + dy * dy <= 22 * 22) return { mark, mode: 'move' };
@@ -3306,6 +3404,8 @@ export default function App() {
       markStartY: position.y,
       markStartScale: getVfxScale(mark),
       pointerStartDistance: Math.max(1, Math.hypot(point.x - position.x, point.y - position.y)),
+      markStartRotation: mark.rotation ?? 0,
+      rotationPointerStartAngle: Math.atan2(point.y - position.y, point.x - position.x),
       faceOffsetStartX: mark.faceOffsetX ?? 0,
       faceOffsetStartY: mark.faceOffsetY ?? 0,
     };
@@ -3335,6 +3435,16 @@ export default function App() {
     if (!point) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
+    if (drag.mode === 'rotate') {
+      const currentPointerAngle = Math.atan2(point.y - drag.markStartY, point.x - drag.markStartX);
+      const angleDelta = Math.atan2(
+        Math.sin(currentPointerAngle - drag.rotationPointerStartAngle),
+        Math.cos(currentPointerAngle - drag.rotationPointerStartAngle),
+      ) * 180 / Math.PI;
+      const rotation = (drag.markStartRotation + angleDelta + 360) % 360;
+      setVfxMarks((previous) => previous.map((mark) => mark.id === drag.id ? { ...mark, rotation } : mark));
+      return;
+    }
     if (drag.mode === 'resize') {
       const scale = Math.max(0.2, Math.min(4, drag.markStartScale * (Math.hypot(point.x - drag.markStartX, point.y - drag.markStartY) / drag.pointerStartDistance)));
       setVfxMarks((previous) => previous.map((mark) => mark.id === drag.id ? { ...mark, scale } : mark));
@@ -3483,6 +3593,8 @@ export default function App() {
         markStartY: point.y,
         markStartScale: 1,
         pointerStartDistance: 1,
+        markStartRotation: 0,
+        rotationPointerStartAngle: 0,
         faceOffsetStartX: 0,
         faceOffsetStartY: 0,
       };
@@ -3944,6 +4056,29 @@ export default function App() {
       download.click();
       download.remove();
       window.setTimeout(() => URL.revokeObjectURL(projectUrl), 1000);
+      let thumbnail = '';
+      try {
+        const thumbnailSource = previewCanvasRef.current ?? canvasRef.current;
+        if (thumbnailSource) thumbnail = thumbnailSource.toDataURL('image/jpeg', 0.72);
+      } catch {
+        thumbnail = '';
+      }
+      const savedAt = Date.now();
+      const recentEntry: RecentProjectEntry = {
+        id: `${savedAt}-${Math.random().toString(36).slice(2, 9)}`,
+        name: baseName,
+        thumbnail,
+        project,
+        savedAt,
+      };
+      try {
+        await writeRecentProject(recentEntry);
+        setRecentProjects(await readRecentProjects());
+      } catch (error) {
+        setProjectError(error instanceof Error
+          ? `El archivo .afx se descargó, pero no se pudo indexar en Proyectos Recientes: ${error.message}`
+          : 'El archivo .afx se descargó, pero no se pudo indexar en Proyectos Recientes.');
+      }
     } catch (error) {
       setProjectError(error instanceof Error ? `No se pudo guardar el proyecto: ${error.message}` : 'No se pudo guardar el proyecto.');
     } finally {
@@ -4343,6 +4478,34 @@ export default function App() {
     handleFile(snapshot.video, pendingProjectRestoreRef.current);
   };
 
+  const restoreRecentProject = async (summary: RecentProjectSummary) => {
+    setProjectError(null);
+    setIsOpeningProject(true);
+    setIsAspectRatioModalOpen(false);
+    try {
+      const entry = await readRecentProject(summary.id);
+      if (!entry) throw new Error('El proyecto reciente ya no está disponible.');
+      const [video, audio, chromaBackground] = await Promise.all([
+        projectAssetToFile(entry.project.video),
+        entry.project.state.audio ? projectAssetToFile(entry.project.state.audio) : Promise.resolve(null),
+        entry.project.state.chromaBackground ? projectAssetToFile(entry.project.state.chromaBackground) : Promise.resolve(null),
+      ]);
+      removeAudioTrack();
+      handleChromaBackgroundClear();
+      const pending: PendingProjectRestore = {
+        project: entry.project,
+        video,
+        audio,
+        chromaBackground,
+      };
+      pendingProjectRestoreRef.current = pending;
+      handleFile(video, pending);
+    } catch (error) {
+      setIsOpeningProject(false);
+      setProjectError(error instanceof Error ? `No se pudo abrir el proyecto reciente: ${error.message}` : 'No se pudo abrir el proyecto reciente.');
+    }
+  };
+
   const estimatedExportBytes = ((EXPORT_QUALITY_BITRATES[exportQuality] + 256_000) * editDuration) / 8;
   const hasSaveFilePicker = typeof window !== 'undefined' && typeof (window as WindowWithSavePicker).showSaveFilePicker === 'function';
   const showLiveUpdateModal = updateStatus.state !== 'idle' && !updateModalDismissed;
@@ -4616,6 +4779,16 @@ export default function App() {
           titlePlacementArmed={titlePlacementArmed}
           selectedTitleId={vfxMarks.find((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')?.id ?? null}
           selectedTitle={vfxMarks.find((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')?.title ?? null}
+          selectedMarkTransform={(() => {
+            const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
+            return selected ? { rotation: selected.rotation ?? 0, flipX: selected.flipX ?? false, flipY: selected.flipY ?? false } : null;
+          })()}
+          onRotateSelectedMark={(degrees) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId
+            ? { ...mark, rotation: ((mark.rotation ?? 0) + degrees + 360) % 360 }
+            : mark))}
+          onFlipSelectedMark={(axis) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId
+            ? axis === 'x' ? { ...mark, flipX: !mark.flipX } : { ...mark, flipY: !mark.flipY }
+            : mark))}
           onPlaceTitle={armTitlePlacement}
           onUpdateSelectedTitle={(patch) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title' && mark.title ? { ...mark, title: { ...mark.title, ...patch } } : mark))}
           onVfxChange={(id) => {
@@ -4823,7 +4996,7 @@ export default function App() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="project-format-title"
-            className="w-full max-w-3xl overflow-hidden rounded-2xl border border-night-600 bg-night-900 shadow-2xl shadow-black/70"
+            className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-night-600 bg-night-900 shadow-2xl shadow-black/70"
           >
             <div className="flex items-start justify-between border-b border-night-700 px-6 py-5">
               <div>
@@ -4842,6 +5015,40 @@ export default function App() {
                 </button>
               )}
             </div>
+            <section className="border-b border-night-700 px-5 py-4" aria-labelledby="recent-projects-title">
+              <div className="mb-3 flex items-center justify-between gap-3">
+                <div>
+                  <h3 id="recent-projects-title" className="text-sm font-semibold text-white">Proyectos Recientes</h3>
+                  <p className="mt-0.5 text-[11px] text-gray-500">Retoma un proyecto guardado en este dispositivo.</p>
+                </div>
+                <span className="rounded-full border border-night-600 bg-night-850 px-2.5 py-1 text-[10px] text-gray-400">{recentProjects.length}</span>
+              </div>
+              {recentProjectsLoading ? (
+                <div className="flex items-center gap-2 rounded-lg border border-night-700 bg-night-850 px-3 py-4 text-xs text-gray-400"><Loader2 className="h-4 w-4 animate-spin" />Cargando proyectos recientes…</div>
+              ) : recentProjects.length > 0 ? (
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {recentProjects.map((entry) => (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      onClick={() => restoreRecentProject(entry)}
+                      disabled={isOpeningProject}
+                      className="group flex min-w-0 items-center gap-3 rounded-lg border border-night-700 bg-night-850 p-2 text-left transition hover:border-neon-cyan/60 hover:bg-night-800 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      <span className="flex h-14 w-24 flex-shrink-0 items-center justify-center overflow-hidden rounded-md bg-night-950">
+                        {entry.thumbnail ? <img src={entry.thumbnail} alt="" loading="lazy" className="h-full w-full object-cover" /> : <ImageIcon className="h-5 w-5 text-gray-600" />}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-xs font-semibold text-gray-100 group-hover:text-cyan-100">{entry.name}</span>
+                        <span className="mt-1 block text-[10px] text-gray-500">{new Date(entry.savedAt).toLocaleDateString(language === 'es' ? 'es' : 'en')} · {new Date(entry.savedAt).toLocaleTimeString(language === 'es' ? 'es' : 'en', { hour: '2-digit', minute: '2-digit' })}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="rounded-lg border border-dashed border-night-700 bg-night-850/50 px-3 py-4 text-xs text-gray-500">Los proyectos guardados con “Guardar Proyecto” aparecerán aquí para abrirlos con un clic.</p>
+              )}
+            </section>
             <div className="grid gap-3 p-5 sm:grid-cols-2">
               {PROJECT_FORMATS.map((format) => {
                 const selected = projectAspectRatio === format.ratio;

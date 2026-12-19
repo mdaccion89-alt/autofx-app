@@ -62,6 +62,9 @@ interface EffectsPanelProps {
   titlePlacementArmed: boolean;
   selectedTitleId: number | null;
   selectedTitle: VfxTitle | null;
+  selectedMarkTransform: { rotation: number; flipX: boolean; flipY: boolean } | null;
+  onRotateSelectedMark: (degrees: number) => void;
+  onFlipSelectedMark: (axis: 'x' | 'y') => void;
   onPlaceTitle: (title: VfxTitle) => void;
   onUpdateSelectedTitle: (patch: Partial<VfxTitle>) => void;
 }
@@ -142,6 +145,9 @@ export default function EffectsPanel({
   titlePlacementArmed,
   selectedTitleId,
   selectedTitle,
+  selectedMarkTransform,
+  onRotateSelectedMark,
+  onFlipSelectedMark,
   onPlaceTitle,
   onUpdateSelectedTitle,
 }: EffectsPanelProps) {
@@ -201,8 +207,8 @@ export default function EffectsPanel({
         )}
         <span className="min-w-0 flex-1 truncate">
           {posePersonDetected
-            ? 'Motor v1.4.2 • Pose AI: Listo (Cuerpo Enganchado)'
-            : `Motor v1.4.2 • Pose AI: ${poseTrackingStatus === 'loading' ? 'Cargando' : poseTrackingStatus === 'error' ? 'No disponible' : poseTrackingStatus === 'ready' ? 'Buscando cuerpo' : 'En espera'}`}
+            ? 'Motor v1.4.3 • Pose AI: Listo (Cuerpo Enganchado)'
+            : `Motor v1.4.3 • Pose AI: ${poseTrackingStatus === 'loading' ? 'Cargando' : poseTrackingStatus === 'error' ? 'No disponible' : poseTrackingStatus === 'ready' ? 'Buscando cuerpo' : 'En espera'}`}
         </span>
       </div>
       {faceTrackingStatus !== 'idle' && (
@@ -241,6 +247,19 @@ export default function EffectsPanel({
       )}
 
       <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-4">
+        {selectedMarkTransform && (
+          <section className="rounded-lg border border-neon-cyan/30 bg-neon-cyan/5 p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-100">Girar y Voltear</h3>
+              <span className="rounded bg-night-950 px-2 py-1 text-[10px] tabular-nums text-cyan-200">{Math.round(selectedMarkTransform.rotation)}°</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2">
+              <button type="button" onClick={() => onRotateSelectedMark(45)} className="rounded-md border border-neon-cyan/30 bg-night-850 px-3 py-2 text-left text-xs font-semibold text-white transition hover:border-neon-cyan/70 hover:bg-neon-cyan/10">↻ Girar 45°</button>
+              <button type="button" onClick={() => onFlipSelectedMark('x')} aria-pressed={selectedMarkTransform.flipX} className={`rounded-md border px-3 py-2 text-left text-xs font-semibold transition ${selectedMarkTransform.flipX ? 'border-neon-cyan bg-neon-cyan/15 text-cyan-100' : 'border-night-600 bg-night-850 text-gray-200 hover:border-neon-cyan/50'}`}>⇄ Voltear Horizontal (Flip X)</button>
+              <button type="button" onClick={() => onFlipSelectedMark('y')} aria-pressed={selectedMarkTransform.flipY} className={`rounded-md border px-3 py-2 text-left text-xs font-semibold transition ${selectedMarkTransform.flipY ? 'border-neon-cyan bg-neon-cyan/15 text-cyan-100' : 'border-night-600 bg-night-850 text-gray-200 hover:border-neon-cyan/50'}`}>⇅ Voltear Vertical (Flip Y)</button>
+            </div>
+          </section>
+        )}
         {tab === 'auto' && (
           <>
             <section className="rounded-lg border border-neon-violet/40 bg-gradient-to-br from-neon-purple/15 to-neon-blue/10 p-3">
