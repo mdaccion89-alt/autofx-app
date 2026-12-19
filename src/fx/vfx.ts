@@ -475,7 +475,7 @@ export function findTrackedBodyPose(
       best = { landmarks, centerX: center.x, centerY: center.y };
     }
   }
-  const recoveryRadius = Math.max(72, Math.min(360, Math.hypot(width, height) * 0.28));
+  const recoveryRadius = Math.max(96, Math.min(600, Math.hypot(width, height) * 0.42));
   return best && bestDistance <= recoveryRadius ? best : null;
 }
 
@@ -572,7 +572,7 @@ export function resolveBodyVfxAnchor(
     x: start.x + dx * ratio + normalX * offset,
     y: start.y + dy * ratio + normalY * offset,
     rotation: Math.atan2(dy, dx) - anchor.initialAngle,
-    scale: Math.max(0.62, Math.min(1.65, length / Math.max(1, anchor.initialSegmentLength))),
+    scale: length / Math.max(1, anchor.initialSegmentLength),
     poseCenterX: center.x,
     poseCenterY: center.y,
   };
@@ -2717,13 +2717,152 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
   ctx.restore();
 }
 
+function drawWeldedBodyBurst(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget: number): number {
+  if (elapsed < 0 || elapsed >= 0.25 || particleBudget <= 0) return 0;
+  const burstX = mark.burstX ?? mark.x;
+  const burstY = mark.burstY ?? mark.y;
+  const age = Math.max(0, Math.min(1, elapsed / 0.25));
+  const fade = 1 - age;
+  const mistCount = Math.min(12, particleBudget);
+  const dropletCount = Math.min(18, particleBudget - mistCount);
+  const gravity = 720;
+  ctx.save();
+  // Airborne particles leave the skeletal transform at launch and move in screen space.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'lighter';
+  for (let index = 0; index < mistCount; index += 1) {
+    const seed = mark.id * 191 + index * 29;
+    const angle = index / Math.max(1, mistCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.24;
+    const distance = (180 + rnd(seed + 3) * 440) * elapsed;
+    const x = burstX + Math.cos(angle) * distance;
+    const y = burstY + Math.sin(angle) * distance - 18 * elapsed;
+    ctx.fillStyle = `rgba(176, ${10 + Math.round(rnd(seed + 11) * 28)}, ${22 + Math.round(rnd(seed + 13) * 22)}, ${fade * 0.38})`;
+    ctx.beginPath();
+    ctx.arc(x, y, 0.55 + rnd(seed + 7) * 1.3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  for (let index = 0; index < dropletCount; index += 1) {
+    const seed = mark.id * 313 + index * 37;
+    const angle = index / Math.max(1, dropletCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.3;
+    const speed = 220 + rnd(seed + 2) * 560;
+    const vx = Math.cos(angle) * speed;
+    const vy = Math.sin(angle) * speed - 34;
+    const x = burstX + vx * elapsed;
+    const y = burstY + vy * elapsed + 0.5 * gravity * elapsed * elapsed;
+    const radius = 0.8 + rnd(seed + 9) * 2.5;
+    const priorTime = Math.max(0, elapsed - 0.035);
+    ctx.strokeStyle = `rgba(112, 3, 20, ${fade * 0.72})`;
+    ctx.lineWidth = Math.max(0.7, radius * 0.7);
+    ctx.beginPath();
+    ctx.moveTo(burstX + vx * priorTime, burstY + vy * priorTime + 0.5 * gravity * priorTime * priorTime);
+    ctx.lineTo(x, y);
+    ctx.stroke();
+    ctx.fillStyle = `rgba(${72 + Math.round(rnd(seed + 13) * 52)}, 2, 15, ${fade * 0.96})`;
+    ctx.beginPath();
+    ctx.ellipse(x, y, radius * 1.3, radius * 0.82, angle + Math.PI / 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+  return mistCount + dropletCount;
+}
+
+function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 40): number {
+  if (elapsed < 0.25) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
+  const seed = getMarkSeed(mark, 401);
+  const stainWidth = 34 + rnd(seed + 1) * 12;
+  const stainHeight = 23 + rnd(seed + 2) * 10;
+  const spread = 0.72 + 0.28 * Math.min(1, (elapsed - 0.25) / 0.62);
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.translate(mark.x, mark.y);
+  ctx.scale(spread, spread);
+  ctx.translate(-mark.x, -mark.y);
+
+  const stain = ctx.createRadialGradient(mark.x - 2, mark.y - 3, 1, mark.x, mark.y + 3, stainWidth * 1.35);
+  stain.addColorStop(0, 'rgba(91, 3, 18, 0.92)');
+  stain.addColorStop(0.48, 'rgba(78, 3, 16, 0.83)');
+  stain.addColorStop(0.82, 'rgba(104, 7, 22, 0.52)');
+  stain.addColorStop(1, 'rgba(65, 2, 13, 0)');
+  ctx.fillStyle = stain;
+  ctx.beginPath();
+  ctx.ellipse(mark.x, mark.y + 3, stainWidth * 1.3, stainHeight * 1.45, 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(77, 2, 16, 0.9)';
+  ctx.beginPath();
+  for (let index = 0; index < 36; index += 1) {
+    const angle = index / 36 * Math.PI * 2;
+    const radius = 0.78 + rnd(seed + index * 7) * 0.42;
+    const x = mark.x + Math.cos(angle) * stainWidth * radius;
+    const y = mark.y + Math.sin(angle) * stainHeight * radius;
+    if (index === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // A few deterministic runs and satellites are part of the stain, not independent particles.
+  ctx.strokeStyle = 'rgba(83, 3, 18, 0.88)';
+  ctx.lineCap = 'round';
+  for (let index = 0; index < 5; index += 1) {
+    const angle = -Math.PI * 0.38 + index * Math.PI * 0.19 + (rnd(seed + index * 13) - 0.5) * 0.12;
+    const length = 9 + rnd(seed + index * 19) * 17;
+    ctx.lineWidth = 1.4 + rnd(seed + index * 23) * 3.1;
+    ctx.beginPath();
+    ctx.moveTo(mark.x + Math.cos(angle) * stainWidth * 0.62, mark.y + Math.sin(angle) * stainHeight * 0.48);
+    ctx.quadraticCurveTo(
+      mark.x + Math.cos(angle) * (stainWidth + length * 0.2),
+      mark.y + Math.sin(angle) * (stainHeight + length * 0.2),
+      mark.x + Math.cos(angle) * (stainWidth + length),
+      mark.y + Math.sin(angle) * (stainHeight + length),
+    );
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = 'rgba(94, 5, 20, 0.76)';
+  for (let index = 0; index < 9; index += 1) {
+    const angle = rnd(seed + index * 31) * Math.PI * 2;
+    const distance = stainWidth * (0.72 + rnd(seed + index * 37) * 0.78);
+    const radius = 1.2 + rnd(seed + index * 41) * 3.6;
+    ctx.beginPath();
+    ctx.ellipse(
+      mark.x + Math.cos(angle) * distance,
+      mark.y + Math.sin(angle) * distance * 0.72,
+      radius * 1.25,
+      radius * 0.72,
+      angle,
+      0,
+      Math.PI * 2,
+    );
+    ctx.fill();
+  }
+
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.fillStyle = 'rgba(42, 2, 10, 0.48)';
+  ctx.beginPath();
+  ctx.ellipse(mark.x, mark.y, 8, 5.2, -0.14, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalCompositeOperation = 'screen';
+  ctx.fillStyle = 'rgba(255, 186, 190, 0.56)';
+  ctx.beginPath();
+  ctx.ellipse(mark.x - 8, mark.y - 8, 7, 1.4, -0.22, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  return 0;
+}
+
 function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 24): number {
-  const growth = 1 - Math.exp(-Math.max(0, elapsed) / 0.72);
+  if (elapsed < 0.25) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
+  const growth = 0.72 + 0.28 * Math.min(1, (elapsed - 0.25) / 0.62);
   const stainX = 5 + growth * 23;
   const stainY = 3 + growth * 16;
   const stainAlpha = 0.58 + growth * 0.32;
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
+  ctx.translate(mark.x, mark.y);
+  ctx.scale(growth, growth);
+  ctx.translate(-mark.x, -mark.y);
 
   const diffuse = ctx.createRadialGradient(mark.x, mark.y, 1, mark.x, mark.y, stainX * 1.9);
   diffuse.addColorStop(0, `rgba(48, 3, 10, ${0.55 * stainAlpha})`);
@@ -2789,69 +2928,6 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
   ctx.lineTo(mark.x + 3, mark.y - 9);
   ctx.stroke();
 
-  const burstX = mark.burstX ?? mark.x;
-  const burstY = mark.burstY ?? mark.y;
-  let renderedMistCount = 0;
-  ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  // The initial pressure burst is brief; individual droplets keep their ballistic arcs and land as small stains.
-  if (elapsed < 0.26) {
-    const mistFade = 1 - elapsed / 0.26;
-    ctx.globalCompositeOperation = 'lighter';
-    const mistCount = Math.min(24, particleBudget);
-    renderedMistCount = mistCount;
-    for (let i = 0; i < mistCount; i += 1) {
-      const seed = mark.id * 191 + i * 29;
-      const angle = (i / mistCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.22;
-      const speed = 260 + rnd(seed + 3) * 760;
-      const distance = speed * elapsed;
-      const x = burstX + Math.cos(angle) * distance;
-      const y = burstY + Math.sin(angle) * distance - 34 * elapsed;
-      const radius = 0.6 + rnd(seed + 7) * 1.7;
-      ctx.fillStyle = `rgba(210, ${18 + Math.round(rnd(seed + 11) * 46)}, ${28 + Math.round(rnd(seed + 13) * 35)}, ${mistFade * 0.68})`;
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  ctx.globalCompositeOperation = 'source-over';
-  const gravity = 920;
-  const settled = elapsed >= 1.15;
-  const dropletCount = Math.min(settled ? 8 : 24, particleBudget);
-  for (let i = 0; i < dropletCount; i += 1) {
-    const seed = mark.id * 313 + i * 37;
-    const angle = (i / dropletCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.32;
-    const speed = 180 + rnd(seed + 2) * 620;
-    const velocityX = Math.cos(angle) * speed;
-    const velocityY = Math.sin(angle) * speed - 42;
-    const flightTime = 0.32 + rnd(seed + 5) * 0.82;
-    const travelTime = settled ? flightTime : Math.min(elapsed, flightTime);
-    const x = burstX + velocityX * travelTime;
-    const y = burstY + velocityY * travelTime + 0.5 * gravity * travelTime * travelTime;
-    const size = 1.1 + rnd(seed + 9) * 3.8;
-    if (!settled && elapsed < flightTime) {
-      const previousTime = Math.max(0, travelTime - 0.035);
-      ctx.strokeStyle = 'rgba(113, 4, 22, 0.72)';
-      ctx.lineWidth = Math.max(0.8, size * 0.62);
-      ctx.beginPath();
-      ctx.moveTo(burstX + velocityX * previousTime, burstY + velocityY * previousTime + 0.5 * gravity * previousTime * previousTime);
-      ctx.lineTo(x, y);
-      ctx.stroke();
-    }
-    ctx.fillStyle = `rgba(${72 + Math.round(rnd(seed + 13) * 52)}, 2, 15, 0.96)`;
-    ctx.beginPath();
-    ctx.ellipse(x, y, size * 1.3, size * 0.8, angle + Math.PI / 2, 0, Math.PI * 2);
-    ctx.fill();
-    if (elapsed >= flightTime) {
-      ctx.fillStyle = 'rgba(171, 19, 42, 0.54)';
-      ctx.beginPath();
-      ctx.ellipse(x - size * 0.2, y - size * 0.22, size * 0.56, size * 0.26, angle, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-  ctx.restore();
-
   ctx.save();
   ctx.globalCompositeOperation = 'screen';
   ctx.fillStyle = 'rgba(255, 174, 156, 0.34)';
@@ -2860,7 +2936,7 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
   ctx.fill();
   ctx.restore();
   ctx.restore();
-  return dropletCount + renderedMistCount;
+  return 0;
 }
 
 function facePoint(
@@ -4005,15 +4081,21 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'telekinesis':
         drawTelekinesis(ctx, m, e);
         break;
-      case 'blood':
+      case 'blood': {
+        const drawBlood = (target: CanvasRenderingContext2D) => m.bodyAnchor
+          ? drawWeldedBodyBlood(target, m, e, bloodParticleBudget)
+          : drawCinematicBlood(target, m, e, bloodParticleBudget);
         if (realisticBlend) {
+          let spawned = 0;
           drawRealisticSurfaceMark(ctx, width, height, m, (target) => {
-            bloodParticleBudget -= drawCinematicBlood(target, m, e, bloodParticleBudget);
+            spawned = drawBlood(target);
           }, e);
+          bloodParticleBudget -= spawned;
         } else {
-          bloodParticleBudget -= drawCinematicBlood(ctx, m, e, bloodParticleBudget);
+          bloodParticleBudget -= drawBlood(ctx);
         }
         break;
+      }
       case 'cinemaBokeh':
         drawCinemaBokeh(ctx, width, height, subjectMask);
         break;

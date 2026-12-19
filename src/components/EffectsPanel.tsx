@@ -17,6 +17,8 @@ interface EffectsPanelProps {
   autoEditBusy: boolean;
   autoEditMessage: string;
   autoEditProgress: number;
+  poseTrackingStatus: 'idle' | 'loading' | 'ready' | 'error';
+  posePersonDetected: boolean;
   faceTrackingStatus: 'idle' | 'loading' | 'ready' | 'error';
   faceTrackingError: string | null;
   activeFilter: FilterId;
@@ -95,6 +97,8 @@ export default function EffectsPanel({
   autoEditBusy,
   autoEditMessage,
   autoEditProgress,
+  poseTrackingStatus,
+  posePersonDetected,
   faceTrackingStatus,
   faceTrackingError,
   activeFilter,
@@ -175,6 +179,32 @@ export default function EffectsPanel({
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col bg-night-900/70">
+      <div
+        role="status"
+        aria-live="polite"
+        className={`mx-3 mt-3 flex items-center gap-2 rounded-md border px-3 py-2 text-[11px] ${
+          posePersonDetected
+            ? 'border-green-500/40 bg-green-500/10 text-green-200'
+            : poseTrackingStatus === 'loading'
+              ? 'border-neon-cyan/30 bg-neon-cyan/10 text-cyan-100'
+              : poseTrackingStatus === 'error'
+                ? 'border-red-500/30 bg-red-950/50 text-red-200'
+                : 'border-night-700 bg-night-800/70 text-gray-400'
+        }`}
+      >
+        {posePersonDetected || poseTrackingStatus === 'ready' ? (
+          <CircleCheck className="h-3.5 w-3.5 flex-shrink-0" />
+        ) : poseTrackingStatus === 'loading' ? (
+          <Loader2 className="h-3.5 w-3.5 flex-shrink-0 animate-spin" />
+        ) : (
+          <CircleAlert className="h-3.5 w-3.5 flex-shrink-0" />
+        )}
+        <span className="min-w-0 flex-1 truncate">
+          {posePersonDetected
+            ? 'Motor v1.4.2 • Pose AI: Listo (Cuerpo Enganchado)'
+            : `Motor v1.4.2 • Pose AI: ${poseTrackingStatus === 'loading' ? 'Cargando' : poseTrackingStatus === 'error' ? 'No disponible' : poseTrackingStatus === 'ready' ? 'Buscando cuerpo' : 'En espera'}`}
+        </span>
+      </div>
       {faceTrackingStatus !== 'idle' && (
         <div
           role="status"

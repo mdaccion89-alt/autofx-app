@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, net, protocol, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, net, protocol, ipcMain, session } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -68,6 +68,8 @@ async function loadPackagedApp(window) {
   if (!liveUrl || window.isDestroyed()) return;
 
   try {
+    await session.defaultSession.clearCache();
+    if (window.isDestroyed()) return;
     await window.loadURL(liveUrl);
   } catch {
     if (!window.isDestroyed()) await window.loadURL(localAppUrl).catch(() => {});
