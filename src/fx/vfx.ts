@@ -84,7 +84,7 @@ VFX_EFFECTS.push(
 );
 
 const MOTION_TRACKABLE_VFX = new Set<VfxId>([
-  'muzzle', 'teleport', 'impact', 'explosion', 'aura', 'telekinesis', 'squibHit',
+  'muzzle', 'teleport', 'impact', 'explosion', 'aura', 'telekinesis',
   'energyBlade', 'lightning', 'shockwave', 'lensFlare', 'shatteredGlass', 'flyingDebris',
   'dustPlume', 'cinematicRain', 'embers', 'laserBeam', 'forcePush', 'muzzleSmoke',
 ]);
@@ -314,6 +314,45 @@ export interface FaceVfxTarget {
   landmarkIndex: number;
 }
 
+export interface PoseLandmarkPoint extends FaceLandmarkPoint {
+  visibility?: number;
+  presence?: number;
+}
+
+export type PoseBodySegment =
+  | 'shoulders'
+  | 'hips'
+  | 'leftTorso'
+  | 'rightTorso'
+  | 'leftUpperArm'
+  | 'leftForearm'
+  | 'rightUpperArm'
+  | 'rightForearm'
+  | 'leftThigh'
+  | 'leftShin'
+  | 'rightThigh'
+  | 'rightShin';
+
+/** A point bound to a skeletal segment using a ratio and signed perpendicular offset. */
+export interface BodyVfxAnchor {
+  segment: PoseBodySegment;
+  ratio: number;
+  normalOffset: number;
+  initialSegmentLength: number;
+  initialAngle: number;
+  poseCenterX: number;
+  poseCenterY: number;
+}
+
+export interface BodyVfxTarget {
+  x: number;
+  y: number;
+  rotation: number;
+  scale: number;
+  poseCenterX: number;
+  poseCenterY: number;
+}
+
 export interface VfxMark {
   id: number;
   vfx: VfxId;
@@ -346,6 +385,8 @@ export interface VfxMark {
   telekinesis?: VfxTelekinesis;
   /** Face mesh identity and nearest clicked landmark, in normalized coordinates. */
   faceAnchor?: FaceVfxAnchor;
+  /** Body effects bound to a torso or limb segment; absent anchors remain static in the scene. */
+  bodyAnchor?: BodyVfxAnchor;
   /** Region erased from each video frame using surrounding texture synthesis. */
   objectRemoval?: ObjectRemovalSelection;
   /** Editable text overlay rendered on the title track. */
@@ -378,6 +419,226 @@ export interface ObjectRemovalSelection {
 
 export function isFaceVfx(id: VfxId | null): boolean {
   return id === 'zombieEyes' || id === 'greenVeins' || id === 'faceWound';
+}
+
+export function isBodyTrackedVfx(id: VfxId | null): id is 'blood' | 'squibHit' {
+  return id === 'blood' || id === 'squibHit';
+}
+
+const POSE_BODY_SEGMENTS: Array<{ id: PoseBodySegment; start: number; end: number }> = [
+  { id: 'shoulders', start: 11, end: 12 },
+  { id: 'hips', start: 23, end: 24 },
+  { id: 'leftTorso', start: 11, end: 23 },
+  { id: 'rightTorso', start: 12, end: 24 },
+  { id: 'leftUpperArm', start: 11, end: 13 },
+  { id: 'leftForearm', start: 13, end: 15 },
+  { id: 'rightUpperArm', start: 12, end: 14 },
+  { id: 'rightForearm', start: 14, end: 16 },
+  { id: 'leftThigh', start: 23, end: 25 },
+  { id: 'leftShin', start: 25, end: 27 },
+  { id: 'rightThigh', start: 24, end: 26 },
+  { id: 'rightShin', start: 26, end: 28 },
+];
+
+function isVisiblePosePoint(point: PoseLandmarkPoint | undefined): point is PoseLandmarkPoint {
+  return !!point && (point.visibility === undefined || point.visibility >= 0.28)
+    && (point.presence === undefined || point.presence >= 0.22)
+    && Number.isFinite(point.x) && Number.isFinite(point.y);
+}
+
+function getPoseCenter(landmarks: PoseLandmarkPoint[]): { x: number; y: number } | null {
+  const torsoPoints = [landmarks[11], landmarks[12], landmarks[23], landmarks[24]].filter(isVisiblePosePoint);
+  const visiblePoints = torsoPoints.length >= 2 ? torsoPoints : landmarks.filter(isVisiblePosePoint);
+  if (visiblePoints.length < 2) return null;
+  return {
+    x: visiblePoints.reduce((sum, point) => sum + point.x, 0) / visiblePoints.length,
+    y: visiblePoints.reduce((sum, point) => sum + point.y, 0) / visiblePoints.length,
+  };
+}
+
+/** Associates a pose with the nearest previously tracked torso center. */
+export function findTrackedBodyPose(
+  poses: PoseLandmarkPoint[][],
+  centerX: number,
+  centerY: number,
+  width: number,
+  height: number,
+): { landmarks: PoseLandmarkPoint[]; centerX: number; centerY: number } | null {
+  let best: { landmarks: PoseLandmarkPoint[]; centerX: number; centerY: number } | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const landmarks of poses) {
+    const center = getPoseCenter(landmarks);
+    if (!center) continue;
+    const distance = Math.hypot(center.x - centerX, center.y - centerY);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = { landmarks, centerX: center.x, centerY: center.y };
+    }
+  }
+  const recoveryRadius = Math.max(72, Math.min(360, Math.hypot(width, height) * 0.28));
+  return best && bestDistance <= recoveryRadius ? best : null;
+}
+
+/** Binds a click to the nearest visible torso/limb segment when it is close enough. */
+export function createBodyVfxAnchor(
+  poses: PoseLandmarkPoint[][],
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): BodyVfxAnchor | null {
+  let best: {
+    segment: PoseBodySegment;
+    ratio: number;
+    normalOffset: number;
+    length: number;
+    angle: number;
+    distance: number;
+    centerX: number;
+    centerY: number;
+    bodyHeight: number;
+  } | null = null;
+
+  for (const landmarks of poses) {
+    const center = getPoseCenter(landmarks);
+    if (!center) continue;
+    const visible = landmarks.filter(isVisiblePosePoint);
+    const bodyHeight = visible.length > 1
+      ? Math.max(1, Math.max(...visible.map((point) => point.y)) - Math.min(...visible.map((point) => point.y)))
+      : height * 0.2;
+    for (const segment of POSE_BODY_SEGMENTS) {
+      const start = landmarks[segment.start];
+      const end = landmarks[segment.end];
+      if (!isVisiblePosePoint(start) || !isVisiblePosePoint(end)) continue;
+      const dx = end.x - start.x;
+      const dy = end.y - start.y;
+      const length = Math.hypot(dx, dy);
+      if (length < 8) continue;
+      const ratio = Math.max(0, Math.min(1, ((x - start.x) * dx + (y - start.y) * dy) / (length * length)));
+      const closestX = start.x + dx * ratio;
+      const closestY = start.y + dy * ratio;
+      const distance = Math.hypot(x - closestX, y - closestY);
+      if (!best || distance < best.distance) {
+        const normalX = -dy / length;
+        const normalY = dx / length;
+        best = {
+          segment: segment.id,
+          ratio,
+          normalOffset: ((x - closestX) * normalX + (y - closestY) * normalY) / length,
+          length,
+          angle: Math.atan2(dy, dx),
+          distance,
+          centerX: center.x,
+          centerY: center.y,
+          bodyHeight,
+        };
+      }
+    }
+  }
+
+  const maxAttachDistance = best ? Math.max(28, Math.min(120, best.bodyHeight * 0.16, Math.min(width, height) * 0.18)) : 0;
+  if (!best || best.distance > maxAttachDistance) return null;
+  return {
+    segment: best.segment,
+    ratio: best.ratio,
+    normalOffset: best.normalOffset,
+    initialSegmentLength: best.length,
+    initialAngle: best.angle,
+    poseCenterX: best.centerX,
+    poseCenterY: best.centerY,
+  };
+}
+
+/** Resolves the saved segment ratio against the smoothed pose for this frame. */
+export function resolveBodyVfxAnchor(
+  landmarks: PoseLandmarkPoint[],
+  anchor: BodyVfxAnchor,
+): BodyVfxTarget | null {
+  const segment = POSE_BODY_SEGMENTS.find((candidate) => candidate.id === anchor.segment);
+  const start = segment ? landmarks[segment.start] : undefined;
+  const end = segment ? landmarks[segment.end] : undefined;
+  const center = getPoseCenter(landmarks);
+  if (!isVisiblePosePoint(start) || !isVisiblePosePoint(end) || !center) return null;
+
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const length = Math.hypot(dx, dy);
+  if (length < 6) return null;
+  const ratio = Math.max(0, Math.min(1, anchor.ratio));
+  const normalX = -dy / length;
+  const normalY = dx / length;
+  const offset = anchor.normalOffset * length;
+  return {
+    x: start.x + dx * ratio + normalX * offset,
+    y: start.y + dy * ratio + normalY * offset,
+    rotation: Math.atan2(dy, dx) - anchor.initialAngle,
+    scale: Math.max(0.62, Math.min(1.65, length / Math.max(1, anchor.initialSegmentLength))),
+    poseCenterX: center.x,
+    poseCenterY: center.y,
+  };
+}
+
+/** Exponential smoothing stabilizes landmarks between sparse PoseLandmarker inferences. */
+export function smoothPoseLandmarks(
+  previous: PoseLandmarkPoint[][],
+  incoming: PoseLandmarkPoint[][],
+  alpha = 0.46,
+): PoseLandmarkPoint[][] {
+  const usedPrevious = new Set<number>();
+  const smoothedByPreviousIndex: Array<PoseLandmarkPoint[] | null> = Array.from({ length: previous.length }, () => null);
+  const unmatched: PoseLandmarkPoint[][] = [];
+  for (const pose of incoming) {
+    const center = getPoseCenter(pose);
+    let nearestIndex = -1;
+    let nearestDistance = Number.POSITIVE_INFINITY;
+    if (center) previous.forEach((candidate, index) => {
+      if (usedPrevious.has(index)) return;
+      const previousCenter = getPoseCenter(candidate);
+      if (!previousCenter) return;
+      const distance = Math.hypot(center.x - previousCenter.x, center.y - previousCenter.y);
+      if (distance < nearestDistance) {
+        nearestDistance = distance;
+        nearestIndex = index;
+      }
+    });
+
+    if (nearestIndex < 0 || nearestDistance > 360) {
+      unmatched.push(pose.map((point) => ({ ...point })));
+      continue;
+    }
+    usedPrevious.add(nearestIndex);
+    const oldPose = previous[nearestIndex];
+    smoothedByPreviousIndex[nearestIndex] = pose.map((point, pointIndex) => {
+      const oldPoint = oldPose[pointIndex];
+      if (!oldPoint) return { ...point };
+      const movement = Math.hypot(point.x - oldPoint.x, point.y - oldPoint.y);
+      const adaptiveAlpha = movement > 36 ? Math.max(alpha, 0.68) : alpha;
+      return {
+        ...point,
+        x: oldPoint.x + (point.x - oldPoint.x) * adaptiveAlpha,
+        y: oldPoint.y + (point.y - oldPoint.y) * adaptiveAlpha,
+        ...(point.z === undefined ? {} : { z: (oldPoint.z ?? point.z) + (point.z - (oldPoint.z ?? point.z)) * adaptiveAlpha }),
+      };
+    });
+  }
+  return [...smoothedByPreviousIndex.filter((pose): pose is PoseLandmarkPoint[] => pose !== null), ...unmatched];
+}
+
+export function interpolatePoseLandmarks(
+  from: PoseLandmarkPoint[][],
+  to: PoseLandmarkPoint[][],
+  progress: number,
+): PoseLandmarkPoint[][] {
+  const amount = Math.max(0, Math.min(1, progress));
+  return to.map((pose, poseIndex) => pose.map((point, pointIndex) => {
+    const source = from[poseIndex]?.[pointIndex] ?? point;
+    return {
+      ...point,
+      x: source.x + (point.x - source.x) * amount,
+      y: source.y + (point.y - source.y) * amount,
+      ...(point.z === undefined ? {} : { z: (source.z ?? point.z) + (point.z - (source.z ?? point.z)) * amount }),
+    };
+  }));
 }
 
 function getFaceBoundsCenter(landmarks: FaceLandmarkPoint[]): { x: number; y: number } | null {
@@ -3295,6 +3556,7 @@ export interface VfxFrame {
   height: number;
   marks: VfxMark[];
   faceTargets?: ReadonlyMap<number, FaceVfxTarget>;
+  bodyTargets?: ReadonlyMap<number, BodyVfxTarget>;
   videoTime: number;
   pendingTelekinesis?: VfxTelekinesisSource | null;
   selectedMarkId?: number | null;
@@ -3433,7 +3695,7 @@ function drawRealisticSurfaceMark(
     draw(ctx);
     return;
   }
-  if (mark.vfx === 'bulletHole' || (mark.vfx === 'blood' && elapsed >= 1.9)) {
+  if (mark.vfx === 'bulletHole' || (mark.vfx === 'blood' && elapsed >= 1.9 && !mark.bodyAnchor)) {
     drawStaticDecal(ctx, width, height, mark, draw);
     return;
   }
@@ -3680,12 +3942,16 @@ function drawMuzzleRelighting(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
+  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
   // The trajectories are derived from the playhead time and allocate no particle objects.
   // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
   let bloodParticleBudget = 120;
   let squibParticleBudget = 72;
-  for (const m of marks) {
+  for (const sourceMark of marks) {
+    const bodyTarget = bodyTargets?.get(sourceMark.id);
+    const m = bodyTarget
+      ? { ...sourceMark, x: bodyTarget.x, y: bodyTarget.y }
+      : sourceMark;
     const e = videoTime - m.time;
     if (e < 0) continue;
     if (m.vfx === 'title') {
@@ -3701,7 +3967,9 @@ export function drawVfxMarks(frame: VfxFrame): void {
     }
     ctx.save();
     ctx.translate(m.x, m.y);
-    ctx.scale(getVfxScale(m), getVfxScale(m));
+    if (bodyTarget) ctx.rotate(bodyTarget.rotation);
+    const effectScale = getVfxScale(m) * (bodyTarget?.scale ?? 1);
+    ctx.scale(effectScale, effectScale);
     ctx.translate(-m.x, -m.y);
     const realisticBlend = m.realisticBlend ?? frame.automaticEffectIntegration ?? true;
     switch (m.vfx) {
@@ -3833,7 +4101,16 @@ export function drawVfxMarks(frame: VfxFrame): void {
       if (selected.vfx === 'title' && selectionTransform) {
         ctx.transform(selectionTransform.a, selectionTransform.b, selectionTransform.c, selectionTransform.d, selectionTransform.e, selectionTransform.f);
       }
-      const bounds = getVfxBounds(selected, width, height, faceTargets?.get(selected.id));
+      const selectedBodyTarget = bodyTargets?.get(selected.id);
+      const selectionMark = selectedBodyTarget
+        ? {
+            ...selected,
+            x: selectedBodyTarget.x,
+            y: selectedBodyTarget.y,
+            scale: getVfxScale(selected) * selectedBodyTarget.scale,
+          }
+        : selected;
+      const bounds = getVfxBounds(selectionMark, width, height, faceTargets?.get(selected.id));
       const handleSize = Math.max(12, Math.min(width, height) * 0.025);
       ctx.strokeStyle = '#67e8f9';
       ctx.fillStyle = '#ecfeff';

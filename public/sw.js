@@ -1,9 +1,11 @@
-const CACHE_NAME = 'autofx-shell-v2';
+const CACHE_NAME = 'autofx-shell-v3';
 const STATIC_PATHS = [
   'manifest.json',
   'icons/autofx-192.svg',
   'icons/autofx-512.svg',
+  'models/face_landmarker.task',
   'models/selfie_segmenter.tflite',
+  'models/pose_landmarker_lite.task',
   'mediapipe/wasm/vision_wasm_internal.js',
   'mediapipe/wasm/vision_wasm_internal.wasm',
   'mediapipe/wasm/vision_wasm_module_internal.js',
