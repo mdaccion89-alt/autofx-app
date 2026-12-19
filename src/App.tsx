@@ -18,6 +18,8 @@ import {
   createInitialOpticalSurfaceState,
   createOpticalSurfaceAnchor,
   createSurfaceLumaPyramid,
+  prepareStaticSurfaceWound,
+  retainStaticSurfaceWounds,
   drawVfxMarks,
   captureMotionEchoFrame,
   createMotionEchoBuffer,
@@ -1385,6 +1387,13 @@ export default function App() {
       || vfxMarks.some((mark) => mark.vfx === 'zombieEyes');
     if (hasFaceEffects) void ensureFaceLandmarker().catch(() => {});
   }, [activeVfx, ensureFaceLandmarker, muzzleRelightingEnabled, vfxMarks]);
+
+  useEffect(() => {
+    retainStaticSurfaceWounds(vfxMarks);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    for (const mark of vfxMarks) prepareStaticSurfaceWound(mark, canvas.width, canvas.height);
+  }, [vfxMarks]);
 
   useEffect(() => {
     const hasSubjectEffects = activeVfx === 'cinemaBokeh' || activeVfx === 'cloneScene' || vfxMarks.some((mark) => (mark.vfx === 'cinemaBokeh' || mark.vfx === 'cloneScene'));
@@ -3150,6 +3159,7 @@ export default function App() {
             }
           : {}),
       };
+      prepareStaticSurfaceWound(mark, canvas.width, canvas.height);
       setVfxMarks((prev) => [...prev, mark]);
       setSelectedVfxMarkId(mark.id);
       setSelectedSegmentId(null);

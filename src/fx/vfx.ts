@@ -1993,6 +1993,84 @@ function fitOpticalSurfaceTransform(
   };
 }
 
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = values.slice().sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? ((sorted[middle - 1] ?? 0) + (sorted[middle] ?? 0)) * 0.5
+    : sorted[middle] ?? 0;
+}
+
+function wrapRadians(angle: number): number {
+  while (angle > Math.PI) angle -= Math.PI * 2;
+  while (angle < -Math.PI) angle += Math.PI * 2;
+  return angle;
+}
+
+function smoothOpticalSurfaceTarget(
+  previous: VfxSurfaceTarget,
+  next: Omit<VfxSurfaceTarget, 'rotation' | 'scale'>,
+  anchor: OpticalSurfaceAnchor,
+): VfxSurfaceTarget {
+  const alpha = 0.35;
+  const deadzone = 1.2;
+  const surfaceRadius = Math.max(1, Math.hypot(anchor.spanX, anchor.spanY) * 0.5);
+  const centerDeltaX = next.x - previous.x;
+  const centerDeltaY = next.y - previous.y;
+  const movedCenter = Math.hypot(centerDeltaX, centerDeltaY) > deadzone;
+  const x = movedCenter ? previous.x + centerDeltaX * alpha : previous.x;
+  const y = movedCenter ? previous.y + centerDeltaY * alpha : previous.y;
+
+  const oldAffine = previous.affine;
+  const rawAffine = next.affine;
+  const halfWidth = anchor.spanX * 0.5;
+  const halfHeight = anchor.spanY * 0.5;
+  let maximumCornerMovement = 0;
+  for (const cornerX of [-halfWidth, halfWidth]) {
+    for (const cornerY of [-halfHeight, halfHeight]) {
+      const deltaX = ((rawAffine[0] - oldAffine[0]) * cornerX) + ((rawAffine[2] - oldAffine[2]) * cornerY);
+      const deltaY = ((rawAffine[1] - oldAffine[1]) * cornerX) + ((rawAffine[3] - oldAffine[3]) * cornerY);
+      maximumCornerMovement = Math.max(maximumCornerMovement, Math.hypot(deltaX, deltaY));
+    }
+  }
+  let affine: [number, number, number, number] = maximumCornerMovement > deadzone
+    ? [
+        oldAffine[0] + (rawAffine[0] - oldAffine[0]) * alpha,
+        oldAffine[1] + (rawAffine[1] - oldAffine[1]) * alpha,
+        oldAffine[2] + (rawAffine[2] - oldAffine[2]) * alpha,
+        oldAffine[3] + (rawAffine[3] - oldAffine[3]) * alpha,
+      ]
+    : [...oldAffine];
+
+  // Apply the same 1.2 px deadzone and 0.35 smoothing to the transform's
+  // rotation and scale, then retain its perspective-derived local shear.
+  const affineRotation = Math.atan2(affine[1] - affine[2], affine[0] + affine[3]);
+  const rotationDelta = wrapRadians(affineRotation - previous.rotation);
+  const rotation = Math.abs(rotationDelta) * surfaceRadius > deadzone
+    ? previous.rotation + rotationDelta * alpha
+    : previous.rotation;
+  const affineScale = Math.sqrt(Math.abs(affine[0] * affine[3] - affine[1] * affine[2]));
+  const scaleDelta = affineScale - previous.scale;
+  const scale = Math.abs(scaleDelta) * surfaceRadius > deadzone
+    ? previous.scale + scaleDelta * alpha
+    : previous.scale;
+  const correctedRotation = wrapRadians(rotation - affineRotation);
+  const cosine = Math.cos(correctedRotation);
+  const sine = Math.sin(correctedRotation);
+  affine = [
+    cosine * affine[0] - sine * affine[1],
+    sine * affine[0] + cosine * affine[1],
+    cosine * affine[2] - sine * affine[3],
+    sine * affine[2] + cosine * affine[3],
+  ];
+  const correctedScale = Math.sqrt(Math.abs(affine[0] * affine[3] - affine[1] * affine[2]));
+  const scaleRatio = correctedScale > 1e-6 ? scale / correctedScale : 1;
+  affine = affine.map((value) => value * scaleRatio) as [number, number, number, number];
+
+  return { x, y, affine, rotation, scale, confidence: next.confidence };
+}
+
 /** Tracks all nine points with pyramidal Lucas–Kanade, then refines and fits a local perspective surface. */
 export function trackOpticalSurface(
   pyramid: SurfaceLumaPyramid,
@@ -2002,7 +2080,15 @@ export function trackOpticalSurface(
 ): OpticalSurfaceTrackerState {
   if (Math.abs(videoTime - previous.lastVideoTime) < 0.0001 || anchor.features.length !== 9) return previous;
   const points = previous.points.slice();
-  const matches: Array<{ x: number; y: number; point: { x: number; y: number }; confidence: number }> = [];
+  const candidates: Array<{
+    index: number;
+    x: number;
+    y: number;
+    point: { x: number; y: number };
+    dx: number;
+    dy: number;
+    confidence: number;
+  }> = [];
   for (let index = 0; index < anchor.features.length; index += 1) {
     const feature = anchor.features[index];
     const previousPoint = previous.points[index];
@@ -2014,23 +2100,41 @@ export function trackOpticalSurface(
       if (recovered.confidence > refined.confidence) refined = recovered;
     }
     if (refined.confidence < 0.32 || !Number.isFinite(refined.x) || !Number.isFinite(refined.y)) continue;
-    points[index] = { x: refined.x, y: refined.y };
-    matches.push({ x: feature.x, y: feature.y, point: points[index], confidence: refined.confidence });
+    candidates.push({
+      index,
+      x: feature.x,
+      y: feature.y,
+      point: { x: refined.x, y: refined.y },
+      dx: refined.x - previousPoint.x,
+      dy: refined.y - previousPoint.y,
+      confidence: refined.confidence,
+    });
+  }
+  const medianDx = median(candidates.map((candidate) => candidate.dx));
+  const medianDy = median(candidates.map((candidate) => candidate.dy));
+  const deviations = candidates.map((candidate) => Math.hypot(candidate.dx - medianDx, candidate.dy - medianDy));
+  const medianDeviation = median(deviations);
+  const deviationMad = median(deviations.map((deviation) => Math.abs(deviation - medianDeviation)));
+  const outlierLimit = Math.max(2.8, medianDeviation + Math.max(2.5, deviationMad * 3.5));
+  const matches: Array<{ x: number; y: number; point: { x: number; y: number }; confidence: number }> = [];
+  for (const candidate of candidates) {
+    const displacementDeviation = Math.hypot(candidate.dx - medianDx, candidate.dy - medianDy);
+    if (displacementDeviation > outlierLimit) continue;
+    points[candidate.index] = candidate.point;
+    matches.push({ x: candidate.x, y: candidate.y, point: candidate.point, confidence: candidate.confidence });
   }
   const fitted = fitOpticalSurfaceTransform(anchor, matches);
   if (!fitted) {
     return { ...previous, points, lastVideoTime: videoTime, misses: previous.misses + 1 };
   }
   const [a, b, c, d] = fitted.affine;
-  const determinant = a * d - b * c;
-  const target: VfxSurfaceTarget = {
+  const fittedTarget: Omit<VfxSurfaceTarget, 'rotation' | 'scale'> = {
     x: fitted.x,
     y: fitted.y,
-    rotation: Math.atan2(b - c, a + d),
-    scale: Math.sqrt(Math.abs(determinant)),
     confidence: fitted.confidence,
     affine: fitted.affine,
   };
+  const target = smoothOpticalSurfaceTarget(previous.target, fittedTarget, anchor);
   return { points, target, lastVideoTime: videoTime, misses: 0 };
 }
 
@@ -3679,10 +3783,10 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
 }
 
 function drawWeldedBodyBurst(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget: number): number {
-  if (elapsed < 0 || elapsed >= 0.2 || particleBudget <= 0) return 0;
+  if (elapsed < 0 || elapsed >= 0.15 || particleBudget <= 0) return 0;
   const burstX = mark.burstX ?? mark.x;
   const burstY = mark.burstY ?? mark.y;
-  const age = Math.max(0, Math.min(1, elapsed / 0.2));
+  const age = Math.max(0, Math.min(1, elapsed / 0.15));
   const fade = 1 - age;
   const mistCount = Math.min(12, particleBudget);
   const dropletCount = Math.min(18, particleBudget - mistCount);
@@ -3729,7 +3833,7 @@ function drawWeldedBodyBurst(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
 }
 
 function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 40): number {
-  if (elapsed < 0.2) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
+  if (elapsed < 0.15) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
   const seed = getMarkSeed(mark, 401);
   const stainWidth = 34 + rnd(seed + 1) * 12;
   const stainHeight = 23 + rnd(seed + 2) * 10;
@@ -3799,7 +3903,7 @@ function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
 }
 
 function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 24): number {
-  if (elapsed < 0.2) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
+  if (elapsed < 0.15) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
   const stainX = 28;
   const stainY = 19;
   const stainAlpha = 0.9;
@@ -3866,8 +3970,8 @@ function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: num
 }
 
 function drawArterialPumpJets(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, duration: number): void {
-  const jetWindow = Math.min(duration, 5.2);
-  if (elapsed < 0 || elapsed > jetWindow) return;
+  const jetWindow = Math.min(duration, 0.15);
+  if (elapsed < 0 || elapsed >= jetWindow) return;
   const pulsePeriod = 0.68;
   const currentPulse = Math.floor(elapsed / pulsePeriod);
   const gravity = 650;
@@ -4658,21 +4762,14 @@ export interface VfxFrame {
   muzzleRelightingEnabled?: boolean;
 }
 
-let realisticBlendCanvas: HTMLCanvasElement | null = null;
-interface SurfaceShaderScratch {
-  width: number;
-  height: number;
-  effectCanvas: HTMLCanvasElement;
-  highlightCanvas: HTMLCanvasElement;
-  effectContext: CanvasRenderingContext2D;
-  highlightContext: CanvasRenderingContext2D;
-  effectImage: ImageData;
-  highlightImage: ImageData;
-}
-const surfaceShaderScratchPool = new Map<string, SurfaceShaderScratch>();
-const SURFACE_SHADER_SCRATCH_LIMIT = 12;
 const staticDecalCache = new Map<string, HTMLCanvasElement>();
 const STATIC_DECAL_CACHE_LIMIT = 160;
+interface StaticSurfaceWoundBitmap {
+  signature: string;
+  canvas: OffscreenCanvas | HTMLCanvasElement;
+  extent: number;
+}
+const staticSurfaceWoundBitmaps = new Map<number, StaticSurfaceWoundBitmap>();
 
 interface PooledParticle {
   x: number;
@@ -4855,245 +4952,120 @@ function sampleSurfaceLighting(ctx: CanvasRenderingContext2D, x: number, y: numb
   }
 }
 
-function getSurfaceShaderScratch(width: number, height: number) {
-  const key = `${width}x${height}`;
-  let scratch = surfaceShaderScratchPool.get(key);
-  if (!scratch) {
-    const effectCanvas = document.createElement('canvas');
-    const highlightCanvas = document.createElement('canvas');
-    effectCanvas.width = highlightCanvas.width = width;
-    effectCanvas.height = highlightCanvas.height = height;
-    const effectContext = effectCanvas.getContext('2d', { willReadFrequently: true });
-    const highlightContext = highlightCanvas.getContext('2d', { willReadFrequently: true });
-    if (!effectContext || !highlightContext) return null;
-    scratch = {
-      width,
-      height,
-      effectCanvas,
-      highlightCanvas,
-      effectContext,
-      highlightContext,
-      effectImage: effectContext.createImageData(width, height),
-      highlightImage: highlightContext.createImageData(width, height),
-    };
-    surfaceShaderScratchPool.set(key, scratch);
-    while (surfaceShaderScratchPool.size > SURFACE_SHADER_SCRATCH_LIMIT) {
-      const oldestKey = surfaceShaderScratchPool.keys().next().value;
-      if (oldestKey === undefined) break;
-      surfaceShaderScratchPool.delete(oldestKey);
-    }
-  } else {
-    surfaceShaderScratchPool.delete(key);
-    surfaceShaderScratchPool.set(key, scratch);
-  }
-  scratch.effectImage.data.fill(0);
-  scratch.highlightImage.data.fill(0);
-  return scratch;
+function isCachedSurfaceWound(mark: VfxMark): boolean {
+  return mark.vfx === 'bulletHole'
+    || mark.vfx === 'squibHit'
+    || mark.vfx === 'arterialPump'
+    || mark.vfx === 'faceWound'
+    || mark.vfx === 'greenVeins'
+    || (mark.vfx === 'blood' && (!!mark.surfaceTrack || !!mark.bodyAnchor));
 }
 
-function makeSurfaceDisplacementImages(
-  base: ImageData,
-  decal: ImageData,
-  mark: VfxMark,
-  cropX: number,
-  cropY: number,
-): ReturnType<typeof getSurfaceShaderScratch> {
-  const width = base.width;
-  const height = base.height;
-  const scratch = getSurfaceShaderScratch(width, height);
-  if (!scratch) return null;
-  const basePixels = base.data;
-  const decalPixels = decal.data;
-  const effectPixels = scratch.effectImage.data;
-  const highlightPixels = scratch.highlightImage.data;
-  const sampleBaseLuma = (x: number, y: number): number => {
-    const px = Math.max(0, Math.min(width - 1, x));
-    const py = Math.max(0, Math.min(height - 1, y));
-    const offset = (py * width + px) * 4;
-    return ((basePixels[offset] ?? 0) * 77 + (basePixels[offset + 1] ?? 0) * 150 + (basePixels[offset + 2] ?? 0) * 29) / 256;
-  };
-  const sampleDecal = (x: number, y: number, channel: number): number => {
-    const px = Math.max(0, Math.min(width - 1, x));
-    const py = Math.max(0, Math.min(height - 1, y));
-    const x0 = Math.floor(px);
-    const y0 = Math.floor(py);
-    const x1 = Math.min(width - 1, x0 + 1);
-    const y1 = Math.min(height - 1, y0 + 1);
-    const dx = px - x0;
-    const dy = py - y0;
-    const top = (decalPixels[(y0 * width + x0) * 4 + channel] ?? 0) * (1 - dx)
-      + (decalPixels[(y0 * width + x1) * 4 + channel] ?? 0) * dx;
-    const bottom = (decalPixels[(y1 * width + x0) * 4 + channel] ?? 0) * (1 - dx)
-      + (decalPixels[(y1 * width + x1) * 4 + channel] ?? 0) * dx;
-    return top * (1 - dy) + bottom * dy;
-  };
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const offset = (y * width + x) * 4;
-      const alpha = (decalPixels[offset + 3] ?? 0) / 255;
-      if (alpha <= 0.002) continue;
-      const gx = (sampleBaseLuma(x + 1, y - 1) + 2 * sampleBaseLuma(x + 1, y) + sampleBaseLuma(x + 1, y + 1)
-        - sampleBaseLuma(x - 1, y - 1) - 2 * sampleBaseLuma(x - 1, y) - sampleBaseLuma(x - 1, y + 1)) / 8;
-      const gy = (sampleBaseLuma(x - 1, y + 1) + 2 * sampleBaseLuma(x, y + 1) + sampleBaseLuma(x + 1, y + 1)
-        - sampleBaseLuma(x - 1, y - 1) - 2 * sampleBaseLuma(x, y - 1) - sampleBaseLuma(x + 1, y - 1)) / 8;
-      const displacementX = Math.max(-2.8, Math.min(2.8, -gy * 0.026));
-      const displacementY = Math.max(-2.8, Math.min(2.8, gx * 0.026));
-      const sourceX = x - displacementX;
-      const sourceY = y - displacementY;
-      let seed = Math.imul((cropX + x + mark.id * 73) | 0, 374761393) + Math.imul((cropY + y) | 0, 668265263);
-      seed = Math.imul(seed ^ (seed >>> 13), 1274126177);
-      const noise = ((seed ^ (seed >>> 16)) >>> 0) / 4294967295 - 0.5;
-      const luminance = sampleBaseLuma(x, y) / 255;
-      const gradient = Math.min(1, Math.hypot(gx, gy) / 96);
-      const ambientOcclusion = 1 - gradient * 0.16;
-      const wrinkle = 0.93 + noise * 0.1;
-      const shadowTone = 0.68 + luminance * 0.32;
-      const red = sampleDecal(sourceX, sourceY, 0);
-      const green = sampleDecal(sourceX, sourceY, 1);
-      const blue = sampleDecal(sourceX, sourceY, 2);
-      const shapedAlpha = Math.max(0, Math.min(1, alpha * ambientOcclusion * wrinkle));
-      effectPixels[offset] = Math.max(0, Math.min(255, red * (0.76 + shadowTone * 0.24) + luminance * 8));
-      effectPixels[offset + 1] = Math.max(0, Math.min(255, green * (0.62 + shadowTone * 0.3) + luminance * 2));
-      effectPixels[offset + 2] = Math.max(0, Math.min(255, blue * (0.7 + shadowTone * 0.3) + luminance * 4));
-      effectPixels[offset + 3] = Math.round(shapedAlpha * 255);
-
-      const specular = Math.max(0, luminance - 0.64) * 0.34 + Math.max(0, -gx * 0.003 - gy * 0.002) * 0.16 + Math.max(0, noise - 0.38) * 0.16;
-      const highlightAlpha = Math.max(0, Math.min(0.22, shapedAlpha * specular));
-      highlightPixels[offset] = 255;
-      highlightPixels[offset + 1] = Math.min(255, Math.round(222 + luminance * 30));
-      highlightPixels[offset + 2] = Math.min(255, Math.round(218 + luminance * 34));
-      highlightPixels[offset + 3] = Math.round(highlightAlpha * 255);
-    }
-  }
-  scratch.effectContext.putImageData(scratch.effectImage, 0, 0);
-  scratch.highlightContext.putImageData(scratch.highlightImage, 0, 0);
-  return scratch;
+function getStaticSurfaceWoundExtent(mark: VfxMark): number {
+  if (mark.vfx === 'bulletHole') return 44;
+  if (mark.vfx === 'faceWound') return 56;
+  if (mark.vfx === 'greenVeins') return 132;
+  if (mark.vfx === 'blood') return 96;
+  return 72;
 }
 
-/** Composites blood, wounds, and bullet holes through the clicked frame's light and texture. */
-function drawRealisticSurfaceMark(
+function createSurfaceWoundCanvas(size: number): OffscreenCanvas | HTMLCanvasElement | null {
+  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(size, size);
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  return canvas;
+}
+
+/** Pre-renders a wound's deterministic geometry once; playback only transforms and blends this bitmap. */
+export function prepareStaticSurfaceWound(mark: VfxMark, width: number, height: number): void {
+  if (!isCachedSurfaceWound(mark)) return;
+  const resolution = Math.max(2, Math.min(3, Math.ceil(Math.max(width, height) / 1440)));
+  const extent = getStaticSurfaceWoundExtent(mark);
+  const signature = `${mark.vfx}:${mark.presetId ?? ''}:${width}x${height}:${resolution}`;
+  const cached = staticSurfaceWoundBitmaps.get(mark.id);
+  if (cached?.signature === signature) return;
+
+  const canvas = createSurfaceWoundCanvas(extent * 2 * resolution);
+  const context = canvas?.getContext('2d') as unknown as CanvasRenderingContext2D | null;
+  if (!canvas || !context) return;
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.setTransform(resolution, 0, 0, resolution, canvas.width / 2, canvas.height / 2);
+  const localMark: VfxMark = {
+    ...mark,
+    x: 0,
+    y: 0,
+    scale: 1,
+    rotation: 0,
+    flipX: false,
+    flipY: false,
+  };
+
+  switch (mark.vfx) {
+    case 'bulletHole':
+      drawBulletHole(context, localMark);
+      break;
+    case 'blood':
+      drawWeldedBodyBlood(context, localMark, 0.15, 0);
+      break;
+    case 'squibHit':
+    case 'arterialPump':
+      drawSquibHit(context, localMark, 0.15, 0);
+      break;
+    case 'faceWound': {
+      const faceWidth = Math.max(42, Math.min(width * 0.11, height * 0.22));
+      drawFaceWound(context, { x: 0, y: 0 }, faceWidth, mark.id);
+      break;
+    }
+    case 'greenVeins': {
+      const target: FaceVfxTarget = {
+        landmarks: createApproximateFaceLandmarks(localMark, width, height),
+        landmarkIndex: -1,
+      };
+      drawFaceVfx(context, localMark, 0, width, height, target);
+      break;
+    }
+  }
+  staticSurfaceWoundBitmaps.set(mark.id, { signature, canvas, extent });
+}
+
+/** Keeps cached wound bitmaps scoped to the marks in the current project. */
+export function retainStaticSurfaceWounds(marks: readonly VfxMark[]): void {
+  const activeIds = new Set(marks.filter(isCachedSurfaceWound).map((mark) => mark.id));
+  for (const id of staticSurfaceWoundBitmaps.keys()) {
+    if (!activeIds.has(id)) staticSurfaceWoundBitmaps.delete(id);
+  }
+}
+
+function drawCachedSurfaceWound(
   ctx: CanvasRenderingContext2D,
+  mark: VfxMark,
+  elapsed: number,
   width: number,
   height: number,
-  mark: VfxMark,
-  draw: (target: CanvasRenderingContext2D, lighting?: SurfaceLightingSample) => void,
-  elapsed = 0,
-): void {
-  if (typeof document === 'undefined') {
-    draw(ctx);
-    return;
-  }
-  const transform = ctx.getTransform();
-  const transformedCenter = new DOMPoint(mark.x, mark.y).matrixTransform(transform);
-  const lighting = sampleSurfaceLighting(ctx, transformedCenter.x, transformedCenter.y);
-  const impactBurst = mark.surfaceTrack && elapsed < 0.2
-    && (mark.vfx === 'blood' || mark.vfx === 'squibHit' || mark.vfx === 'arterialPump');
-  if (impactBurst) {
-    draw(ctx, lighting);
-    return;
-  }
-  if ((mark.vfx === 'bulletHole' && !mark.surfaceTrack)
-    || (mark.vfx === 'blood' && elapsed >= 1.9 && !mark.bodyAnchor && !mark.surfaceTrack)) {
-    drawStaticDecal(ctx, width, height, mark, (target) => draw(target, lighting), lighting);
-    return;
-  }
-  realisticBlendCanvas ??= document.createElement('canvas');
-  const layer = realisticBlendCanvas;
-  if (layer.width !== width || layer.height !== height) {
-    layer.width = width;
-    layer.height = height;
-  }
-  const layerCtx = layer.getContext('2d', { willReadFrequently: true });
-  if (!layerCtx) {
-    draw(ctx, lighting);
-    return;
+  realisticBlend: boolean,
+  particleBudget = 30,
+): number {
+  const hasInitialBurst = mark.vfx === 'blood' || mark.vfx === 'squibHit' || mark.vfx === 'arterialPump';
+  if (hasInitialBurst && elapsed < 0.15) {
+    return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
   }
 
-  layerCtx.setTransform(1, 0, 0, 1, 0, 0);
-  layerCtx.clearRect(0, 0, width, height);
-  layerCtx.setTransform(transform);
-
-  // A soft contact shadow gives the stain a small edge where it meets the surface.
-  layerCtx.save();
-  layerCtx.globalAlpha = 0.18;
-  layerCtx.fillStyle = 'rgba(10, 5, 7, 0.8)';
-  layerCtx.shadowColor = 'rgba(0, 0, 0, 0.5)';
-  layerCtx.shadowBlur = 7;
-  layerCtx.beginPath();
-  layerCtx.ellipse(mark.x, mark.y + 2, 15, 9, 0, 0, Math.PI * 2);
-  layerCtx.fill();
-  layerCtx.restore();
-
-  draw(layerCtx, lighting);
-
-  // Fine deterministic grain breaks up the clean vector edge without allocating particles.
-  layerCtx.save();
-  layerCtx.globalCompositeOperation = 'source-atop';
-  for (let grain = 0; grain < 28; grain += 1) {
-    const seed = mark.id * 37 + grain * 19 + 711;
-    const angle = rnd(seed) * Math.PI * 2;
-    const distance = 3 + rnd(seed + 2) * 22;
-    const radius = 0.25 + rnd(seed + 4) * 0.7;
-    layerCtx.fillStyle = grain % 2 === 0 ? 'rgba(255, 224, 218, 0.12)' : 'rgba(14, 5, 7, 0.14)';
-    layerCtx.beginPath();
-    layerCtx.arc(mark.x + Math.cos(angle) * distance, mark.y + Math.sin(angle) * distance, radius, 0, Math.PI * 2);
-    layerCtx.fill();
-  }
-  layerCtx.restore();
-
-  const transformScale = Math.max(Math.hypot(transform.a, transform.b), Math.hypot(transform.c, transform.d), 1);
-  const effectExtent = mark.surfaceTrack
-    ? mark.vfx === 'greenVeins' ? 112 : mark.vfx === 'bodyElectricity' ? 96 : mark.vfx === 'bulletHole' ? 38 : 78
-    : mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' ? 360 : mark.vfx === 'blood' ? 200 : 96;
-  const extent = effectExtent * transformScale;
-  const cropX = Math.max(0, Math.floor(transformedCenter.x - extent));
-  const cropY = Math.max(0, Math.floor(transformedCenter.y - extent));
-  const cropRight = Math.min(width, Math.ceil(transformedCenter.x + extent));
-  const cropBottom = Math.min(height, Math.ceil(transformedCenter.y + extent));
-  const cropWidth = Math.max(0, cropRight - cropX);
-  const cropHeight = Math.max(0, cropBottom - cropY);
-  if (!cropWidth || !cropHeight) return;
-
+  prepareStaticSurfaceWound(mark, width, height);
+  const wound = staticSurfaceWoundBitmaps.get(mark.id);
+  if (!wound) return 0;
   ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  let shader = null;
-  if (mark.surfaceTrack) {
-    try {
-      const basePixels = ctx.getImageData(cropX, cropY, cropWidth, cropHeight);
-      const decalPixels = layerCtx.getImageData(cropX, cropY, cropWidth, cropHeight);
-      shader = makeSurfaceDisplacementImages(basePixels, decalPixels, mark, cropX, cropY);
-    } catch {
-      shader = null;
-    }
-  }
-  const blendedCanvas = shader?.effectCanvas ?? layer;
-  const blendedX = shader ? 0 : cropX;
-  const blendedY = shader ? 0 : cropY;
-  const blendedWidth = shader ? cropWidth : cropWidth;
-  const blendedHeight = shader ? cropHeight : cropHeight;
-  ctx.globalCompositeOperation = 'multiply';
-  ctx.globalAlpha = lighting ? 0.64 + (1 - lighting.luminance) * 0.2 : 0.78;
-  ctx.drawImage(blendedCanvas, blendedX, blendedY, blendedWidth, blendedHeight, cropX, cropY, cropWidth, cropHeight);
-  ctx.globalCompositeOperation = 'overlay';
-  ctx.globalAlpha = lighting ? 0.1 + lighting.highlight * 0.34 : 0.16;
-  ctx.drawImage(blendedCanvas, blendedX, blendedY, blendedWidth, blendedHeight, cropX, cropY, cropWidth, cropHeight);
-  if (shader) {
-    ctx.globalCompositeOperation = 'screen';
-    ctx.globalAlpha = 0.92;
-    ctx.drawImage(shader.highlightCanvas, 0, 0, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
-  }
-  if (lighting && lighting.highlight > 0.08) {
-    ctx.globalCompositeOperation = 'screen';
-    ctx.globalAlpha = Math.min(0.16, lighting.highlight * 0.2);
-    ctx.drawImage(layer, cropX, cropY, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
-    ctx.globalAlpha = Math.min(0.11, 0.025 + lighting.highlight * 0.14);
-    ctx.fillStyle = `rgb(${Math.round(lighting.red)}, ${Math.round(lighting.green)}, ${Math.round(lighting.blue)})`;
-    ctx.beginPath();
-    const sheenRadius = mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' ? 16 : 11;
-    ctx.ellipse(transformedCenter.x + lighting.highlightX, transformedCenter.y + lighting.highlightY, sheenRadius, Math.max(1.2, sheenRadius * 0.23), -0.2, 0, Math.PI * 2);
-    ctx.fill();
+  ctx.globalCompositeOperation = realisticBlend ? 'multiply' : 'source-over';
+  ctx.globalAlpha = realisticBlend ? 0.78 : 1;
+  ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+  if (realisticBlend) {
+    ctx.globalCompositeOperation = 'overlay';
+    ctx.globalAlpha = 0.14;
+    ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
   }
   ctx.restore();
+  return 0;
 }
 
 let cinemaSourceCanvas: HTMLCanvasElement | null = null;
@@ -5311,8 +5283,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         }
         break;
       case 'bulletHole':
-        if (realisticBlend) drawRealisticSurfaceMark(ctx, width, height, m, (target, lighting) => drawBulletHole(target, m, lighting));
-        else drawBulletHole(ctx, m);
+        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0);
         break;
       case 'teleport':
         if (e <= 1) drawTeleport(ctx, m.x, m.y, e, width, height);
@@ -5334,30 +5305,21 @@ export function drawVfxMarks(frame: VfxFrame): void {
         drawTelekinesis(ctx, m, e);
         break;
       case 'blood': {
-        const drawBlood = (target: CanvasRenderingContext2D) => (m.surfaceTrack || m.bodyAnchor)
-          ? drawWeldedBodyBlood(target, m, e, bloodParticleBudget)
-          : drawCinematicBlood(target, m, e, bloodParticleBudget);
-        if (realisticBlend) {
-          let spawned = 0;
-          drawRealisticSurfaceMark(ctx, width, height, m, (target) => {
-            spawned = drawBlood(target);
-          }, e);
-          bloodParticleBudget -= spawned;
+        if (m.surfaceTrack || m.bodyAnchor) {
+          bloodParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, bloodParticleBudget);
+        } else if (realisticBlend && e >= 1.9) {
+          const transformedCenter = new DOMPoint(m.x, m.y).matrixTransform(ctx.getTransform());
+          const lighting = sampleSurfaceLighting(ctx, transformedCenter.x, transformedCenter.y);
+          drawStaticDecal(ctx, width, height, m, (target) => {
+            drawCinematicBlood(target, m, e, 8);
+          }, lighting);
         } else {
-          bloodParticleBudget -= drawBlood(ctx);
+          bloodParticleBudget -= drawCinematicBlood(ctx, m, e, bloodParticleBudget);
         }
         break;
       }
       case 'arterialPump': {
-        let spawned = 0;
-        if (realisticBlend) {
-          drawRealisticSurfaceMark(ctx, width, height, m, (target) => {
-            spawned = drawSquibHit(target, m, e, Math.min(24, squibParticleBudget));
-          }, e);
-        } else {
-          spawned = drawSquibHit(ctx, m, e, Math.min(24, squibParticleBudget));
-        }
-        squibParticleBudget -= spawned;
+        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget));
         const screenOrigin = new DOMPoint(m.x, m.y).matrixTransform(ctx.getTransform());
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -5377,29 +5339,23 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'objectRemoval':
         break;
       case 'squibHit':
-        if (realisticBlend) {
-          drawRealisticSurfaceMark(ctx, width, height, m, (target) => {
-            squibParticleBudget -= drawSquibHit(target, m, e, Math.min(24, squibParticleBudget));
-          }, e);
-        } else {
-          squibParticleBudget -= drawSquibHit(ctx, m, e, Math.min(24, squibParticleBudget));
-        }
+        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget));
         break;
       case 'zombieEyes':
-      case 'greenVeins':
-      case 'faceWound': {
+      {
         const target = (!surfaceTarget ? faceTargets?.get(m.id) : undefined) ?? {
           landmarks: createApproximateFaceLandmarks(m, width, height),
-          landmarkIndex: m.vfx === 'faceWound' && surfaceTarget ? -1 : m.faceAnchor?.landmarkIndex ?? 205,
+          landmarkIndex: m.faceAnchor?.landmarkIndex ?? 205,
         };
         ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
-        if ((m.vfx === 'faceWound' || m.vfx === 'greenVeins') && realisticBlend) {
-          drawRealisticSurfaceMark(ctx, width, height, m, (surfaceCtx) => drawFaceVfx(surfaceCtx, m, e, width, height, target));
-        } else {
-          drawFaceVfx(ctx, m, e, width, height, target);
-        }
+        drawFaceVfx(ctx, m, e, width, height, target);
         break;
       }
+      case 'greenVeins':
+      case 'faceWound':
+        ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
+        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0);
+        break;
       case 'energyBlade':
         if (e <= 2.8) drawEnergyBlade(ctx, m, e);
         break;
