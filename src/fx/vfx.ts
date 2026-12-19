@@ -58,8 +58,6 @@ VFX_EFFECTS.push(
 
 VFX_EFFECTS.push({ id: 'title', label: 'Títulos y Texto', hint: 'Títulos animados, subtítulos y créditos editables', duration: 4.5 });
 
-const MOTION_TRACKABLE_VFX: VfxId[] = ['squibHit', 'objectRemoval'];
-
 VFX_EFFECTS.push(
   { id: 'energyBlade', label: 'Sable de Luz / Energy Blade', hint: 'Núcleo brillante, estela de movimiento y zumbido de energía', duration: 2.8 },
   { id: 'lightning', label: 'Rayos / Relámpagos', hint: 'Arcos eléctricos ramificados con crujido de trueno', duration: 0.95 },
@@ -78,6 +76,10 @@ VFX_EFFECTS.push(
   { id: 'forcePush', label: 'Force Push Wave', hint: 'Expanding pressure rings and radial dust', duration: 1.2 },
   { id: 'muzzleSmoke', label: 'Muzzle Smoke Trail', hint: 'Fine smoke drifting from the barrel', duration: 2.2 },
 );
+
+const MOTION_TRACKABLE_VFX: VfxId[] = VFX_EFFECTS
+  .map((effect) => effect.id)
+  .filter((id) => id !== 'zombieEyes' && id !== 'greenVeins' && id !== 'faceWound' && id !== 'title' && id !== 'cameraShake');
 
 export function isMotionTrackableVfx(id: VfxId | null): boolean {
   return id !== null && MOTION_TRACKABLE_VFX.includes(id);
@@ -321,6 +323,8 @@ export interface VfxMark {
   burstY?: number;
   /** Track this mark's anchor against the moving video image. */
   motionTrack?: boolean;
+  /** Blend this effect into the clicked surface using the surrounding frame's light and texture. */
+  realisticBlend?: boolean;
   /** Datos del objeto recortado para el efecto de telequinesis. */
   telekinesis?: VfxTelekinesis;
   /** Face mesh identity and nearest clicked landmark, in normalized coordinates. */
@@ -949,7 +953,7 @@ export function sampleChromaColor(frame: ImageData, x: number, y: number): strin
   return `#${toHex(frame.data[index])}${toHex(frame.data[index + 1])}${toHex(frame.data[index + 2])}`;
 }
 
-const MOTION_PATCH_SIZE = 24;
+const MOTION_PATCH_SIZE = 32;
 const MOTION_PATCH_HALF = MOTION_PATCH_SIZE / 2;
 
 /** Converts one video frame to luma for inexpensive SAD block matching. */
@@ -988,7 +992,7 @@ export function findMotionMatch(
   template: Uint8Array,
   x: number,
   y: number,
-  searchRadius = 45,
+  searchRadius = 64,
 ): MotionMatch | null {
   if (template.length !== MOTION_PATCH_SIZE * MOTION_PATCH_SIZE || width < MOTION_PATCH_SIZE || height < MOTION_PATCH_SIZE) {
     return null;
@@ -1070,7 +1074,7 @@ export function findScaleMotionMatch(
   x: number,
   y: number,
   previousScale = 1,
-  searchRadius = 45,
+  searchRadius = 64,
 ): ScaleMotionMatch | null {
   if (template.length !== MOTION_PATCH_SIZE * MOTION_PATCH_SIZE || width < MOTION_PATCH_SIZE || height < MOTION_PATCH_SIZE) {
     return null;
@@ -1090,7 +1094,7 @@ export function findScaleMotionMatch(
   const maxX = Math.min(width - 1, originX + searchRadius);
   const minY = Math.max(0, originY - searchRadius);
   const maxY = Math.min(height - 1, originY + searchRadius);
-  const baseScales = [0.74, 0.84, 0.93, 1, 1.08, 1.2, 1.36, 1.55];
+  const baseScales = [0.78, 0.9, 1, 1.12, 1.28, 1.46];
   const scales = [...new Set(baseScales.map((scale) => Math.max(0.55, Math.min(2, scale * previousScale))))];
   let bestX = originX;
   let bestY = originY;
@@ -1118,7 +1122,8 @@ export function findScaleMotionMatch(
 
   const consider = (candidateX: number, candidateY: number, scale: number, stride: number) => {
     const sad = scoreAt(candidateX, candidateY, scale, stride);
-    const continuityPenalty = Math.abs(scale - previousScale) * 3.5;
+    const displacement = Math.hypot(candidateX - originX, candidateY - originY);
+    const continuityPenalty = Math.abs(scale - previousScale) * 3.5 + displacement * 0.12;
     const score = sad + continuityPenalty;
     if (score < bestScore) {
       bestScore = score;
@@ -1129,9 +1134,9 @@ export function findScaleMotionMatch(
     }
   };
 
-  for (let candidateY = minY; candidateY <= maxY; candidateY += 3) {
-    for (let candidateX = minX; candidateX <= maxX; candidateX += 3) {
-      for (const scale of scales) consider(candidateX, candidateY, scale, 2);
+  for (let candidateY = minY; candidateY <= maxY; candidateY += 4) {
+    for (let candidateX = minX; candidateX <= maxX; candidateX += 4) {
+      for (const scale of scales) consider(candidateX, candidateY, scale, 3);
     }
   }
 
@@ -3211,6 +3216,89 @@ export interface VfxFrame {
   selectedMarkId?: number | null;
   showSelection?: boolean;
   selectionTransform?: DOMMatrix;
+  automaticEffectIntegration?: boolean;
+}
+
+let realisticBlendCanvas: HTMLCanvasElement | null = null;
+
+/** Composites blood, wounds, and bullet holes through the clicked frame's light and texture. */
+function drawRealisticSurfaceMark(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  mark: VfxMark,
+  draw: (target: CanvasRenderingContext2D) => void,
+): void {
+  if (typeof document === 'undefined') {
+    draw(ctx);
+    return;
+  }
+  realisticBlendCanvas ??= document.createElement('canvas');
+  const layer = realisticBlendCanvas;
+  if (layer.width !== width || layer.height !== height) {
+    layer.width = width;
+    layer.height = height;
+  }
+  const layerCtx = layer.getContext('2d');
+  if (!layerCtx) {
+    draw(ctx);
+    return;
+  }
+
+  const transform = ctx.getTransform();
+  layerCtx.setTransform(1, 0, 0, 1, 0, 0);
+  layerCtx.clearRect(0, 0, width, height);
+  layerCtx.setTransform(transform);
+
+  // A soft contact shadow gives the stain a small edge where it meets the surface.
+  layerCtx.save();
+  layerCtx.globalAlpha = 0.18;
+  layerCtx.fillStyle = 'rgba(10, 5, 7, 0.8)';
+  layerCtx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+  layerCtx.shadowBlur = mark.vfx === 'bulletHole' ? 9 : 7;
+  layerCtx.beginPath();
+  layerCtx.ellipse(mark.x, mark.y + 2, mark.vfx === 'bulletHole' ? 10 : 15, mark.vfx === 'bulletHole' ? 6 : 9, 0, 0, Math.PI * 2);
+  layerCtx.fill();
+  layerCtx.restore();
+
+  draw(layerCtx);
+
+  // Fine deterministic grain breaks up the clean vector edge without allocating particles.
+  layerCtx.save();
+  layerCtx.globalCompositeOperation = 'source-atop';
+  for (let grain = 0; grain < 28; grain += 1) {
+    const seed = mark.id * 37 + grain * 19 + 711;
+    const angle = rnd(seed) * Math.PI * 2;
+    const distance = 3 + rnd(seed + 2) * (mark.vfx === 'bulletHole' ? 12 : 22);
+    const radius = 0.25 + rnd(seed + 4) * 0.7;
+    layerCtx.fillStyle = grain % 2 === 0 ? 'rgba(255, 224, 218, 0.12)' : 'rgba(14, 5, 7, 0.14)';
+    layerCtx.beginPath();
+    layerCtx.arc(mark.x + Math.cos(angle) * distance, mark.y + Math.sin(angle) * distance, radius, 0, Math.PI * 2);
+    layerCtx.fill();
+  }
+  layerCtx.restore();
+
+  const transformedCenter = new DOMPoint(mark.x, mark.y).matrixTransform(transform);
+  const transformScale = Math.max(Math.hypot(transform.a, transform.b), Math.hypot(transform.c, transform.d), 1);
+  const effectExtent = mark.vfx === 'squibHit' ? 360 : mark.vfx === 'blood' ? 200 : mark.vfx === 'bulletHole' ? 52 : 96;
+  const extent = effectExtent * transformScale;
+  const cropX = Math.max(0, Math.floor(transformedCenter.x - extent));
+  const cropY = Math.max(0, Math.floor(transformedCenter.y - extent));
+  const cropRight = Math.min(width, Math.ceil(transformedCenter.x + extent));
+  const cropBottom = Math.min(height, Math.ceil(transformedCenter.y + extent));
+  const cropWidth = Math.max(0, cropRight - cropX);
+  const cropHeight = Math.max(0, cropBottom - cropY);
+  if (!cropWidth || !cropHeight) return;
+
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.globalAlpha = 0.78;
+  ctx.drawImage(layer, cropX, cropY, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
+  ctx.globalCompositeOperation = 'overlay';
+  ctx.globalAlpha = 0.16;
+  ctx.drawImage(layer, cropX, cropY, cropWidth, cropHeight, cropX, cropY, cropWidth, cropHeight);
+  ctx.restore();
 }
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
@@ -3238,6 +3326,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
     ctx.translate(m.x, m.y);
     ctx.scale(getVfxScale(m), getVfxScale(m));
     ctx.translate(-m.x, -m.y);
+    const realisticBlend = m.realisticBlend ?? frame.automaticEffectIntegration ?? true;
     switch (m.vfx) {
       case 'muzzle':
         if (e <= 2.4) {
@@ -3248,7 +3337,8 @@ export function drawVfxMarks(frame: VfxFrame): void {
         }
         break;
       case 'bulletHole':
-        drawBulletHole(ctx, m);
+        if (realisticBlend) drawRealisticSurfaceMark(ctx, width, height, m, (target) => drawBulletHole(target, m));
+        else drawBulletHole(ctx, m);
         break;
       case 'teleport':
         if (e <= 1) drawTeleport(ctx, m.x, m.y, e, width, height);
@@ -3270,12 +3360,24 @@ export function drawVfxMarks(frame: VfxFrame): void {
         drawTelekinesis(ctx, m, e);
         break;
       case 'blood':
-        bloodParticleBudget -= drawCinematicBlood(ctx, m, e, bloodParticleBudget);
+        if (realisticBlend) {
+          drawRealisticSurfaceMark(ctx, width, height, m, (target) => {
+            bloodParticleBudget -= drawCinematicBlood(target, m, e, bloodParticleBudget);
+          });
+        } else {
+          bloodParticleBudget -= drawCinematicBlood(ctx, m, e, bloodParticleBudget);
+        }
         break;
       case 'objectRemoval':
         break;
       case 'squibHit':
-        squibParticleBudget -= drawSquibHit(ctx, m, e, Math.min(24, squibParticleBudget));
+        if (realisticBlend) {
+          drawRealisticSurfaceMark(ctx, width, height, m, (target) => {
+            squibParticleBudget -= drawSquibHit(target, m, e, Math.min(24, squibParticleBudget));
+          });
+        } else {
+          squibParticleBudget -= drawSquibHit(ctx, m, e, Math.min(24, squibParticleBudget));
+        }
         break;
       case 'zombieEyes':
       case 'greenVeins':
@@ -3285,7 +3387,11 @@ export function drawVfxMarks(frame: VfxFrame): void {
           landmarkIndex: m.faceAnchor?.landmarkIndex ?? 205,
         };
         ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
-        drawFaceVfx(ctx, m, e, width, height, target);
+        if (m.vfx === 'faceWound' && realisticBlend) {
+          drawRealisticSurfaceMark(ctx, width, height, m, (surfaceCtx) => drawFaceVfx(surfaceCtx, m, e, width, height, target));
+        } else {
+          drawFaceVfx(ctx, m, e, width, height, target);
+        }
         break;
       }
       case 'energyBlade':

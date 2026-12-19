@@ -1,4 +1,4 @@
-import { Clapperboard, Upload, Download, Loader2, Save, FolderOpen, Crop, Settings, RefreshCw } from 'lucide-react';
+import { Clapperboard, Upload, Download, Loader2, Save, FolderOpen, Crop, Settings, RefreshCw, Undo2, Redo2 } from 'lucide-react';
 
 interface HeaderProps {
   onUploadClick: () => void;
@@ -14,6 +14,10 @@ interface HeaderProps {
   isExporting: boolean;
   updateReady: boolean;
   onRestartAndUpdate: () => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
 }
 
 export default function Header({
@@ -30,9 +34,38 @@ export default function Header({
   isExporting,
   updateReady,
   onRestartAndUpdate,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
 }: HeaderProps) {
   return (
     <header className="flex items-center justify-between gap-4 border-b border-night-700 bg-night-900/80 px-4 py-3 backdrop-blur-md md:px-6">
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onUndo}
+          disabled={!canUndo}
+          title={language === 'es' ? 'Deshacer (Ctrl+Z)' : 'Undo (Ctrl+Z)'}
+          aria-label={language === 'es' ? 'Deshacer' : 'Undo'}
+          className="flex items-center gap-2 rounded-lg border border-neon-violet/40 bg-neon-violet/15 px-3 py-2 text-sm font-semibold text-violet-100 transition hover:border-neon-violet hover:bg-neon-violet/25 disabled:cursor-not-allowed disabled:opacity-35"
+        >
+          <Undo2 className="h-4 w-4" />
+          <span>{language === 'es' ? 'Deshacer' : 'Undo'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={onRedo}
+          disabled={!canRedo}
+          title={language === 'es' ? 'Rehacer (Ctrl+Y)' : 'Redo (Ctrl+Y)'}
+          aria-label={language === 'es' ? 'Rehacer' : 'Redo'}
+          className="flex items-center gap-2 rounded-lg border border-neon-cyan/40 bg-neon-cyan/10 px-3 py-2 text-sm font-semibold text-cyan-100 transition hover:border-neon-cyan hover:bg-neon-cyan/20 disabled:cursor-not-allowed disabled:opacity-35"
+        >
+          <Redo2 className="h-4 w-4" />
+          <span>{language === 'es' ? 'Rehacer' : 'Redo'}</span>
+        </button>
+      </div>
+
       <div className="flex items-center gap-3">
         <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-neon-purple to-neon-blue shadow-neon-sm">
           <Clapperboard className="h-5 w-5 text-white" />

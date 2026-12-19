@@ -18,7 +18,6 @@ import {
   drawVfxMarks,
   findScaleMotionMatch,
   findTrackedFace,
-  findMotionMatch,
   getVfxBounds,
   getVfxScale,
   getVfxCamera,
@@ -175,6 +174,10 @@ interface MotionTrackerState {
   y: number;
   lastVideoTime: number;
   scale?: number;
+  velocityX?: number;
+  velocityY?: number;
+  misses?: number;
+  confidence?: number;
 }
 
 interface DraggingMark {
@@ -197,7 +200,7 @@ interface ObjectRemovalDraft {
 }
 
 function usesMotionTracking(mark: VfxMark): boolean {
-  return mark.vfx === 'squibHit' || (mark.vfx === 'objectRemoval' && mark.motionTrack === true);
+  return isMotionTrackableVfx(mark.vfx) && (mark.motionTrack ?? mark.vfx === 'squibHit');
 }
 
 function mapVideoPointToRender(x: number, y: number, transform: DOMMatrix): { x: number; y: number } {
@@ -834,6 +837,7 @@ export default function App() {
   }>({ past: [], future: [], current: null, restoring: false });
 
   const [hasVideo, setHasVideo] = useState(false);
+  const [editHistoryAvailability, setEditHistoryAvailability] = useState({ canUndo: false, canRedo: false });
   const [updateReady, setUpdateReady] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<AutoFxUpdateStatus>({ state: 'idle', progress: 0 });
   const [updateModalDismissed, setUpdateModalDismissed] = useState(false);
@@ -884,6 +888,7 @@ export default function App() {
   });
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeVfx, setActiveVfx] = useState<VfxId | null>(null);
+  const [automaticEffectIntegration, setAutomaticEffectIntegration] = useState(true);
   const [titlePlacementArmed, setTitlePlacementArmed] = useState(false);
   const [objectRemovalMode, setObjectRemovalMode] = useState<'brush' | 'rectangle'>('brush');
   const [objectRemovalBrushSize, setObjectRemovalBrushSize] = useState(34);
@@ -949,23 +954,35 @@ export default function App() {
     faceTrackers: new Map(Array.from(faceTrackersRef.current, ([id, tracker]) => [id, { ...tracker }])),
   }), [audioTrack, segments, vfxMarks]);
 
+  const refreshEditHistoryAvailability = useCallback(() => {
+    const history = editHistoryRef.current;
+    const canUndo = history.past.length > 0;
+    const canRedo = history.future.length > 0;
+    setEditHistoryAvailability((previous) => previous.canUndo === canUndo && previous.canRedo === canRedo
+      ? previous
+      : { canUndo, canRedo });
+  }, []);
+
   useEffect(() => {
     const history = editHistoryRef.current;
     const next = createEditSnapshot();
     if (history.restoring) {
       history.current = next;
       history.restoring = false;
+      refreshEditHistoryAvailability();
       return;
     }
     if (!history.current) {
       history.current = next;
+      refreshEditHistoryAvailability();
       return;
     }
     history.past.push(history.current);
     if (history.past.length > 100) history.past.shift();
     history.current = next;
     history.future = [];
-  }, [createEditSnapshot]);
+    refreshEditHistoryAvailability();
+  }, [createEditSnapshot, refreshEditHistoryAvailability]);
 
   useEffect(() => {
     const stage = previewStageRef.current;
@@ -1071,6 +1088,8 @@ export default function App() {
   pendingTelekinesisRef.current = pendingTelekinesis;
   const motionTrackEnabledRef = useRef(motionTrackEnabled);
   motionTrackEnabledRef.current = motionTrackEnabled;
+  const automaticEffectIntegrationRef = useRef(automaticEffectIntegration);
+  automaticEffectIntegrationRef.current = automaticEffectIntegration;
   const chromaEnabledRef = useRef(chromaEnabled);
   chromaEnabledRef.current = chromaEnabled;
   const chromaEyedropperActiveRef = useRef(chromaEyedropperActive);
@@ -1088,6 +1107,11 @@ export default function App() {
   const latestPreKeyFrameRef = useRef<{ image: ImageData; time: number } | null>(null);
   const selectedVfxMarkIdRef = useRef(selectedVfxMarkId);
   selectedVfxMarkIdRef.current = selectedVfxMarkId;
+  useEffect(() => {
+    if (selectedVfxMarkId === null) return;
+    const selected = marksRef.current.find((mark) => mark.id === selectedVfxMarkId);
+    if (selected) setAutomaticEffectIntegration(selected.realisticBlend ?? true);
+  }, [selectedVfxMarkId, vfxMarks]);
   const isExportingRef = useRef(isExporting);
   isExportingRef.current = isExporting;
   const latestTrackingFrameRef = useRef<{ image: ImageData; time: number } | null>(null);
@@ -1412,6 +1436,10 @@ export default function App() {
             tracker.x = origin.x;
             tracker.y = origin.y;
             tracker.scale = 1;
+            tracker.velocityX = 0;
+            tracker.velocityY = 0;
+            tracker.misses = 0;
+            tracker.confidence = 1;
             trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
           }
         }
@@ -1438,7 +1466,7 @@ export default function App() {
 
       const frameMarks = marksRef.current.map((mark) => {
         const position = usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined;
-        const trackingScale = mark.vfx === 'squibHit' ? motionTrackersRef.current.get(mark.id)?.scale ?? 1 : 1;
+        const trackingScale = usesMotionTracking(mark) ? motionTrackersRef.current.get(mark.id)?.scale ?? 1 : 1;
         if (!position && trackingScale === 1) return mark;
         const x = position?.x ?? mark.x;
         const y = position?.y ?? mark.y;
@@ -1448,7 +1476,7 @@ export default function App() {
           ...mark,
           x,
           y,
-          ...(mark.vfx === 'squibHit' ? { scale: Math.max(0.2, Math.min(4, (mark.scale ?? 1) * trackingScale)) } : {}),
+          ...(usesMotionTracking(mark) ? { scale: Math.max(0.2, Math.min(4, (mark.scale ?? 1) * trackingScale)) } : {}),
           ...(mark.telekinesis
             ? {
                 telekinesis: {
@@ -1531,7 +1559,7 @@ export default function App() {
       }
 
       const shouldTrack = marksRef.current.some(
-        (mark) => usesMotionTracking(mark) && motionTrackersRef.current.has(mark.id),
+        (mark) => usesMotionTracking(mark) && time >= mark.time,
       );
       let trackingFrame = latestTrackingFrameRef.current;
       if (shouldTrack && (!trackingFrame || trackingFrame.time !== time)) {
@@ -1541,12 +1569,37 @@ export default function App() {
         trackingFrame = { image, time };
         latestTrackingFrameRef.current = trackingFrame;
 
+        for (const mark of marksRef.current) {
+          if (!usesMotionTracking(mark) || motionTrackersRef.current.has(mark.id) || time < mark.time) continue;
+          const point = mark.vfx === 'objectRemoval'
+            ? mapVideoPointToRender(mark.x, mark.y, renderTransform)
+            : { x: mark.x, y: mark.y };
+          const template = captureMotionTemplate(image, point.x, point.y);
+          if (!template) continue;
+          motionTrackersRef.current.set(mark.id, {
+            template,
+            x: point.x,
+            y: point.y,
+            lastVideoTime: time,
+            scale: 1,
+            velocityX: 0,
+            velocityY: 0,
+            misses: 0,
+            confidence: 1,
+          });
+          trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
+        }
+
         if (recalibrateTrackersRef.current) {
           for (const mark of marksRef.current) {
             const tracker = motionTrackersRef.current.get(mark.id);
             if (!usesMotionTracking(mark) || !tracker || time < mark.time) continue;
             tracker.template = captureMotionTemplate(image, tracker.x, tracker.y) ?? tracker.template;
             tracker.scale = 1;
+            tracker.velocityX = 0;
+            tracker.velocityY = 0;
+            tracker.misses = 0;
+            tracker.confidence = 1;
           }
           recalibrateTrackersRef.current = false;
         }
@@ -1564,26 +1617,51 @@ export default function App() {
               tracker.x = origin.x;
               tracker.y = origin.y;
               tracker.scale = 1;
+              tracker.velocityX = 0;
+              tracker.velocityY = 0;
+              tracker.misses = 0;
+              tracker.confidence = 1;
               tracker.lastVideoTime = time;
               trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
               continue;
             }
             if (Math.abs(time - tracker.lastVideoTime) <= 0.0001) continue;
 
-            const isSquib = mark.vfx === 'squibHit';
-            const match = isSquib
-              ? findScaleMotionMatch(luma, w, h, tracker.template, tracker.x, tracker.y, tracker.scale ?? 1, 45)
-              : findMotionMatch(luma, w, h, tracker.template, tracker.x, tracker.y, 45);
-            if (match && match.sad <= (isSquib ? 66 : 58)) {
+            const deltaFrames = Math.max(1, Math.min(6, Math.round(Math.abs(time - tracker.lastVideoTime) * 30)));
+            const previousMisses = tracker.misses ?? 0;
+            const predictedX = tracker.x + (tracker.velocityX ?? 0) * deltaFrames;
+            const predictedY = tracker.y + (tracker.velocityY ?? 0) * deltaFrames;
+            let match = findScaleMotionMatch(luma, w, h, tracker.template, predictedX, predictedY, tracker.scale ?? 1, 64);
+            if ((!match || match.sad > 64) && previousMisses > 0) {
+              // Confidence recovery searches again around the last known surface point.
+              match = findScaleMotionMatch(luma, w, h, tracker.template, tracker.x, tracker.y, tracker.scale ?? 1, 64);
+            }
+            const confidenceThreshold = previousMisses >= 2 ? 74 : 66;
+            if (match && match.sad <= confidenceThreshold) {
+              const previousX = tracker.x;
+              const previousY = tracker.y;
               tracker.x = match.x;
               tracker.y = match.y;
-              if (mark.vfx === 'squibHit' && 'scale' in match && typeof match.scale === 'number') {
-                tracker.scale = Math.max(0.55, Math.min(2, (tracker.scale ?? 1) * 0.62 + match.scale * 0.38));
+              tracker.velocityX = (tracker.velocityX ?? 0) * 0.42 + ((match.x - previousX) / Math.max(1, deltaFrames)) * 0.58;
+              tracker.velocityY = (tracker.velocityY ?? 0) * 0.42 + ((match.y - previousY) / Math.max(1, deltaFrames)) * 0.58;
+              tracker.scale = Math.max(0.55, Math.min(2, (tracker.scale ?? 1) * 0.62 + match.scale * 0.38));
+              tracker.misses = 0;
+              tracker.confidence = Math.max(0, Math.min(1, (tracker.confidence ?? 0.5) * 0.35 + (1 - match.sad / 100) * 0.65));
+              if (match.sad < 38) {
+                const refreshed = captureMotionTemplate(image, match.x, match.y);
+                if (refreshed) {
+                  for (let pixel = 0; pixel < tracker.template.length; pixel += 1) {
+                    tracker.template[pixel] = Math.round(tracker.template[pixel] * 0.82 + refreshed[pixel] * 0.18);
+                  }
+                }
               }
               const position = mark.vfx === 'objectRemoval'
                 ? mapRenderPointToVideo(match.x, match.y, renderTransform)
                 : { x: match.x, y: match.y };
               trackedPositionsRef.current.set(mark.id, position);
+            } else {
+              tracker.misses = previousMisses + 1;
+              tracker.confidence = Math.max(0, (tracker.confidence ?? 0.5) * 0.72);
             }
             tracker.lastVideoTime = time;
           }
@@ -1662,6 +1740,7 @@ export default function App() {
         selectedMarkId: selectedVfxMarkIdRef.current,
         showSelection: !isExportingRef.current,
         selectionTransform: renderTransform,
+        automaticEffectIntegration: automaticEffectIntegrationRef.current,
       });
       const exportState = exportStateRef.current;
       if (exportState) drawExportFrame(canvas, exportState.canvas);
@@ -1837,6 +1916,8 @@ export default function App() {
     reverseSeekingRef.current = false;
     playbackDirectionRef.current = 1;
     editHistoryRef.current = { past: [], future: [], current: null, restoring: false };
+    setEditHistoryAvailability({ canUndo: false, canRedo: false });
+    setAutomaticEffectIntegration(true);
     addMediaFiles([file]);
     setExportError(null);
     setAutoEditMessage('');
@@ -2007,6 +2088,7 @@ export default function App() {
     const previous = history.past.pop();
     if (!previous) return;
     restoreEditSnapshot(previous);
+    refreshEditHistoryAvailability();
   };
 
   const redoEdit = () => {
@@ -2015,6 +2097,7 @@ export default function App() {
     if (!next) return;
     if (history.current) history.past.push(history.current);
     restoreEditSnapshot(next);
+    refreshEditHistoryAvailability();
   };
 
   const moveAudioClip = (id: number, requestedStart: number) => {
@@ -2346,8 +2429,8 @@ export default function App() {
           y: Math.max(0, Math.min(currentCanvas.height, y)),
           time,
           ...(vfx === 'muzzle' ? { weapon: activeWeapon, firingAngle: activeFiringAngle } : {}),
-          ...(vfx === 'squibHit' ? { motionTrack: true } : {}),
-          ...(vfx === 'zombieEyes' || vfx === 'greenVeins' ? { motionTrack: true } : {}),
+          motionTrack: automaticEffectIntegrationRef.current && isMotionTrackableVfx(vfx),
+          realisticBlend: automaticEffectIntegrationRef.current,
           ...(vfx === 'squibHit'
             ? {
                 burstX: Math.max(0, Math.min(currentCanvas.width, x)),
@@ -2552,6 +2635,56 @@ export default function App() {
   }, [activeFiringAngle, activeWeapon, autoEditStyle, duration, ensureFaceLandmarker, isAutoEditing, language]);
 
   /* ---------- Marcas VFX ---------- */
+  const changeAutomaticEffectIntegration = useCallback((enabled: boolean) => {
+    setAutomaticEffectIntegration(enabled);
+    if (!enabled) setMotionTrackEnabled(false);
+    const selectedId = selectedVfxMarkIdRef.current;
+    if (selectedId === null) return;
+    const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
+    if (!mark) return;
+    const shouldTrack = enabled && isMotionTrackableVfx(mark.vfx);
+    setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id
+      ? { ...candidate, realisticBlend: enabled, motionTrack: shouldTrack }
+      : candidate));
+    if (!shouldTrack) {
+      motionTrackersRef.current.delete(mark.id);
+      trackedPositionsRef.current.delete(mark.id);
+      return;
+    }
+    if (motionTrackersRef.current.has(mark.id)) return;
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) return;
+    let image = latestTrackingFrameRef.current?.time === video.currentTime
+      ? latestTrackingFrameRef.current.image
+      : undefined;
+    if (!image) {
+      try {
+        image = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+      } catch {
+        image = undefined;
+      }
+    }
+    const point = mark.vfx === 'objectRemoval'
+      ? mapVideoPointToRender(mark.x, mark.y, renderTransformRef.current)
+      : { x: mark.x, y: mark.y };
+    const template = image ? captureMotionTemplate(image, point.x, point.y) : null;
+    if (!template) return;
+    motionTrackersRef.current.set(mark.id, {
+      template,
+      x: point.x,
+      y: point.y,
+      lastVideoTime: video.currentTime,
+      scale: 1,
+      velocityX: 0,
+      velocityY: 0,
+      misses: 0,
+      confidence: 1,
+    });
+    trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
+    latestTrackingFrameRef.current = null;
+  }, []);
+
   const addVfxMark = useCallback(
     (x: number, y: number, objectRemoval?: ObjectRemovalSelection) => {
       const video = videoRef.current;
@@ -2566,7 +2699,7 @@ export default function App() {
       const cy = ((y - rect.top) / rect.height) * canvas.height;
       const normalizedX = Math.max(0, Math.min(canvas.width, cx));
       const normalizedY = Math.max(0, Math.min(canvas.height, cy));
-      const shouldMotionTrack = (activeVfx === 'squibHit' && isMotionTrackableVfx(activeVfx))
+      const shouldMotionTrack = (automaticEffectIntegration && isMotionTrackableVfx(activeVfx))
         || (activeVfx === 'objectRemoval' && motionTrackEnabled && isMotionTrackableVfx(activeVfx));
       let trackingFrame = (chromaEnabledRef.current || chromaEyedropperActiveRef.current)
         ? latestPreKeyFrameRef.current?.time === video.currentTime ? latestPreKeyFrameRef.current.image : undefined
@@ -2622,7 +2755,8 @@ export default function App() {
         ...(activeHollywoodPreset ? { presetId: activeHollywoodPreset.id } : {}),
         ...(activeVfx === 'squibHit' ? { burstX: normalizedX, burstY: normalizedY } : {}),
         ...(objectRemoval ? { objectRemoval } : {}),
-        ...(markMotionTemplate || activeVfx === 'squibHit' || (activeVfx === 'objectRemoval' && motionTrackEnabled) ? { motionTrack: true } : {}),
+        motionTrack: shouldMotionTrack,
+        realisticBlend: automaticEffectIntegration,
         ...(faceAnchor ? { faceAnchor } : {}),
         ...(telekinesisSource
           ? {
@@ -2644,7 +2778,7 @@ export default function App() {
           landmarkIndex: faceAnchor.landmarkIndex,
         });
       }
-      if (markMotionTemplate) {
+      if (markMotionTemplate && shouldMotionTrack) {
         const trackerPoint = activeVfx === 'objectRemoval'
           ? mapVideoPointToRender(mark.x, mark.y, renderTransformRef.current)
           : { x: mark.x, y: mark.y };
@@ -2653,7 +2787,11 @@ export default function App() {
           x: trackerPoint.x,
           y: trackerPoint.y,
           lastVideoTime: video.currentTime,
-          ...(activeVfx === 'squibHit' ? { scale: 1 } : {}),
+          scale: 1,
+          velocityX: 0,
+          velocityY: 0,
+          misses: 0,
+          confidence: 1,
         });
         trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
       }
@@ -2661,7 +2799,7 @@ export default function App() {
       soundedMarkIdsRef.current.add(mark.id);
       if (telekinesisSource) setPendingTelekinesis(null);
     },
-    [activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, motionTrackEnabled, pendingTelekinesis],
+    [activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, automaticEffectIntegration, motionTrackEnabled, pendingTelekinesis],
   );
 
   const clearVfxMarks = () => {
@@ -2763,6 +2901,7 @@ export default function App() {
   };
 
   const armTitlePlacement = (title: VfxTitle) => {
+    setAutomaticEffectIntegration(true);
     pendingTitleRef.current = { ...title };
     titlePlacementArmedRef.current = true;
     setTitlePlacementArmed(true);
@@ -2852,6 +2991,10 @@ export default function App() {
         tracker.x = trackerPoint.x;
         tracker.y = trackerPoint.y;
         tracker.lastVideoTime = videoRef.current?.currentTime ?? tracker.lastVideoTime;
+        tracker.velocityX = 0;
+        tracker.velocityY = 0;
+        tracker.misses = 0;
+        tracker.confidence = 1;
         trackedPositionsRef.current.set(drag.id, { x, y });
       }
     }
@@ -2878,6 +3021,8 @@ export default function App() {
         time: video.currentTime,
         scale: 1,
         title: { ...title, duration: Math.max(0.2, Math.min(title.duration, availableDuration)) },
+        realisticBlend: automaticEffectIntegrationRef.current,
+        motionTrack: false,
       };
       setVfxMarks((previous) => [...previous, mark]);
       setSelectedVfxMarkId(mark.id);
@@ -3767,6 +3912,10 @@ export default function App() {
         isExporting={isExporting}
         updateReady={updateReady}
         onRestartAndUpdate={() => void window.autoFxUpdater?.restartAndInstall()}
+        canUndo={editHistoryAvailability.canUndo}
+        canRedo={editHistoryAvailability.canRedo}
+        onUndo={undoEdit}
+        onRedo={redoEdit}
       />
       {autoEditToast && (
         <div role="status" aria-live="polite" className="fixed right-4 top-16 z-[80] flex max-w-[min(92vw,34rem)] items-start gap-3 rounded-xl border border-neon-cyan/40 bg-night-900/95 px-4 py-3 text-xs text-cyan-50 shadow-2xl backdrop-blur">
@@ -3927,6 +4076,8 @@ export default function App() {
           activeFiringAngle={activeFiringAngle}
           selectedPresetId={activeHollywoodPreset?.id ?? null}
           motionTrackEnabled={motionTrackEnabled}
+          automaticEffectIntegration={automaticEffectIntegration}
+          hasSelectedVfxMark={selectedVfxMarkId !== null || titlePlacementArmed}
           chromaEnabled={chromaEnabled}
           chromaKeyColor={chromaKeyColor}
           chromaPreset={chromaPreset}
@@ -3956,6 +4107,7 @@ export default function App() {
           onPresetSelect={(preset) => {
             setActiveHollywoodPreset(preset);
             if (preset) {
+              setAutomaticEffectIntegration(true);
               setActiveVfx(preset.effect);
               if (preset.weapon) setActiveWeapon(preset.weapon);
               if (preset.firingAngle) setActiveFiringAngle(preset.firingAngle);
@@ -3967,6 +4119,7 @@ export default function App() {
             setMotionTrackEnabled(enabled);
             latestTrackingFrameRef.current = null;
           }}
+          onAutomaticEffectIntegrationChange={changeAutomaticEffectIntegration}
           onChromaEnabledChange={(enabled) => {
             setChromaEnabled(enabled);
             if (!enabled) setChromaEyedropperActive(false);
@@ -3999,6 +4152,7 @@ export default function App() {
             setTitlePlacementArmed(false);
             setActiveVfx(id);
             setActiveHollywoodPreset(null);
+            if (id !== null) setAutomaticEffectIntegration(true);
             if (id !== null || !vfxMarks.some((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title')) setSelectedVfxMarkId(null);
             setPendingTelekinesis(null);
           }}
@@ -4008,6 +4162,20 @@ export default function App() {
 
         <main className="flex min-h-0 flex-1 flex-col">
           <div className="bg-editor-grid relative flex min-h-0 flex-1 items-center justify-center p-2 md:p-4">
+            {isEffectsPanelCollapsed && (activeVfx !== null || selectedVfxMarkId !== null || titlePlacementArmed) && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={automaticEffectIntegration}
+                onClick={() => changeAutomaticEffectIntegration(!automaticEffectIntegration)}
+                className={`absolute left-4 top-4 z-30 flex max-w-[min(90%,30rem)] items-center gap-3 rounded-xl border px-4 py-3 text-left text-xs font-bold shadow-xl backdrop-blur ${automaticEffectIntegration ? 'border-cyan-300/60 bg-night-950/90 text-cyan-50' : 'border-night-500 bg-night-950/90 text-gray-200'}`}
+              >
+                <span>⚡ {language === 'es' ? 'Activar Efecto Automático (Seguimiento y Fusión Real)' : 'Enable Automatic Effects (Tracking and Real Blend)'}</span>
+                <span className={`relative h-5 w-9 flex-shrink-0 rounded-full ${automaticEffectIntegration ? 'bg-cyan-400' : 'bg-night-600'}`} aria-hidden="true">
+                  <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${automaticEffectIntegration ? 'left-[18px]' : 'left-0.5'}`} />
+                </span>
+              </button>
+            )}
             {/* Elemento de video oculto: alimenta el canvas */}
             <video ref={videoRef} src="" className="hidden" playsInline crossOrigin="anonymous" />
             <canvas

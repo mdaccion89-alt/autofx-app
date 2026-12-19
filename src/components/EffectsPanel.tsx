@@ -27,6 +27,8 @@ interface EffectsPanelProps {
   activeFiringAngle: FiringAngle;
   selectedPresetId: string | null;
   motionTrackEnabled: boolean;
+  automaticEffectIntegration: boolean;
+  hasSelectedVfxMark: boolean;
   chromaEnabled: boolean;
   chromaKeyColor: string;
   chromaPreset: 'green' | 'blue' | 'custom';
@@ -43,6 +45,7 @@ interface EffectsPanelProps {
   onWeaponChange: (id: WeaponId) => void;
   onFiringAngleChange: (angle: FiringAngle) => void;
   onMotionTrackChange: (enabled: boolean) => void;
+  onAutomaticEffectIntegrationChange: (enabled: boolean) => void;
   onChromaEnabledChange: (enabled: boolean) => void;
   onChromaPresetChange: (preset: 'green' | 'blue' | 'custom') => void;
   onChromaSimilarityChange: (value: number) => void;
@@ -102,6 +105,8 @@ export default function EffectsPanel({
   activeFiringAngle,
   selectedPresetId,
   motionTrackEnabled,
+  automaticEffectIntegration,
+  hasSelectedVfxMark,
   chromaEnabled,
   chromaKeyColor,
   chromaPreset,
@@ -118,6 +123,7 @@ export default function EffectsPanel({
   onWeaponChange,
   onFiringAngleChange,
   onMotionTrackChange,
+  onAutomaticEffectIntegrationChange,
   onChromaEnabledChange,
   onChromaPresetChange,
   onChromaSimilarityChange,
@@ -280,6 +286,27 @@ export default function EffectsPanel({
       </div>
 
       <div className="flex-1 space-y-6 overflow-y-auto p-4">
+        {(activeVfx !== null || hasSelectedVfxMark) && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={automaticEffectIntegration}
+            onClick={() => onAutomaticEffectIntegrationChange(!automaticEffectIntegration)}
+            className={`flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-3 text-left transition ${automaticEffectIntegration ? 'border-cyan-300/60 bg-gradient-to-r from-cyan-400/15 to-emerald-400/10 text-cyan-50 shadow-[0_0_22px_rgba(34,211,238,0.12)]' : 'border-night-600 bg-night-800/80 text-gray-300 hover:border-cyan-400/40'}`}
+          >
+            <span className="min-w-0">
+              <span className="block text-xs font-bold leading-snug">
+                ⚡ {language === 'es' ? 'Activar Efecto Automático (Seguimiento y Fusión Real)' : 'Enable Automatic Effects (Tracking and Real Blend)'}
+              </span>
+              <span className="mt-1 block text-[10px] leading-relaxed text-gray-400">
+                {language === 'es' ? 'Ancla el efecto a la superficie y mezcla sangre y heridas con la luz del video.' : 'Locks effects to the surface and blends blood and wounds with video lighting.'}
+              </span>
+            </span>
+            <span className={`relative h-5 w-9 flex-shrink-0 rounded-full transition ${automaticEffectIntegration ? 'bg-cyan-400' : 'bg-night-600'}`} aria-hidden="true">
+              <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${automaticEffectIntegration ? 'left-[18px]' : 'left-0.5'}`} />
+            </span>
+          </button>
+        )}
         {tab === 'auto' && (
           <>
             <section className="rounded-lg border border-neon-violet/40 bg-gradient-to-br from-neon-purple/15 to-neon-blue/10 p-3">
@@ -784,7 +811,7 @@ export default function EffectsPanel({
                 </label>
               </div>
             )}
-            {isMotionTrackableVfx(activeVfx) && activeVfx !== 'squibHit' && (
+            {!automaticEffectIntegration && activeVfx === 'objectRemoval' && isMotionTrackableVfx(activeVfx) && (
               <label className="mb-3 flex cursor-pointer items-start gap-2.5 rounded-md border border-night-600 bg-night-800/70 px-3 py-2.5 text-xs text-gray-200">
                 <input
                   type="checkbox"
