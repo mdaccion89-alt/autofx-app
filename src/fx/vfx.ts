@@ -950,147 +950,178 @@ function drawBurstStar(
   ctx.fill();
 }
 
+const muzzlePlasmaTextures = new Map<string, HTMLCanvasElement>();
+
+function smoothRamp(edge0: number, edge1: number, value: number): number {
+  const t = Math.max(0, Math.min(1, (value - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function makeMuzzlePlasmaTexture(geometry: MuzzleGeometry['id'], seed: number): HTMLCanvasElement {
+  const key = `${geometry}:${seed}`;
+  const cached = muzzlePlasmaTextures.get(key);
+  if (cached) return cached;
+
+  const texture = document.createElement('canvas');
+  texture.width = 144;
+  texture.height = 104;
+  const context = texture.getContext('2d');
+  if (!context) return texture;
+  const image = context.createImageData(texture.width, texture.height);
+  const width = texture.width;
+  const height = texture.height;
+  const stops = [
+    { at: 0, color: [255, 255, 248] },
+    { at: 0.28, color: [255, 244, 176] },
+    { at: 0.56, color: [255, 166, 38] },
+    { at: 0.82, color: [232, 65, 20] },
+    { at: 1, color: [116, 17, 18] },
+  ];
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const u = x / (width - 1);
+      const v = (y / (height - 1) - 0.5) * 2;
+      const noise = rnd(seed + x * 17.31 + y * 61.7);
+      const grain = rnd(seed * 0.73 + x * 113.1 + y * 29.7);
+      const turbulence = (noise - 0.5) * 0.28 + (grain - 0.5) * 0.1
+        + Math.sin(u * 27 + Math.sin(v * 13 + seed) * 2.1) * 0.075;
+      const phase = u * Math.PI * 2;
+      let widthProfile = 0.23 + u * 0.62;
+      if (geometry === 'starburst') widthProfile *= 0.84 + 0.16 * Math.cos(phase * 7 + seed);
+      if (geometry === 'multiPetal') widthProfile *= 0.78 + 0.22 * Math.max(0, Math.cos(phase * 5 + seed * 0.3));
+      if (geometry === 'suppressedFlash') widthProfile *= 0.4;
+      if (geometry === 'dragonBreath') widthProfile *= 0.72 + u * 0.28;
+      if (geometry === 'smokeHeavy') widthProfile *= 0.92 + 0.12 * Math.sin(phase * 3 + seed);
+      if (geometry === 'electricArc') widthProfile *= 0.65 + 0.28 * Math.abs(Math.sin(phase * 11 + turbulence * 25));
+
+      const centerY = 0.5 + Math.sin(phase * 2.2 + seed) * (geometry === 'dragonBreath' ? 0.035 : 0.02);
+      const edgeDistance = Math.abs(y / (height - 1) - centerY) * 2 / Math.max(0.08, widthProfile);
+      const raggedEdge = 1 + turbulence * (geometry === 'electricArc' ? 2.5 : 1.5);
+      const plumeMask = 1 - smoothRamp(0.72, 1.24 + turbulence * 0.24, edgeDistance / raggedEdge);
+      const ignition = smoothRamp(-0.04, 0.12, u);
+      const tailFade = 1 - smoothRamp(0.74 + turbulence * 0.12, 1.04, u);
+      const alpha = Math.max(0, Math.min(1, plumeMask * ignition * tailFade * (0.86 + grain * 0.14)));
+      const heat = Math.max(0, Math.min(1, u * 0.68 + edgeDistance * 0.2 + Math.max(0, turbulence) * 0.4));
+      let lower = stops[0];
+      let upper = stops[1];
+      for (let stop = 1; stop < stops.length; stop += 1) {
+        if (heat <= stops[stop].at) {
+          lower = stops[stop - 1];
+          upper = stops[stop];
+          break;
+        }
+        lower = stops[stop];
+        upper = stops[stop];
+      }
+      const mix = upper.at === lower.at ? 0 : (heat - lower.at) / (upper.at - lower.at);
+      const index = (y * width + x) * 4;
+      image.data[index] = lower.color[0] + (upper.color[0] - lower.color[0]) * mix;
+      image.data[index + 1] = lower.color[1] + (upper.color[1] - lower.color[1]) * mix;
+      image.data[index + 2] = lower.color[2] + (upper.color[2] - lower.color[2]) * mix;
+      image.data[index + 3] = alpha * 255;
+    }
+  }
+  context.putImageData(image, 0, 0);
+  muzzlePlasmaTextures.set(key, texture);
+  if (muzzlePlasmaTextures.size > 36) {
+    const oldestKey = muzzlePlasmaTextures.keys().next().value;
+    if (oldestKey) muzzlePlasmaTextures.delete(oldestKey);
+  }
+  return texture;
+}
+
 function drawPresetMuzzleGeometry(
   ctx: CanvasRenderingContext2D,
   geometry: MuzzleGeometry['id'],
   fade: number,
   color: string,
   seed: number,
+  angle: FiringAngle,
+  weapon: WeaponId,
 ): void {
+  void color;
+  const texture = makeMuzzlePlasmaTexture(geometry, seed);
+  const length = weapon === 'shotgun' || weapon === 'sniper50' || weapon === 'sniper' ? 142 : 118;
+  const width = geometry === 'suppressedFlash' ? 40 : geometry === 'smokeHeavy' ? 112 : 86;
   ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
   ctx.globalAlpha = fade;
-  ctx.fillStyle = color;
-  switch (geometry) {
-    case 'starburst':
-      drawBurstStar(ctx, 12, 52, 36, 12, 10);
-      ctx.fillStyle = '#fffde7';
-      drawBurstStar(ctx, 8, 31, 26, 8, 7);
-      break;
-    case 'multiPetal':
-      for (let i = 0; i < 9; i += 1) {
-        const angle = i * Math.PI * 2 / 9 + rnd(seed + i) * 0.12;
-        ctx.save();
-        ctx.rotate(angle);
-        const petal = ctx.createRadialGradient(25, 0, 1, 25, 0, 32);
-        petal.addColorStop(0, '#fffde7');
-        petal.addColorStop(0.3, color);
-        petal.addColorStop(1, 'rgba(255,110,20,0)');
-        ctx.fillStyle = petal;
-        ctx.beginPath();
-        ctx.ellipse(24, 0, 34, 8 + rnd(seed + i + 18) * 6, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
-      break;
-    case 'suppressedFlash': {
-      const compact = ctx.createRadialGradient(0, 0, 0, 0, 0, 25);
-      compact.addColorStop(0, 'rgba(255,255,245,0.96)');
-      compact.addColorStop(0.3, `${color}dd`);
-      compact.addColorStop(1, `${color}00`);
-      ctx.fillStyle = compact;
-      ctx.beginPath();
-      ctx.ellipse(7, 0, 29, 9, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = `rgba(255,245,210,${0.72 * fade})`;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.ellipse(9, 0, 13, 5, 0, -1.3, 1.3);
-      ctx.stroke();
-      break;
-    }
-    case 'dragonBreath':
-      for (let i = 0; i < 18; i += 1) {
-        const angle = (rnd(seed + i) - 0.5) * 1.5;
-        const length = 28 + rnd(seed + i * 5) * 72;
-        const width = 3 + rnd(seed + i * 11) * 10;
-        ctx.save();
-        ctx.rotate(angle);
-        const tongue = ctx.createLinearGradient(0, 0, length, 0);
-        tongue.addColorStop(0, '#fffde7');
-        tongue.addColorStop(0.3, color);
-        tongue.addColorStop(1, 'rgba(239,68,68,0)');
-        ctx.fillStyle = tongue;
-        ctx.beginPath();
-        ctx.moveTo(-4, -width * 0.35);
-        ctx.quadraticCurveTo(length * 0.48, -width * 1.1, length, 0);
-        ctx.quadraticCurveTo(length * 0.42, width * 1.2, -4, width * 0.35);
-        ctx.fill();
-        ctx.restore();
-      }
-      break;
-    case 'smokeHeavy':
-      for (let i = 0; i < 7; i += 1) {
-        const px = 8 + rnd(seed + i * 13) * 30;
-        const py = (rnd(seed + i * 19) - 0.5) * 36;
-        const radius = 16 + rnd(seed + i * 23) * 22;
-        const smoke = ctx.createRadialGradient(px, py, 0, px, py, radius);
-        smoke.addColorStop(0, `rgba(82,79,76,${0.52 * fade})`);
-        smoke.addColorStop(0.65, `rgba(126,115,103,${0.24 * fade})`);
-        smoke.addColorStop(1, 'rgba(70,65,60,0)');
-        ctx.fillStyle = smoke;
-        ctx.beginPath();
-        ctx.arc(px, py, radius, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.fillStyle = `rgba(255,191,74,${0.82 * fade})`;
-      drawBurstStar(ctx, 7, 25, 21, 7, 6);
-      break;
-    case 'electricArc':
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.strokeStyle = `rgba(120,245,255,${0.92 * fade})`;
-      ctx.shadowColor = '#22d3ee';
-      ctx.shadowBlur = 18;
-      ctx.lineWidth = 2.8;
-      for (let i = 0; i < 7; i += 1) {
-        const originY = (i - 3) * 4;
-        boltPath(ctx, -2, originY, 45 + rnd(seed + i) * 50, (rnd(seed + i + 50) - 0.5) * 66, 5, 11, seed + i * 31);
-      }
-      break;
-  }
+  if (angle === 'front') ctx.scale(0.62, 1.12);
+  if (angle === 'back') ctx.scale(0.68, 0.92);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(texture, -15, -width / 2, length, width);
+
+  const coreRadius = (weapon === 'shotgun' ? 24 : 18) * (angle === 'front' ? 1.08 : 1);
+  const hotCore = ctx.createRadialGradient(2, 0, 0, 2, 0, coreRadius);
+  hotCore.addColorStop(0, 'rgba(255,255,255,0.98)');
+  hotCore.addColorStop(0.24, 'rgba(255,255,235,0.88)');
+  hotCore.addColorStop(0.62, 'rgba(255,219,112,0.34)');
+  hotCore.addColorStop(1, 'rgba(255,153,36,0)');
+  ctx.fillStyle = hotCore;
+  ctx.beginPath();
+  ctx.arc(2, 0, coreRadius, 0, Math.PI * 2);
+  ctx.fill();
   ctx.restore();
 }
 
 function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
   const flashDuration = 0.17;
-  if (elapsed >= flashDuration) return;
-
+  const spillDuration = 0.055;
   const fade = 1 - elapsed / flashDuration;
   const weapon = mark.weapon ?? 'pistol9mm';
   const rawAngle = mark.firingAngle ?? 'side';
   const angle = rawAngle === 'left' || rawAngle === 'right' ? 'side' : rawAngle === 'topDown' ? 'front' : rawAngle;
   const preset = getVfxPresetForMark(mark);
-  const palette = weapon === 'sciFiLaser' || weapon === 'sciFiPlasma'
-    ? ['#c7ffff', '#22d3ee', '#7c3aed']
-    : weapon === 'sniper' || weapon === 'sniper50'
-      ? ['#ffffff', '#fff7c2', '#f59e0b']
-      : weapon === 'shotgun'
-        ? ['#fff8db', '#fb923c', '#dc2626']
-        : weapon === 'assaultRifle'
-          ? ['#fff6cf', '#fb923c', '#c2410c']
-          : ['#fffde7', '#fbbf24', '#ea580c'];
+  const seed = getMarkSeed(mark);
+  const defaultGeometry: MuzzleGeometry['id'] = weapon === 'silenced'
+    ? 'suppressedFlash'
+    : weapon === 'shotgun' || weapon === 'flintlock'
+      ? 'dragonBreath'
+      : weapon === 'sciFiLaser' || weapon === 'sciFiPlasma'
+        ? 'electricArc'
+        : weapon === 'minigun'
+          ? 'multiPetal'
+          : 'starburst';
+
+  if (elapsed < spillDuration) {
+    const spill = Math.max(0, 1 - elapsed / spillDuration);
+    const lightReach = Math.max(width, height) * (angle === 'front' ? 0.46 : angle === 'back' ? 0.3 : 0.38);
+    const lightX = mark.x + (angle === 'side' ? lightReach * 0.1 : angle === 'back' ? -lightReach * 0.025 : 0);
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const warmth = ctx.createRadialGradient(lightX, mark.y, 0, lightX, mark.y, lightReach);
+    warmth.addColorStop(0, `rgba(255,236,190,${0.34 * spill})`);
+    warmth.addColorStop(0.16, `rgba(255,161,69,${0.2 * spill})`);
+    warmth.addColorStop(0.48, `rgba(221,75,28,${0.075 * spill})`);
+    warmth.addColorStop(1, 'rgba(255,80,20,0)');
+    ctx.fillStyle = warmth;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
+
+  if (elapsed >= flashDuration) return;
 
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
   ctx.translate(mark.x, mark.y);
   if (rawAngle === 'left') ctx.scale(-1, 1);
   if (rawAngle === 'topDown') ctx.rotate(Math.PI / 2);
-  ctx.rotate((rnd(getMarkSeed(mark, 3)) - 0.5) * 0.6);
+  ctx.rotate((rnd(seed + 3) - 0.5) * 0.42);
 
   const waveProgress = Math.min(1, elapsed / 0.14);
   const waveAlpha = (1 - waveProgress) * 0.58;
   if (waveAlpha > 0) {
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    ctx.strokeStyle = weapon === 'sciFiLaser' || weapon === 'sciFiPlasma'
-      ? `rgba(90,245,255,${waveAlpha})`
-      : `rgba(255,205,132,${waveAlpha})`;
+    ctx.strokeStyle = `rgba(255,223,169,${waveAlpha})`;
     ctx.lineWidth = (angle === 'front' ? 2.4 : 1.8) * (1 - waveProgress * 0.55);
     ctx.beginPath();
     if (angle === 'front') {
       const radius = 10 + waveProgress * (weapon === 'shotgun' ? 62 : 46);
       ctx.ellipse(0, 0, radius, radius * 0.92, 0, 0, Math.PI * 2);
     } else if (angle === 'side') {
-      const radiusX = 16 + waveProgress * (weapon === 'sniper' ? 94 : 66);
+      const radiusX = 16 + waveProgress * (weapon === 'sniper' || weapon === 'sniper50' ? 94 : 66);
       const radiusY = 7 + waveProgress * 20;
       ctx.ellipse(18 + waveProgress * 24, 0, radiusX, radiusY, 0, -Math.PI * 0.45, Math.PI * 0.45);
       ctx.ellipse(18 + waveProgress * 24, 0, radiusX, radiusY, 0, Math.PI * 0.55, Math.PI * 1.45);
@@ -1102,125 +1133,73 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
     ctx.restore();
   }
 
-  if (preset?.geometry) {
-    drawPresetMuzzleGeometry(ctx, preset.geometry, fade, palette[1], getMarkSeed(mark));
-  } else if (weapon === 'sniper' || weapon === 'sniper50') {
-    if (angle === 'side') {
-      const beam = 58 + 20 * fade;
-      const gradient = ctx.createLinearGradient(-beam, 0, beam, 0);
-      gradient.addColorStop(0, 'rgba(255,247,194,0)');
-      gradient.addColorStop(0.48, `rgba(255,255,235,${0.85 * fade})`);
-      gradient.addColorStop(0.5, `rgba(255,255,255,${fade})`);
-      gradient.addColorStop(0.52, `rgba(255,247,194,${0.85 * fade})`);
-      gradient.addColorStop(1, 'rgba(255,247,194,0)');
-      ctx.fillStyle = gradient;
-      ctx.fillRect(-beam * 0.25, -3 - 2 * fade, beam * 1.55, 6 + 4 * fade);
-    } else {
-      const radius = angle === 'front' ? 26 : 21;
-      ctx.fillStyle = `rgba(255,255,232,${0.9 * fade})`;
-      drawBurstStar(ctx, angle === 'front' ? 10 : 6, radius, radius, 8, 7);
-    }
-    ctx.fillStyle = `rgba(255,255,255,${fade})`;
-    drawBurstStar(ctx, angle === 'front' ? 8 : 4, 19, angle === 'side' ? 13 : 19, 4, 4);
-  } else if (weapon === 'shotgun') {
-    const puffRadius = 32 + 15 * fade;
-    const cloud = ctx.createRadialGradient(0, 0, 1, 0, 0, puffRadius);
-    cloud.addColorStop(0, `rgba(255,255,235,${0.94 * fade})`);
-    cloud.addColorStop(0.46, `rgba(255,188,72,${0.75 * fade})`);
-    cloud.addColorStop(1, 'rgba(255,100,20,0)');
-    ctx.fillStyle = cloud;
-    ctx.beginPath();
-    const puffX = angle === 'side' ? puffRadius * 0.38 : angle === 'back' ? -puffRadius * 0.1 : 0;
-    const puffScaleX = angle === 'front' ? 1 : angle === 'back' ? 0.92 : 1.5;
-    const puffScaleY = angle === 'front' ? 1.18 : angle === 'back' ? 0.8 : 0.72;
-    ctx.ellipse(puffX, 0, puffRadius * puffScaleX, puffRadius * puffScaleY, 0, 0, Math.PI * 2);
-    ctx.fill();
-    for (let i = 0; i < 7; i += 1) {
-      const angle = i * (Math.PI * 2 / 7) + rnd(mark.id + i) * 0.3;
-      const distance = 22 + rnd(mark.id * 5 + i) * 20;
-      ctx.fillStyle = `rgba(255,${155 + Math.round(rnd(i * 9) * 85)},70,${0.72 * fade})`;
-      ctx.beginPath();
-      ctx.arc(Math.cos(angle) * distance, Math.sin(angle) * distance, 3 + rnd(i + 2) * 5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else if (weapon === 'sciFiLaser' || weapon === 'sciFiPlasma') {
-    ctx.strokeStyle = `rgba(34,211,238,${0.95 * fade})`;
-    ctx.lineWidth = 5 + 5 * fade;
-    ctx.beginPath();
-    const ringX = angle === 'front' ? 0 : angle === 'back' ? -6 : 14;
-    const ringScaleX = angle === 'front' ? 0.8 : angle === 'back' ? 0.68 : 1.6;
-    const ringScaleY = angle === 'front' ? 1.15 : angle === 'back' ? 0.9 : 0.68;
-    ctx.ellipse(ringX, 0, (30 + 18 * fade) * ringScaleX, (10 + 8 * fade) * ringScaleY, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    const beam = ctx.createLinearGradient(angle === 'side' ? -18 : -64, 0, 64, 0);
-    beam.addColorStop(0, 'rgba(34,211,238,0)');
-    beam.addColorStop(0.5, `rgba(220,255,255,${fade})`);
-    beam.addColorStop(1, 'rgba(124,58,237,0)');
-    ctx.fillStyle = beam;
-    if (angle === 'side') ctx.fillRect(-18, -4 - 3 * fade, 112, 8 + 6 * fade);
-    else if (angle === 'front') {
-      ctx.fillStyle = `rgba(205,255,255,${0.64 * fade})`;
-      drawBurstStar(ctx, 8, 38, 38, 12, 11);
-    } else ctx.fillRect(-26, -3 - 2 * fade, 42, 6 + 4 * fade);
-    ctx.fillStyle = `rgba(199,255,255,${fade})`;
-    drawBurstStar(ctx, 6, 29, 18, 10, 6);
-  } else {
-    const isRifle = weapon === 'assaultRifle' || weapon === 'ar15' || weapon === 'ak47' || weapon === 'smg' || weapon === 'minigun';
-    const points = angle === 'front' ? (isRifle ? 14 : 10) : isRifle ? 12 : 8;
-    const outerX = angle === 'side' ? (isRifle ? 70 : 45) : (isRifle ? 52 : 34);
-    const outerY = angle === 'front' ? (isRifle ? 57 : 43) : (isRifle ? 32 : 27);
-    const innerX = angle === 'front' ? 15 : isRifle ? 25 : 12;
-    const innerY = angle === 'front' ? 13 : isRifle ? 17 : 9;
-    if (angle === 'back') ctx.globalAlpha = 0.82;
-    ctx.scale(1, isRifle ? (angle === 'front' ? 1 : 0.78) : 1);
-    ctx.fillStyle = palette[1];
-    drawBurstStar(ctx, points, outerX, outerY, innerX, innerY);
-    ctx.fillStyle = palette[0];
-    drawBurstStar(ctx, isRifle ? 8 : 5, outerX * 0.55, outerY * 0.55, innerX * 0.55, innerY * 0.55);
-    if (isRifle) {
-      ctx.strokeStyle = `rgba(255,120,35,${0.86 * fade})`;
-      ctx.lineWidth = 4 + 3 * fade;
-      ctx.beginPath();
-      ctx.moveTo(-74, 0);
-      ctx.lineTo(46, 0);
-      ctx.stroke();
-    }
-  }
+  const geometry = preset?.geometry ?? defaultGeometry;
+  drawPresetMuzzleGeometry(ctx, geometry, fade * (preset?.intensity ?? 1), '#ff9a2f', seed, angle, weapon);
+  ctx.restore();
+}
 
-  const coreRadius = (weapon === 'shotgun' ? 21 : 16) * (angle === 'front' ? 1.18 : angle === 'back' ? 0.84 : 1) * (preset?.intensity ?? 1);
-  const core = ctx.createRadialGradient(0, 0, 0, 0, 0, coreRadius);
-  core.addColorStop(0, `rgba(255,255,255,${0.95 * fade})`);
-  core.addColorStop(0.55, `${palette[0]}cc`);
-  core.addColorStop(1, `${palette[1]}00`);
-  ctx.fillStyle = core;
-  ctx.beginPath();
-  ctx.arc(0, 0, coreRadius, 0, Math.PI * 2);
-  ctx.fill();
-  if (angle === 'back') {
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = 'rgba(17, 18, 19, 0.9)';
+function drawMuzzleSparks(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+  const life = 0.42;
+  if (elapsed >= life) return;
+  const fade = 1 - elapsed / life;
+  const rawAngle = mark.firingAngle ?? 'side';
+  const forward = rawAngle === 'left' ? Math.PI : rawAngle === 'back' ? Math.PI * 0.82 : rawAngle === 'front' ? -Math.PI / 2 : 0;
+  const intensity = getVfxPresetForMark(mark)?.intensity ?? 1;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 38; i += 1) {
+    const seed = getMarkSeed(mark, 811 + i * 37);
+    const angle = forward + (rnd(seed) - 0.5) * (rawAngle === 'front' || rawAngle === 'topDown' ? Math.PI * 1.8 : 1.18);
+    const speed = (210 + rnd(seed + 2) * 610) * intensity;
+    const vx = Math.cos(angle) * speed;
+    const vy = Math.sin(angle) * speed - 34;
+    const x = mark.x + vx * elapsed;
+    const y = mark.y + vy * elapsed + 0.5 * 680 * elapsed * elapsed;
+    if (x < -8 || x > width + 8 || y < -8 || y > height + 8) continue;
+    const radius = 0.55 + rnd(seed + 5) * 1.8;
+    const trailTime = Math.max(0, elapsed - (0.018 + rnd(seed + 7) * 0.02));
+    const trailX = mark.x + vx * trailTime;
+    const trailY = mark.y + vy * trailTime + 0.5 * 680 * trailTime * trailTime;
+    ctx.strokeStyle = `rgba(255,${142 + Math.round(rnd(seed + 11) * 104)},${42 + Math.round(rnd(seed + 13) * 35)},${fade * 0.82})`;
+    ctx.lineWidth = radius * 1.2;
     ctx.beginPath();
-    ctx.ellipse(-2, 0, weapon === 'sniper' || weapon === 'sniper50' ? 11 : 8, weapon === 'shotgun' ? 13 : 10, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = weapon === 'sciFiLaser' || weapon === 'sciFiPlasma' ? `rgba(34,211,238,${0.82 * fade})` : `rgba(255,193,103,${0.68 * fade})`;
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    ctx.ellipse(-2, 0, weapon === 'sniper' || weapon === 'sniper50' ? 13 : 10, weapon === 'shotgun' ? 15 : 12, 0, 0, Math.PI * 2);
+    ctx.moveTo(trailX, trailY);
+    ctx.lineTo(x, y);
     ctx.stroke();
+    ctx.fillStyle = `rgba(255,255,${220 + Math.round(rnd(seed + 17) * 35)},${fade})`;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
   }
   ctx.restore();
+}
 
+function drawMuzzleSmoke(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
+  if (elapsed < 0.035 || elapsed > 1.85) return;
+  const ageFade = Math.max(0, 1 - elapsed / 1.85);
+  const rawAngle = mark.firingAngle ?? 'side';
+  const direction = rawAngle === 'left' ? -1 : rawAngle === 'back' ? -0.58 : 1;
+  const seed = getMarkSeed(mark, 1291);
   ctx.save();
-  ctx.globalCompositeOperation = 'screen';
-  const lightReach = Math.max(width, height) * (angle === 'front' ? 0.5 : angle === 'back' ? 0.32 : 0.4);
-  const lightX = mark.x + (angle === 'side' ? lightReach * 0.1 : angle === 'back' ? -lightReach * 0.025 : 0);
-  const glow = ctx.createRadialGradient(lightX, mark.y, 0, lightX, mark.y, lightReach);
-  const rgb = weapon === 'sciFiLaser' || weapon === 'sciFiPlasma' ? [34, 211, 238] : weapon === 'sniper' || weapon === 'sniper50' ? [255, 245, 190] : [255, 150, 45];
-  const intensity = angle === 'front' ? 0.4 : angle === 'back' ? 0.22 : 0.31;
-  glow.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${intensity * fade})`);
-  glow.addColorStop(1, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0)`);
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, width, height);
+  ctx.globalCompositeOperation = 'source-over';
+  for (let i = 0; i < 18; i += 1) {
+    const puffAge = elapsed - i * 0.065;
+    if (puffAge < 0 || puffAge > 1.48) continue;
+    const drift = 14 + rnd(seed + i * 13) * 28;
+    const x = mark.x + direction * (5 + puffAge * drift) + Math.sin(puffAge * 5 + i) * 5;
+    const y = mark.y - puffAge * (12 + rnd(seed + i * 19) * 16) + Math.sin(puffAge * 4.2 + i * 0.7) * 7;
+    const radius = 7 + puffAge * (18 + rnd(seed + i * 23) * 13);
+    const puffFade = ageFade * Math.max(0, 1 - puffAge / 1.55) * (0.08 + rnd(seed + i * 29) * 0.075);
+    const cloud = ctx.createRadialGradient(x - radius * 0.2, y - radius * 0.15, 0, x, y, radius);
+    cloud.addColorStop(0, `rgba(195,180,157,${puffFade})`);
+    cloud.addColorStop(0.42, `rgba(133,127,119,${puffFade * 0.72})`);
+    cloud.addColorStop(0.78, `rgba(86,83,80,${puffFade * 0.28})`);
+    cloud.addColorStop(1, 'rgba(58,56,55,0)');
+    ctx.fillStyle = cloud;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.restore();
 }
 
@@ -1290,6 +1269,8 @@ function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed:
 
 function drawMuzzle(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
   drawMuzzleFlash(ctx, mark, elapsed, width, height);
+  drawMuzzleSparks(ctx, mark, elapsed, width, height);
+  drawMuzzleSmoke(ctx, mark, elapsed);
   drawShellCasings(ctx, mark, elapsed, height);
 }
 
@@ -1771,6 +1752,38 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
   const baseColor = darkIchor ? '64, 90, 12' : '104, 5, 22';
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
+
+  // A low-density red aerosol hangs around the impact before settling out of frame.
+  if (elapsed < 1.12) {
+    const mistFade = Math.max(0, 1 - elapsed / 1.12);
+    const cloudRadius = 28 + elapsed * 76;
+    const haze = ctx.createRadialGradient(mark.x, mark.y, 2, mark.x, mark.y, cloudRadius);
+    haze.addColorStop(0, darkIchor ? `rgba(118,148,55,${0.09 * mistFade})` : `rgba(180,42,55,${0.11 * mistFade})`);
+    haze.addColorStop(0.54, darkIchor ? `rgba(87,105,37,${0.045 * mistFade})` : `rgba(133,27,43,${0.05 * mistFade})`);
+    haze.addColorStop(1, 'rgba(100,12,22,0)');
+    ctx.fillStyle = haze;
+    ctx.beginPath();
+    ctx.arc(mark.x, mark.y, cloudRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < 72; i += 1) {
+      const seed = getMarkSeed(mark, i * 41 + 2201);
+      const direction = sprayAngle + (rnd(seed) - 0.5) * spread + (rnd(seed + 2) - 0.5) * 0.5;
+      const speed = 18 + rnd(seed + 4) * 105;
+      const mistTime = Math.min(elapsed, 0.9 + rnd(seed + 6) * 0.18);
+      const x = mark.x + Math.cos(direction) * speed * mistTime;
+      const y = mark.y + Math.sin(direction) * speed * mistTime + 0.5 * 48 * mistTime * mistTime;
+      const radius = 0.35 + rnd(seed + 8) * 1.1;
+      const alpha = mistFade * (0.14 + rnd(seed + 10) * 0.2);
+      ctx.fillStyle = darkIchor
+        ? `rgba(116,145,51,${alpha})`
+        : `rgba(${143 + Math.round(rnd(seed + 12) * 70)},${13 + Math.round(rnd(seed + 14) * 15)},${25 + Math.round(rnd(seed + 16) * 18)},${alpha})`;
+      ctx.beginPath();
+      ctx.ellipse(x, y, radius * 1.2, radius * 0.82, direction, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
   ctx.fillStyle = `rgba(${baseColor}, 0.88)`;
   ctx.beginPath();
   ctx.ellipse(mark.x, mark.y, 7 + viscosity * 2, 5 + viscosity, family === 'slashWound' ? -0.12 : 0.3, 0, Math.PI * 2);
@@ -1786,6 +1799,33 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
     ctx.arc(mark.x, mark.y, 28 * viscosity, 0, Math.PI * 2);
     ctx.fill();
   }
+
+  // Wet specular streaks catch light across the pooling stain and the torn center.
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  ctx.shadowColor = darkIchor ? 'rgba(207,239,133,0.7)' : 'rgba(255,170,178,0.82)';
+  ctx.shadowBlur = 4 + viscosity * 2;
+  ctx.strokeStyle = darkIchor ? 'rgba(220,246,166,0.54)' : 'rgba(255,203,207,0.72)';
+  ctx.lineCap = 'round';
+  for (let highlight = 0; highlight < 4; highlight += 1) {
+    const seed = getMarkSeed(mark, highlight * 73 + 3101);
+    const angle = rnd(seed) * Math.PI * 2;
+    const offsetX = Math.cos(angle) * (2 + rnd(seed + 3) * 5);
+    const offsetY = Math.sin(angle) * (1 + rnd(seed + 5) * 3);
+    const length = 2 + rnd(seed + 7) * (4 + viscosity * 5);
+    ctx.globalAlpha = Math.max(0.12, 0.72 - highlight * 0.12);
+    ctx.lineWidth = 0.6 + rnd(seed + 11) * 1.05;
+    ctx.beginPath();
+    ctx.moveTo(mark.x + offsetX - length, mark.y + offsetY - 1.2);
+    ctx.quadraticCurveTo(mark.x + offsetX, mark.y + offsetY - 2.4, mark.x + offsetX + length, mark.y + offsetY - 0.5);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 0.78;
+  ctx.fillStyle = darkIchor ? 'rgba(235,255,183,0.74)' : 'rgba(255,226,227,0.84)';
+  ctx.beginPath();
+  ctx.ellipse(mark.x - 2.4, mark.y - 2.2, 2.2 + viscosity * 0.8, 0.75 + viscosity * 0.24, -0.3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 
   for (let i = 0; i < particleCount; i += 1) {
     const seed = getMarkSeed(mark, i * 17 + 101);
@@ -1818,6 +1858,15 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
     ctx.beginPath();
     ctx.ellipse(px, py, size * 1.35, size * 0.72, rotation, 0, Math.PI * 2);
     ctx.fill();
+    if (rnd(seed + 23) > 0.48) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      ctx.fillStyle = darkIchor ? 'rgba(220,250,155,0.62)' : 'rgba(255,200,205,0.74)';
+      ctx.beginPath();
+      ctx.ellipse(px - size * 0.28, py - size * 0.24, Math.max(0.35, size * 0.42), Math.max(0.22, size * 0.19), rotation, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
     if (elapsed >= flightTime) {
       ctx.fillStyle = 'rgba(138, 10, 30, 0.48)';
       ctx.beginPath();
