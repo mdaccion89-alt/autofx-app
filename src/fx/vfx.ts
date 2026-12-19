@@ -446,6 +446,14 @@ export interface VfxKeyframePath {
   easing: 'linear' | 'easeInOut';
 }
 
+export interface VfxKeyframe {
+  time: number;
+  x: number;
+  y: number;
+  scale?: number;
+  rotation?: number;
+}
+
 export interface VfxMark {
   id: number;
   vfx: VfxId;
@@ -497,18 +505,225 @@ export interface VfxMark {
   title?: VfxTitle;
   /** Optional, deterministic two-point screen-space animation path. */
   keyframePath?: VfxKeyframePath;
+  /** Timestamped transform samples used by the editable motion path. */
+  keyframes?: VfxKeyframe[];
+  /** Keeps live optical, pose, and face trackers from overriding authored keyframes. */
+  keyframeMode?: boolean;
+}
+
+function keyframeValue(frame: VfxKeyframe, key: 'x' | 'y' | 'scale' | 'rotation', mark: VfxMark): number {
+  if (key === 'scale') return frame.scale ?? mark.scale ?? 1;
+  if (key === 'rotation') return frame.rotation ?? mark.rotation ?? 0;
+  return frame[key];
+}
+
+/** Converts two-point paths in older projects and ensures every mark has a starting key. */
+export function normalizeVfxMarkKeyframes(mark: VfxMark): VfxMark {
+  const authored = mark.keyframes?.filter((frame) => Number.isFinite(frame.time) && Number.isFinite(frame.x) && Number.isFinite(frame.y));
+  let keyframes: VfxKeyframe[];
+  if (authored?.length) {
+    keyframes = authored.map((frame) => ({ ...frame })).sort((left, right) => left.time - right.time);
+  } else if (mark.keyframePath) {
+    const path = mark.keyframePath;
+    keyframes = [
+      { time: Math.min(mark.time, path.startTime), x: path.startX, y: path.startY, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 },
+      { time: path.startTime, x: path.startX, y: path.startY, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 },
+      { time: path.startTime + Math.max(0, path.duration), x: path.endX, y: path.endY, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 },
+    ].sort((left, right) => left.time - right.time);
+  } else {
+    keyframes = [{ time: mark.time, x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 }];
+  }
+
+  const unique: VfxKeyframe[] = [];
+  for (const frame of keyframes) {
+    const previous = unique[unique.length - 1];
+    if (previous && Math.abs(previous.time - frame.time) < 1 / 120) unique[unique.length - 1] = frame;
+    else unique.push(frame);
+  }
+  return {
+    ...mark,
+    keyframes: unique,
+    ...(mark.keyframePath ? { keyframeMode: true } : {}),
+  };
+}
+
+function unwrapAngleNear(angle: number, reference: number): number {
+  return reference + ((angle - reference + 540) % 360) - 180;
+}
+
+function getRotationSegmentValues(
+  frames: readonly VfxKeyframe[],
+  index: number,
+  mark: VfxMark,
+): { previous: number; start: number; end: number; next: number } {
+  const start = frames[index];
+  const end = frames[index + 1];
+  if (!start || !end) {
+    const value = start ? keyframeValue(start, 'rotation', mark) : mark.rotation ?? 0;
+    return { previous: value, start: value, end: value, next: value };
+  }
+  const startValue = keyframeValue(start, 'rotation', mark);
+  const endValue = unwrapAngleNear(keyframeValue(end, 'rotation', mark), startValue);
+  const previousFrame = frames[index - 1];
+  const nextFrame = frames[index + 2];
+  const previous = previousFrame
+    ? unwrapAngleNear(keyframeValue(previousFrame, 'rotation', mark), startValue)
+    : startValue;
+  const next = nextFrame
+    ? unwrapAngleNear(keyframeValue(nextFrame, 'rotation', mark), endValue)
+    : endValue;
+  return { previous, start: startValue, end: endValue, next };
+}
+
+function interpolateKeyframeValue(
+  frames: readonly VfxKeyframe[],
+  index: number,
+  progress: number,
+  key: 'x' | 'y' | 'scale' | 'rotation',
+  mark: VfxMark,
+  rotations?: { previous: number; start: number; end: number; next: number },
+): number {
+  const start = frames[index];
+  const end = frames[index + 1];
+  if (!start || !end) return start ? keyframeValue(start, key, mark) : keyframeValue({ time: mark.time, x: mark.x, y: mark.y }, key, mark);
+  const startValue = key === 'rotation' ? rotations?.start ?? keyframeValue(start, key, mark) : keyframeValue(start, key, mark);
+  const endValue = key === 'rotation' ? rotations?.end ?? keyframeValue(end, key, mark) : keyframeValue(end, key, mark);
+  const previous = frames[index - 1];
+  const next = frames[index + 2];
+  const segmentDuration = Math.max(1e-6, end.time - start.time);
+  const previousValue = previous
+    ? key === 'rotation' ? rotations?.previous ?? keyframeValue(previous, key, mark) : keyframeValue(previous, key, mark)
+    : startValue;
+  const nextValue = next
+    ? key === 'rotation' ? rotations?.next ?? keyframeValue(next, key, mark) : keyframeValue(next, key, mark)
+    : endValue;
+  const previousDuration = previous ? Math.max(1e-6, end.time - previous.time) : segmentDuration;
+  const nextDuration = next ? Math.max(1e-6, next.time - start.time) : segmentDuration;
+  const startTangent = (endValue - previousValue) / previousDuration;
+  const endTangent = (nextValue - startValue) / nextDuration;
+  const t2 = progress * progress;
+  const t3 = t2 * progress;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + progress;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+  return h00 * startValue + h10 * segmentDuration * startTangent + h01 * endValue + h11 * segmentDuration * endTangent;
+}
+
+export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: number; y: number; scale: number; rotation: number } {
+  const frames = mark.keyframes;
+  // A lone default key is only the saved transform seed. Keep using the live
+  // mark coordinates so existing optical, pose, and face trackers still feed
+  // their per-frame positions into the renderer until the user authors motion.
+  if (frames?.length === 1 && !mark.keyframeMode && !mark.keyframePath) {
+    return { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
+  }
+  if (!frames?.length) {
+    const path = mark.keyframePath;
+    if (!path) return { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
+    const progress = path.duration > 0 ? Math.max(0, Math.min(1, (time - path.startTime) / path.duration)) : time < path.startTime ? 0 : 1;
+    const eased = path.easing === 'linear' ? progress : progress * progress * (3 - 2 * progress);
+    return {
+      x: path.startX + (path.endX - path.startX) * eased,
+      y: path.startY + (path.endY - path.startY) * eased,
+      scale: mark.scale ?? 1,
+      rotation: mark.rotation ?? 0,
+    };
+  }
+  if (time <= (frames[0]?.time ?? mark.time)) {
+    const first = frames[0];
+    return first ? {
+      x: first.x,
+      y: first.y,
+      scale: Math.max(0.2, Math.min(4, keyframeValue(first, 'scale', mark))),
+      rotation: keyframeValue(first, 'rotation', mark),
+    } : { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
+  }
+  const last = frames[frames.length - 1];
+  if (!last || time >= last.time) return last ? {
+    x: last.x,
+    y: last.y,
+    scale: Math.max(0.2, Math.min(4, keyframeValue(last, 'scale', mark))),
+    rotation: keyframeValue(last, 'rotation', mark),
+  } : { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
+
+  let low = 0;
+  let high = frames.length - 1;
+  while (low + 1 < high) {
+    const middle = Math.floor((low + high) * 0.5);
+    if ((frames[middle]?.time ?? Number.NEGATIVE_INFINITY) <= time) low = middle;
+    else high = middle;
+  }
+  const index = low;
+  const start = frames[index];
+  const end = frames[index + 1];
+  if (!start || !end) return { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
+  const progress = Math.max(0, Math.min(1, (time - start.time) / Math.max(1e-6, end.time - start.time)));
+  const rotations = getRotationSegmentValues(frames, index, mark);
+  return {
+    x: interpolateKeyframeValue(frames, index, progress, 'x', mark),
+    y: interpolateKeyframeValue(frames, index, progress, 'y', mark),
+    scale: Math.max(0.2, Math.min(4, interpolateKeyframeValue(frames, index, progress, 'scale', mark))),
+    rotation: interpolateKeyframeValue(frames, index, progress, 'rotation', mark, rotations),
+  };
 }
 
 export function getVfxMarkPositionAtTime(mark: VfxMark, time: number): { x: number; y: number } {
-  const path = mark.keyframePath;
-  if (!path) return { x: mark.x, y: mark.y };
-  const progress = path.duration > 0
-    ? Math.max(0, Math.min(1, (time - path.startTime) / path.duration))
-    : time < path.startTime ? 0 : 1;
-  const eased = path.easing === 'linear' ? progress : progress * progress * (3 - 2 * progress);
+  const transform = getVfxMarkTransformAtTime(mark, time);
+  return { x: transform.x, y: transform.y };
+}
+
+export function getVfxMarkVelocityAtTime(mark: VfxMark, time: number): { x: number; y: number } {
+  if (!mark.keyframeMode && !mark.keyframePath && (mark.keyframes?.length ?? 0) < 2) return { x: 0, y: 0 };
+  const halfFrame = 1 / 60;
+  const before = getVfxMarkTransformAtTime(mark, time - halfFrame);
+  const after = getVfxMarkTransformAtTime(mark, time + halfFrame);
+  const elapsed = halfFrame * 2;
+  return { x: (after.x - before.x) / elapsed, y: (after.y - before.y) / elapsed };
+}
+
+export function hasVfxMotionKeyframes(mark: VfxMark): boolean {
+  return !!mark.keyframeMode || !!mark.keyframePath || (mark.keyframes?.length ?? 0) > 1;
+}
+
+export function upsertVfxMarkKeyframe(mark: VfxMark, frame: VfxKeyframe): VfxMark {
+  const normalized = mark.keyframes?.length ? mark.keyframes : normalizeVfxMarkKeyframes(mark).keyframes ?? [];
+  const nextFrames = normalized.map((candidate) => ({ ...candidate }));
+  const matchingIndex = nextFrames.findIndex((candidate) => Math.abs(candidate.time - frame.time) < 1 / 120);
+  if (matchingIndex >= 0) nextFrames[matchingIndex] = { ...frame };
+  else nextFrames.push({ ...frame });
+  nextFrames.sort((left, right) => left.time - right.time);
+  const first = nextFrames[0] ?? frame;
+  const { keyframePath: _legacyPath, ...withoutLegacyPath } = mark;
   return {
-    x: path.startX + (path.endX - path.startX) * eased,
-    y: path.startY + (path.endY - path.startY) * eased,
+    ...withoutLegacyPath,
+    x: first.x,
+    y: first.y,
+    scale: first.scale ?? mark.scale ?? 1,
+    rotation: first.rotation ?? mark.rotation ?? 0,
+    keyframes: nextFrames,
+    keyframeMode: true,
+  };
+}
+
+export function replaceVfxMarkKeyframes(mark: VfxMark, frames: readonly VfxKeyframe[]): VfxMark {
+  if (!frames.length) return mark;
+  const startTime = frames[0]?.time ?? mark.time;
+  const endTime = frames[frames.length - 1]?.time ?? startTime;
+  const preserved = (mark.keyframes?.length ? mark.keyframes : normalizeVfxMarkKeyframes(mark).keyframes ?? [])
+    .filter((frame) => frame.time < startTime - 1 / 120 || frame.time > endTime + 1 / 120);
+  const combined = [...preserved.map((frame) => ({ ...frame })), ...frames.map((frame) => ({ ...frame }))]
+    .sort((left, right) => left.time - right.time);
+  const first = combined[0] ?? frames[0]!;
+  const { keyframePath: _legacyPath, ...withoutLegacyPath } = mark;
+  return {
+    ...withoutLegacyPath,
+    x: first.x,
+    y: first.y,
+    scale: first.scale ?? mark.scale ?? 1,
+    rotation: first.rotation ?? mark.rotation ?? 0,
+    keyframes: combined,
+    keyframeMode: true,
   };
 }
 
@@ -5179,6 +5394,20 @@ export function prepareStaticSurfaceWound(mark: VfxMark, width: number, height: 
       break;
     }
   }
+  // A tiny deterministic grain layer helps the pre-rendered decal share the
+  // footage texture without regenerating its geometry during playback.
+  context.save();
+  context.globalCompositeOperation = 'source-atop';
+  for (let index = 0; index < 120; index += 1) {
+    const seed = getMarkSeed(mark, 11003 + index * 13);
+    const x = (rnd(seed + 1) - 0.5) * extent * 1.82;
+    const y = (rnd(seed + 2) - 0.5) * extent * 1.82;
+    context.fillStyle = index % 2 === 0 ? 'rgba(255, 230, 224, 0.12)' : 'rgba(15, 4, 8, 0.15)';
+    context.beginPath();
+    context.arc(x, y, 0.22 + rnd(seed + 3) * 0.72, 0, Math.PI * 2);
+    context.fill();
+  }
+  context.restore();
   staticSurfaceWoundBitmaps.set(mark.id, { signature, canvas, extent });
 }
 
@@ -5198,6 +5427,7 @@ function drawCachedSurfaceWound(
   height: number,
   realisticBlend: boolean,
   particleBudget = 30,
+  velocity: { x: number; y: number } = { x: 0, y: 0 },
 ): number {
   const hasInitialBurst = mark.vfx === 'blood' || mark.vfx === 'squibHit';
   if (hasInitialBurst && elapsed < 0.15) {
@@ -5207,14 +5437,43 @@ function drawCachedSurfaceWound(
   prepareStaticSurfaceWound(mark, width, height);
   const wound = staticSurfaceWoundBitmaps.get(mark.id);
   if (!wound) return 0;
+  const lighting = realisticBlend ? sampleSurfaceLighting(ctx, mark.x, mark.y) : undefined;
+  const speed = Math.hypot(velocity.x, velocity.y);
+  const blurStep = speed > 20 ? Math.min(wound.extent * 0.16, speed / 30) : 0;
   ctx.save();
+  if (blurStep > 0) {
+    ctx.filter = `blur(${Math.min(2.4, blurStep * 0.18)}px)`;
+    ctx.globalCompositeOperation = realisticBlend ? 'multiply' : 'source-over';
+    for (let index = 3; index >= 1; index -= 1) {
+      const trailAlpha = realisticBlend ? 0.085 / index : 0.12 / index;
+      ctx.globalAlpha = trailAlpha;
+      ctx.drawImage(
+        wound.canvas,
+        mark.x - wound.extent - velocity.x / 30 * index,
+        mark.y - wound.extent - velocity.y / 30 * index,
+        wound.extent * 2,
+        wound.extent * 2,
+      );
+    }
+    ctx.filter = 'none';
+  }
   ctx.globalCompositeOperation = realisticBlend ? 'multiply' : 'source-over';
-  ctx.globalAlpha = realisticBlend ? 0.78 : 1;
+  ctx.globalAlpha = realisticBlend
+    ? 0.62 + (lighting ? (1 - lighting.luminance) * 0.2 : 0)
+    : 1;
   ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
   if (realisticBlend) {
-    ctx.globalCompositeOperation = 'overlay';
-    ctx.globalAlpha = 0.14;
+    ctx.globalCompositeOperation = 'soft-light';
+    ctx.globalAlpha = lighting ? 0.16 + (1 - lighting.luminance) * 0.1 : 0.22;
     ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+    ctx.globalCompositeOperation = 'overlay';
+    ctx.globalAlpha = lighting ? 0.09 + lighting.highlight * 0.12 : 0.14;
+    ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+    if (lighting && lighting.highlight > 0.08) {
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = Math.min(0.12, lighting.highlight * 0.16);
+      ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+    }
   }
   ctx.restore();
   return 0;
@@ -5401,11 +5660,12 @@ export function drawVfxMarks(frame: VfxFrame): void {
   let bloodParticleBudget = 120;
   let squibParticleBudget = 72;
   for (const sourceMark of marks) {
-    const position = getVfxMarkPositionAtTime(sourceMark, videoTime);
-    const m = sourceMark.keyframePath ? { ...sourceMark, ...position } : sourceMark;
-    const canUseTrackTargets = !sourceMark.keyframePath && !isStaticLockedWoundVfx(sourceMark.vfx);
+    const transform = getVfxMarkTransformAtTime(sourceMark, videoTime);
+    const m = { ...sourceMark, ...transform };
+    const canUseTrackTargets = !hasVfxMotionKeyframes(sourceMark) && !isStaticLockedWoundVfx(sourceMark.vfx);
     const surfaceTarget = canUseTrackTargets ? surfaceTargets?.get(sourceMark.id) : undefined;
     const bodyTarget = surfaceTarget || !canUseTrackTargets ? undefined : bodyTargets?.get(sourceMark.id);
+    const velocity = getVfxMarkVelocityAtTime(sourceMark, videoTime);
     const rawElapsed = videoTime - m.time;
     if (rawElapsed < 0) continue;
     if (m.vfx === 'title') {
@@ -5437,7 +5697,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         }
         break;
       case 'bulletHole':
-        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0);
+        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0, velocity);
         break;
       case 'teleport':
         if (e <= 1) drawTeleport(ctx, m.x, m.y, e, width, height);
@@ -5459,11 +5719,11 @@ export function drawVfxMarks(frame: VfxFrame): void {
         drawTelekinesis(ctx, m, e);
         break;
       case 'blood': {
-        bloodParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, bloodParticleBudget);
+        bloodParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, bloodParticleBudget, velocity);
         break;
       }
       case 'arterialPump': {
-        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget));
+        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget), velocity);
         const screenOrigin = new DOMPoint(m.x, m.y).matrixTransform(ctx.getTransform());
         const screenFloor = new DOMPoint(m.floorX ?? m.x, m.floorY ?? height * 0.84).matrixTransform(ctx.getTransform());
         ctx.save();
@@ -5484,11 +5744,11 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'objectRemoval':
         break;
       case 'squibHit':
-        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget));
+        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget), velocity);
         break;
       case 'zombieEyes':
       {
-        const target = (!surfaceTarget && !m.keyframePath ? faceTargets?.get(m.id) : undefined) ?? {
+        const target = (!surfaceTarget && !hasVfxMotionKeyframes(m) ? faceTargets?.get(m.id) : undefined) ?? {
           landmarks: createApproximateFaceLandmarks(m, width, height),
           landmarkIndex: m.faceAnchor?.landmarkIndex ?? 205,
         };
@@ -5499,7 +5759,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'greenVeins':
       case 'faceWound':
         ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
-        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0);
+        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0, velocity);
         break;
       case 'energyBlade':
         if (e <= 2.8) drawEnergyBlade(ctx, m, e);
@@ -5566,9 +5826,9 @@ export function drawVfxMarks(frame: VfxFrame): void {
       if (selected.vfx === 'title' && selectionTransform) {
         ctx.transform(selectionTransform.a, selectionTransform.b, selectionTransform.c, selectionTransform.d, selectionTransform.e, selectionTransform.f);
       }
-      const selectedPosition = getVfxMarkPositionAtTime(selected, videoTime);
-      const selectedMark = selected.keyframePath ? { ...selected, ...selectedPosition } : selected;
-      const canUseTrackTargets = !selected.keyframePath && !isStaticLockedWoundVfx(selected.vfx);
+      const selectedTransform = getVfxMarkTransformAtTime(selected, videoTime);
+      const selectedMark = { ...selected, ...selectedTransform };
+      const canUseTrackTargets = !hasVfxMotionKeyframes(selected) && !isStaticLockedWoundVfx(selected.vfx);
       const selectedSurfaceTarget = canUseTrackTargets ? surfaceTargets?.get(selected.id) : undefined;
       const selectedBodyTarget = selectedSurfaceTarget || !canUseTrackTargets ? undefined : bodyTargets?.get(selected.id);
       const selectedTarget = selectedSurfaceTarget ?? selectedBodyTarget;
@@ -5579,7 +5839,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
             y: selectedTarget.y,
           }
         : selectedMark;
-      const selectedFaceTarget = selected.keyframePath ? undefined : faceTargets?.get(selected.id);
+      const selectedFaceTarget = hasVfxMotionKeyframes(selected) ? undefined : faceTargets?.get(selected.id);
       const geometry = getVfxSelectionGeometry(selectionMark, width, height, selectedFaceTarget, selectedTarget);
       const handleSize = Math.max(12, Math.min(width, height) * 0.025);
       ctx.strokeStyle = '#67e8f9';

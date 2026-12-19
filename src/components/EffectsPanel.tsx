@@ -62,9 +62,14 @@ interface EffectsPanelProps {
   selectedTitle: VfxTitle | null;
   selectedMarkDuration: number | null;
   selectedMarkMaxDuration: number;
+  selectedMarkKeyframeCount: number;
   selectedMarkTransform: { rotation: number; flipX: boolean; flipY: boolean } | null;
+  canAutoTrackSelectedMark: boolean;
+  autoTrackBusy: boolean;
+  autoTrackProgress: number;
   keyframePathPending: boolean;
   onAnimateSelectedMark: () => void;
+  onAutoTrackSelectedMark: () => void;
   onSelectedMarkDurationChange: (duration: number) => void;
   onRotateSelectedMark: (degrees: number) => void;
   onFlipSelectedMark: (axis: 'x' | 'y') => void;
@@ -148,9 +153,14 @@ export default function EffectsPanel({
   selectedTitle,
   selectedMarkDuration,
   selectedMarkMaxDuration,
+  selectedMarkKeyframeCount,
   selectedMarkTransform,
+  canAutoTrackSelectedMark,
+  autoTrackBusy,
+  autoTrackProgress,
   keyframePathPending,
   onAnimateSelectedMark,
+  onAutoTrackSelectedMark,
   onSelectedMarkDurationChange,
   onRotateSelectedMark,
   onFlipSelectedMark,
@@ -198,7 +208,7 @@ export default function EffectsPanel({
       >
         <CircleCheck className="h-3.5 w-3.5 flex-shrink-0" />
         <span className="min-w-0 flex-1 truncate">
-          Motor v1.4.7 • Cero Temblor (Keyframes AE)
+          Motor v1.4.8 • Keyframes AE + Auto-Track
         </span>
       </div>
       {faceTrackingStatus !== 'idle' && (
@@ -251,6 +261,16 @@ export default function EffectsPanel({
                 {keyframePathPending ? '📍 Haz clic en destino (Punto B) · Cancelar' : '📍 Animar Movimiento (Punto A -> Punto B)'}
               </button>
               {keyframePathPending && <p className="text-[10px] leading-relaxed text-amber-100/70">El efecto comienza en su posición actual y termina en el punto que selecciones.</p>}
+              <button type="button" onClick={onAutoTrackSelectedMark} disabled={!canAutoTrackSelectedMark || autoTrackBusy} className="rounded-md border border-emerald-300/40 bg-emerald-500/10 px-3 py-2 text-left text-xs font-semibold text-emerald-100 transition enabled:hover:border-emerald-200 enabled:hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45">
+                {autoTrackBusy ? '🎯 Siguiendo cuerpo…' : '🎯 Auto-Seguir Cuerpo'}
+              </button>
+              <p className="text-[10px] leading-relaxed text-gray-400">Arrastra el efecto en distintos tiempos para añadir o corregir fotogramas clave automáticamente. {selectedMarkKeyframeCount} keyframe{selectedMarkKeyframeCount === 1 ? '' : 's'}.</p>
+              {autoTrackBusy && (
+                <div role="status" aria-live="polite" aria-label="Progreso de seguimiento corporal">
+                  <div className="mb-1 flex justify-between text-[10px] text-emerald-100/80"><span>Analizando la superficie</span><span className="font-mono tabular-nums">{Math.round(autoTrackProgress)}%</span></div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-night-950" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(autoTrackProgress)}><div className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-cyan-300 transition-[width] duration-150" style={{ width: `${Math.max(0, Math.min(100, autoTrackProgress))}%` }} /></div>
+                </div>
+              )}
             </div>
             {selectedMarkDuration !== null && (
               <label className="mt-3 block rounded-md border border-night-600 bg-night-900/80 px-2.5 py-2">

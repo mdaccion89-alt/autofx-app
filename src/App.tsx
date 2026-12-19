@@ -30,8 +30,10 @@ import {
   isOpticalSurfaceVfx,
   isOpticalSurfaceTrackableVfx,
   isStaticLockedWoundVfx,
-  getVfxMarkPositionAtTime,
-  getVfxScale,
+  hasVfxMotionKeyframes,
+  normalizeVfxMarkKeyframes,
+  getVfxMarkTransformAtTime,
+  replaceVfxMarkKeyframes,
   getVfxCamera,
   getHollywoodVfxPreset,
   getVfxPresetForMark,
@@ -42,6 +44,7 @@ import {
   playVfxSound,
   sampleChromaColor,
   trackOpticalSurface,
+  upsertVfxMarkKeyframe,
   type ChromaKeyConfig,
   type FaceLandmarkPoint,
   type FaceVfxTarget,
@@ -52,8 +55,8 @@ import {
   type FiringAngle,
   type HollywoodVfxPreset,
   type VfxId,
+  type VfxKeyframe,
   type VfxMark,
-  type VfxKeyframePath,
   type VfxTelekinesisSource,
   type ObjectRemovalSelection,
   type VfxTitle,
@@ -222,7 +225,7 @@ interface ObjectRemovalDraft {
 }
 
 function usesMotionTracking(mark: VfxMark): boolean {
-  return !mark.keyframePath && !isStaticLockedWoundVfx(mark.vfx)
+  return !hasVfxMotionKeyframes(mark) && !isStaticLockedWoundVfx(mark.vfx)
     && !isOpticalSurfaceVfx(mark.vfx) && isMotionTrackableVfx(mark.vfx) && (mark.motionTrack ?? false);
 }
 
@@ -1019,6 +1022,8 @@ export default function App() {
   const [isAutoEditing, setIsAutoEditing] = useState(false);
   const [autoEditMessage, setAutoEditMessage] = useState('');
   const [autoEditProgress, setAutoEditProgress] = useState(0);
+  const [autoTrackBusy, setAutoTrackBusy] = useState(false);
+  const [autoTrackProgress, setAutoTrackProgress] = useState(0);
   const [autoEditToast, setAutoEditToast] = useState('');
   const [autoEditStyle, setAutoEditStyle] = useState<AutoEditStyle>('action');
   const [faceTrackingStatus, setFaceTrackingStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -1048,6 +1053,7 @@ export default function App() {
   const [chromaEyedropperActive, setChromaEyedropperActive] = useState(false);
   const [chromaBackgroundName, setChromaBackgroundName] = useState('');
   const [vfxMarks, setVfxMarks] = useState<VfxMark[]>([]);
+  const autoTrackBusyRef = useRef(false);
   const [segments, setSegments] = useState<VideoSegment[]>([]);
   const [selectedSegmentId, setSelectedSegmentId] = useState<number | null>(null);
   const [selectedAudioClipId, setSelectedAudioClipId] = useState<number | null>(null);
@@ -1852,7 +1858,7 @@ export default function App() {
         ctx.restore();
       }
 
-      const activeSurfaceMarks = marksRef.current.filter((mark) => !mark.keyframePath && isOpticalSurfaceTrackableVfx(mark.vfx)
+      const activeSurfaceMarks = marksRef.current.filter((mark) => !hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)
         && time >= mark.time
         && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY));
       const surfaceTargets = new Map<number, VfxSurfaceTarget>();
@@ -1861,7 +1867,7 @@ export default function App() {
         if (target) surfaceTargets.set(mark.id, target);
       }
       const shouldTrack = marksRef.current.some(
-        (mark) => (usesMotionTracking(mark) || (!mark.keyframePath && isOpticalSurfaceTrackableVfx(mark.vfx)))
+        (mark) => (usesMotionTracking(mark) || (!hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)))
           && time >= mark.time
           && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY),
       );
@@ -2021,7 +2027,7 @@ export default function App() {
       // Marcas VFX se dibujan sin la transformación de cámara, en coordenadas del video
       const faceTargets = new Map<number, FaceVfxTarget>();
       for (const mark of frameMarks) {
-        if (!isFaceVfx(mark.vfx) || mark.keyframePath || isOpticalSurfaceVfx(mark.vfx) || time < mark.time || faceLandmarksRef.current.length === 0) continue;
+        if (!isFaceVfx(mark.vfx) || hasVfxMotionKeyframes(mark) || isOpticalSurfaceVfx(mark.vfx) || time < mark.time || faceLandmarksRef.current.length === 0) continue;
         const anchor = mark.faceAnchor ?? createFaceVfxAnchor(faceLandmarksRef.current, mark.x, mark.y, w, h);
         let tracker = faceTrackersRef.current.get(mark.id);
         if (!tracker) {
@@ -2449,7 +2455,7 @@ export default function App() {
     setAudioTrack(snapshot.audioTrack ? { ...snapshot.audioTrack, clips: snapshot.audioTrack.clips?.map((clip) => ({ ...clip })) } : null);
     setVfxMarks([...snapshot.vfxMarks]);
     const trackedMarkIds = new Set(snapshot.vfxMarks.filter(usesMotionTracking).map((mark) => mark.id));
-    const faceTrackedMarkIds = new Set(snapshot.vfxMarks.filter((mark) => isFaceVfx(mark.vfx) && !mark.keyframePath && !isOpticalSurfaceVfx(mark.vfx)).map((mark) => mark.id));
+    const faceTrackedMarkIds = new Set(snapshot.vfxMarks.filter((mark) => isFaceVfx(mark.vfx) && !hasVfxMotionKeyframes(mark) && !isOpticalSurfaceVfx(mark.vfx)).map((mark) => mark.id));
     motionTrackersRef.current = new Map(Array.from(snapshot.motionTrackers)
       .filter(([id]) => trackedMarkIds.has(id))
       .map(([id, tracker]) => [id, { ...tracker, template: new Uint8Array(tracker.template) }]));
@@ -2457,7 +2463,7 @@ export default function App() {
     opticalSurfaceTrackersRef.current.clear();
     surfaceTargetsRef.current.clear();
     for (const mark of snapshot.vfxMarks) {
-      if (isOpticalSurfaceTrackableVfx(mark.vfx) && !mark.keyframePath && mark.surfaceTrack) {
+      if (isOpticalSurfaceTrackableVfx(mark.vfx) && !hasVfxMotionKeyframes(mark) && mark.surfaceTrack) {
         opticalSurfaceAnchorsRef.current.set(mark.id, mark.surfaceTrack);
         const tracker = createInitialOpticalSurfaceState(mark.surfaceTrack, mark.time);
         opticalSurfaceTrackersRef.current.set(mark.id, tracker);
@@ -2840,6 +2846,13 @@ export default function App() {
           x: Math.max(0, Math.min(currentCanvas.width, x)),
           y: Math.max(0, Math.min(currentCanvas.height, y)),
           time,
+          keyframes: [{
+            time,
+            x: Math.max(0, Math.min(currentCanvas.width, x)),
+            y: Math.max(0, Math.min(currentCanvas.height, y)),
+            scale: 1,
+            rotation: 0,
+          }],
           ...(vfx === 'muzzle' ? { weapon: activeWeapon, firingAngle: activeFiringAngle, burstMode: activeBurstMode } : {}),
           motionTrack: automaticEffectIntegrationRef.current && !isOpticalSurfaceVfx(vfx) && isMotionTrackableVfx(vfx),
           realisticBlend: automaticEffectIntegrationRef.current,
@@ -3044,7 +3057,7 @@ export default function App() {
     if (selectedId === null) return;
     const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
     if (!mark) return;
-    const shouldTrack = enabled && !mark.keyframePath && !isStaticLockedWoundVfx(mark.vfx)
+    const shouldTrack = enabled && !hasVfxMotionKeyframes(mark) && !isStaticLockedWoundVfx(mark.vfx)
       && !isOpticalSurfaceVfx(mark.vfx) && isMotionTrackableVfx(mark.vfx);
     setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id
       ? { ...candidate, realisticBlend: enabled, motionTrack: shouldTrack }
@@ -3161,6 +3174,13 @@ export default function App() {
         x: telekinesisSource?.x ?? normalizedX,
         y: telekinesisSource?.y ?? normalizedY,
         time: placementTime,
+        keyframes: [{
+          time: placementTime,
+          x: telekinesisSource?.x ?? normalizedX,
+          y: telekinesisSource?.y ?? normalizedY,
+          scale: 1,
+          rotation: 0,
+        }],
         duration: markDuration,
           ...(activeVfx === 'muzzle' ? { weapon: activeWeapon, burstMode: activeBurstMode } : {}),
         ...(activeVfx === 'muzzle' ? { firingAngle: activeFiringAngle } : {}),
@@ -3290,7 +3310,7 @@ export default function App() {
       video.currentTime = startTime;
       setCurrentTime(startTime);
     }
-    const start = getVfxMarkPositionAtTime(mark, startTime);
+    const start = getVfxMarkTransformAtTime(mark, startTime);
     pendingKeyframePathRef.current = { markId: mark.id, startX: start.x, startY: start.y, startTime };
     setPendingKeyframePathMarkId(mark.id);
     setActiveVfx(null);
@@ -3317,14 +3337,20 @@ export default function App() {
     }
     const available = Number.isFinite(duration) ? Math.max(0, duration - pending.startTime) : 1.5;
     const pathDuration = Math.max(0.2, Math.min(1.5, available || 1.5));
-    const keyframePath: VfxKeyframePath = {
-      startX: pending.startX,
-      startY: pending.startY,
-      endX: destination.x,
-      endY: destination.y,
-      startTime: pending.startTime,
-      duration: pathDuration,
-      easing: 'easeInOut',
+    const startingTransform = getVfxMarkTransformAtTime(mark, pending.startTime);
+    const startKeyframe: VfxKeyframe = {
+      time: pending.startTime,
+      x: pending.startX,
+      y: pending.startY,
+      scale: startingTransform.scale,
+      rotation: startingTransform.rotation,
+    };
+    const endKeyframe: VfxKeyframe = {
+      time: pending.startTime + pathDuration,
+      x: destination.x,
+      y: destination.y,
+      scale: startingTransform.scale,
+      rotation: startingTransform.rotation,
     };
     const maxDuration = Math.max(0.2, duration - mark.time);
     const currentDuration = mark.vfx === 'title'
@@ -3332,16 +3358,20 @@ export default function App() {
       : mark.duration ?? getVfxDefaultDuration(mark.vfx, maxDuration);
     const neededDuration = Math.max(0.2, pending.startTime + pathDuration - mark.time);
     const nextDuration = Math.min(maxDuration, Math.max(currentDuration, neededDuration));
-    setVfxMarks((previous) => previous.map((candidate) => candidate.id !== mark.id ? candidate : {
-      ...candidate,
-      keyframePath,
-      motionTrack: false,
-      surfaceTrack: undefined,
-      bodyAnchor: undefined,
-      faceAnchor: undefined,
-      ...(candidate.vfx === 'title' && candidate.title
-        ? { title: { ...candidate.title, duration: nextDuration } }
-        : { duration: nextDuration }),
+    setVfxMarks((previous) => previous.map((candidate) => {
+      if (candidate.id !== mark.id) return candidate;
+      const withStart = upsertVfxMarkKeyframe(candidate, startKeyframe);
+      const withEnd = upsertVfxMarkKeyframe(withStart, endKeyframe);
+      return {
+        ...withEnd,
+        motionTrack: false,
+        surfaceTrack: undefined,
+        bodyAnchor: undefined,
+        faceAnchor: undefined,
+        ...(candidate.vfx === 'title' && candidate.title
+          ? { title: { ...candidate.title, duration: nextDuration } }
+          : { duration: nextDuration }),
+      };
     }));
     motionTrackersRef.current.delete(mark.id);
     trackedPositionsRef.current.delete(mark.id);
@@ -3357,6 +3387,138 @@ export default function App() {
     return true;
   };
 
+  const autoTrackSelectedWound = async () => {
+    if (autoTrackBusyRef.current || isAutoEditing || isExporting) return;
+    const selectedId = selectedVfxMarkIdRef.current;
+    const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!mark || !video || !canvas || !isStaticLockedWoundVfx(mark.vfx) || !video.src || video.duration <= 0) return;
+
+    const markDuration = mark.duration ?? getVfxDefaultDuration(mark.vfx, Math.max(0.2, video.duration - mark.time));
+    const startTime = Math.max(0, Math.min(mark.time, video.duration));
+    const endTime = Math.max(startTime, Math.min(video.duration, mark.time + markDuration));
+    if (endTime - startTime < 0.04) return;
+
+    const originalTime = video.currentTime;
+    const wasPlaying = playbackActiveRef.current;
+    const priorDirection = playbackDirectionRef.current;
+    const priorShuttle = playbackShuttleMultiplierRef.current;
+    pendingKeyframePathRef.current = null;
+    setPendingKeyframePathMarkId(null);
+    autoTrackBusyRef.current = true;
+    setAutoTrackBusy(true);
+    setAutoTrackProgress(0);
+    video.pause();
+    audioElementRef.current?.pause();
+    playbackActiveRef.current = false;
+    playbackFrameTimestampRef.current = null;
+    setIsPlaying(false);
+
+    const scratch = document.createElement('canvas');
+    scratch.width = canvas.width;
+    scratch.height = canvas.height;
+    const scratchContext = scratch.getContext('2d', { willReadFrequently: true });
+    const times: number[] = [startTime];
+    for (let time = startTime + 0.15; time < endTime - 0.001; time += 0.15) times.push(time);
+    if (endTime - (times[times.length - 1] ?? startTime) > 0.001) times.push(endTime);
+    const keyframes: VfxKeyframe[] = [];
+    let anchor: OpticalSurfaceAnchor | null = null;
+    let tracker: OpticalSurfaceTrackerState | null = null;
+    const baseTransform = getVfxMarkTransformAtTime(mark, startTime);
+
+    const seekTo = (targetTime: number) => new Promise<void>((resolve, reject) => {
+      if (Math.abs(video.currentTime - targetTime) < 0.001 && video.readyState >= 2) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        video.removeEventListener('seeked', onSeeked);
+        if (error) reject(error);
+        else resolve();
+      };
+      const onSeeked = () => finish();
+      const timeout = window.setTimeout(() => finish(new Error('El video tardó demasiado en buscar un fotograma.')), 2500);
+      video.addEventListener('seeked', onSeeked, { once: true });
+      try {
+        video.currentTime = targetTime;
+      } catch {
+        finish(new Error('No se pudo leer el fotograma del video.'));
+      }
+    });
+
+    try {
+      if (!scratchContext) throw new Error('No se pudo preparar el lienzo de seguimiento.');
+      for (let index = 0; index < times.length; index += 1) {
+        const sampleTime = times[index] ?? startTime;
+        await seekTo(sampleTime);
+        setCurrentTime(video.currentTime);
+        const camera = computeCameraTransform(overlayRef.current, sampleTime, shakeRef.current);
+        const vfxCamera = getVfxCamera(marksRef.current, sampleTime);
+        const transform = new DOMMatrix()
+          .translate(canvas.width / 2 + camera.offsetX + vfxCamera.shakeX, canvas.height / 2 + camera.offsetY + vfxCamera.shakeY)
+          .scale(camera.scale * vfxCamera.zoom, camera.scale * vfxCamera.zoom)
+          .translate(-canvas.width / 2, -canvas.height / 2);
+        scratchContext.setTransform(1, 0, 0, 1, 0, 0);
+        scratchContext.clearRect(0, 0, scratch.width, scratch.height);
+        scratchContext.setTransform(transform);
+        drawVideoCoverFrame(scratchContext, video, scratch.width, scratch.height);
+        scratchContext.setTransform(1, 0, 0, 1, 0, 0);
+        const image = scratchContext.getImageData(0, 0, scratch.width, scratch.height);
+
+        if (index === 0) {
+          anchor = createOpticalSurfaceAnchor(image, baseTransform.x, baseTransform.y, mark.vfx);
+          if (!anchor) throw new Error('No se encontraron suficientes detalles cerca de la herida para seguirla.');
+          tracker = createInitialOpticalSurfaceState(anchor, sampleTime);
+        } else if (anchor && tracker) {
+          tracker = trackOpticalSurface(createSurfaceLumaPyramid(image), anchor, tracker, sampleTime);
+        }
+
+        if (!tracker) throw new Error('No se pudo iniciar el seguimiento de la superficie.');
+        const target = tracker.target;
+        keyframes.push({
+          time: sampleTime,
+          x: target.x,
+          y: target.y,
+          scale: Math.max(0.2, Math.min(4, baseTransform.scale * target.scale)),
+          rotation: baseTransform.rotation + target.rotation * 180 / Math.PI,
+        });
+        setAutoTrackProgress(Math.round((index + 1) / times.length * 100));
+      }
+
+      setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id
+        ? { ...replaceVfxMarkKeyframes(candidate, keyframes), motionTrack: false, surfaceTrack: undefined, bodyAnchor: undefined, faceAnchor: undefined }
+        : candidate));
+      motionTrackersRef.current.delete(mark.id);
+      trackedPositionsRef.current.delete(mark.id);
+      faceTrackersRef.current.delete(mark.id);
+      latestFaceTargetsRef.current.delete(mark.id);
+      opticalSurfaceAnchorsRef.current.delete(mark.id);
+      opticalSurfaceTrackersRef.current.delete(mark.id);
+      surfaceTargetsRef.current.delete(mark.id);
+      latestTrackingFrameRef.current = null;
+    } catch (error) {
+      setProjectError(error instanceof Error ? error.message : 'No se pudo generar el seguimiento del cuerpo.');
+    } finally {
+      if (Math.abs(video.currentTime - originalTime) > 0.001) {
+        try { video.currentTime = originalTime; } catch { /* Keep the last valid preview frame. */ }
+      }
+      setCurrentTime(originalTime);
+      if (wasPlaying) startTimelinePlayback(priorDirection, priorShuttle);
+      else {
+        video.pause();
+        setIsPlaying(false);
+      }
+      autoTrackBusyRef.current = false;
+      setAutoTrackBusy(false);
+      setAutoTrackProgress(0);
+    }
+  };
+
   const findMarkAtPoint = (x: number, y: number): { mark: VfxMark; mode: 'move' | 'resize' | 'rotate' } | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
@@ -3366,14 +3528,15 @@ export default function App() {
     const toScreenX = (canvasX: number) => (canvasX / canvas.width) * rect.width;
     const toScreenY = (canvasY: number) => (canvasY / canvas.height) * rect.height;
     if (selected) {
-      const surfacePosition = !selected.keyframePath && isOpticalSurfaceTrackableVfx(selected.vfx)
+      const transform = getVfxMarkTransformAtTime(selected, playheadTime);
+      const surfacePosition = !hasVfxMotionKeyframes(selected) && isOpticalSurfaceTrackableVfx(selected.vfx)
         ? surfaceTargetsRef.current.get(selected.id)
         : undefined;
-      const position = selected.keyframePath
-        ? getVfxMarkPositionAtTime(selected, playheadTime)
-        : surfacePosition ?? (usesMotionTracking(selected) ? trackedPositionsRef.current.get(selected.id) : undefined) ?? selected;
-      const positioned = { ...selected, x: position.x, y: position.y };
-      const selectedFaceTarget = selected.keyframePath ? undefined : latestFaceTargetsRef.current.get(selected.id);
+      const position = hasVfxMotionKeyframes(selected)
+        ? transform
+        : surfacePosition ?? (usesMotionTracking(selected) ? trackedPositionsRef.current.get(selected.id) : undefined) ?? transform;
+      const positioned = { ...selected, ...transform, x: position.x, y: position.y };
+      const selectedFaceTarget = hasVfxMotionKeyframes(selected) ? undefined : latestFaceTargetsRef.current.get(selected.id);
       const geometry = getVfxSelectionGeometry(positioned, canvas.width, canvas.height, selectedFaceTarget, surfacePosition);
       const handleRadius = 14;
       const handleContains = (handle: { x: number; y: number }) => {
@@ -3387,14 +3550,15 @@ export default function App() {
 
     for (let i = marksRef.current.length - 1; i >= 0; i -= 1) {
       const mark = marksRef.current[i];
-      const surfacePosition = !mark.keyframePath && isOpticalSurfaceTrackableVfx(mark.vfx)
+      const transform = getVfxMarkTransformAtTime(mark, playheadTime);
+      const surfacePosition = !hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)
         ? surfaceTargetsRef.current.get(mark.id)
         : undefined;
-      const position = mark.keyframePath
-        ? getVfxMarkPositionAtTime(mark, playheadTime)
-        : surfacePosition ?? (usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined) ?? mark;
-      const positioned = { ...mark, x: position.x, y: position.y };
-      const faceTarget = mark.keyframePath ? undefined : latestFaceTargetsRef.current.get(mark.id);
+      const position = hasVfxMotionKeyframes(mark)
+        ? transform
+        : surfacePosition ?? (usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined) ?? transform;
+      const positioned = { ...mark, ...transform, x: position.x, y: position.y };
+      const faceTarget = hasVfxMotionKeyframes(mark) ? undefined : latestFaceTargetsRef.current.get(mark.id);
       const geometry = getVfxSelectionGeometry(positioned, canvas.width, canvas.height, faceTarget, surfacePosition);
       const insideBounds = isPointInPolygon(x, y, geometry.corners);
       const dx = toScreenX(position.x - x);
@@ -3412,9 +3576,13 @@ export default function App() {
     if (!hit) return;
     const { mark, mode } = hit;
 
-    const position = surfaceTargetsRef.current.get(mark.id)
-      ?? (usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined)
-      ?? mark;
+    const currentTime = videoRef.current?.currentTime ?? mark.time;
+    const transform = getVfxMarkTransformAtTime(mark, currentTime);
+    const position = hasVfxMotionKeyframes(mark)
+      ? transform
+      : surfaceTargetsRef.current.get(mark.id)
+        ?? (usesMotionTracking(mark) ? trackedPositionsRef.current.get(mark.id) : undefined)
+        ?? transform;
     draggingMarkRef.current = {
       id: mark.id,
       pointerId: event.pointerId,
@@ -3423,9 +3591,9 @@ export default function App() {
       pointerStartY: point.y,
       markStartX: position.x,
       markStartY: position.y,
-      markStartScale: getVfxScale(mark),
+      markStartScale: transform.scale,
       pointerStartDistance: Math.max(1, Math.hypot(point.x - position.x, point.y - position.y)),
-      markStartRotation: mark.rotation ?? 0,
+      markStartRotation: transform.rotation,
       rotationPointerStartAngle: Math.atan2(point.y - position.y, point.x - position.x),
       faceOffsetStartX: mark.faceOffsetX ?? 0,
       faceOffsetStartY: mark.faceOffsetY ?? 0,
@@ -3463,63 +3631,62 @@ export default function App() {
         Math.cos(currentPointerAngle - drag.rotationPointerStartAngle),
       ) * 180 / Math.PI;
       const rotation = (drag.markStartRotation + angleDelta + 360) % 360;
-      setVfxMarks((previous) => previous.map((mark) => mark.id === drag.id ? { ...mark, rotation } : mark));
+      const keyTime = videoRef.current?.currentTime ?? 0;
+      setVfxMarks((previous) => previous.map((mark) => {
+        if (mark.id !== drag.id) return mark;
+        const transform = getVfxMarkTransformAtTime(mark, keyTime);
+        return upsertVfxMarkKeyframe(mark, { time: keyTime, x: transform.x, y: transform.y, scale: transform.scale, rotation });
+      }));
       return;
     }
     if (drag.mode === 'resize') {
       const scale = Math.max(0.2, Math.min(4, drag.markStartScale * (Math.hypot(point.x - drag.markStartX, point.y - drag.markStartY) / drag.pointerStartDistance)));
-      setVfxMarks((previous) => previous.map((mark) => mark.id === drag.id ? { ...mark, scale } : mark));
+      const keyTime = videoRef.current?.currentTime ?? 0;
+      setVfxMarks((previous) => previous.map((mark) => {
+        if (mark.id !== drag.id) return mark;
+        const transform = getVfxMarkTransformAtTime(mark, keyTime);
+        return upsertVfxMarkKeyframe(mark, { time: keyTime, x: transform.x, y: transform.y, scale, rotation: transform.rotation });
+      }));
       return;
     }
     const x = Math.max(0, Math.min(canvas.width, drag.markStartX + point.x - drag.pointerStartX));
     const y = Math.max(0, Math.min(canvas.height, drag.markStartY + point.y - drag.pointerStartY));
-    const deltaX = x - drag.markStartX;
-    const deltaY = y - drag.markStartY;
-    trackedPositionsRef.current.set(drag.id, { x, y });
     const movingMark = marksRef.current.find((mark) => mark.id === drag.id);
-    if (movingMark && isOpticalSurfaceTrackableVfx(movingMark.vfx)) {
+    if (movingMark) {
+      motionTrackersRef.current.delete(drag.id);
+      trackedPositionsRef.current.delete(drag.id);
+      opticalSurfaceAnchorsRef.current.delete(drag.id);
       opticalSurfaceTrackersRef.current.delete(drag.id);
       surfaceTargetsRef.current.delete(drag.id);
+      faceTrackersRef.current.delete(drag.id);
+      latestFaceTargetsRef.current.delete(drag.id);
     }
-    const tracker = motionTrackersRef.current.get(drag.id);
-    if (tracker) {
-      const mark = marksRef.current.find((candidate) => candidate.id === drag.id);
-      const trackerPoint = mark?.vfx === 'objectRemoval'
-        ? mapVideoPointToRender(x, y, renderTransformRef.current)
-        : { x, y };
-      tracker.x = trackerPoint.x;
-      tracker.y = trackerPoint.y;
-    }
+    const keyTime = videoRef.current?.currentTime ?? 0;
     setVfxMarks((previous) => previous.map((mark) => {
       if (mark.id !== drag.id) return mark;
-      const targetOffsetX = mark.telekinesis ? mark.telekinesis.targetX - mark.x : 0;
-      const targetOffsetY = mark.telekinesis ? mark.telekinesis.targetY - mark.y : 0;
-      const nextX = mark.keyframePath ? mark.x + deltaX : x;
-      const nextY = mark.keyframePath ? mark.y + deltaY : y;
+      const transform = getVfxMarkTransformAtTime(mark, keyTime);
+      const deltaX = x - transform.x;
+      const deltaY = y - transform.y;
+      const targetOffsetX = mark.telekinesis ? mark.telekinesis.targetX - transform.x : 0;
+      const targetOffsetY = mark.telekinesis ? mark.telekinesis.targetY - transform.y : 0;
+      const keyedMark = upsertVfxMarkKeyframe(mark, { time: keyTime, x, y, scale: transform.scale, rotation: transform.rotation });
       return {
-        ...mark,
-        x: nextX,
-        y: nextY,
-        ...(mark.keyframePath ? {
-          keyframePath: {
-            ...mark.keyframePath,
-            startX: mark.keyframePath.startX + deltaX,
-            startY: mark.keyframePath.startY + deltaY,
-            endX: mark.keyframePath.endX + deltaX,
-            endY: mark.keyframePath.endY + deltaY,
-          },
-        } : {}),
-        ...(mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' || mark.vfx === 'blood' ? { burstX: nextX, burstY: nextY } : {}),
+        ...keyedMark,
+        motionTrack: false,
+        surfaceTrack: undefined,
+        bodyAnchor: undefined,
+        faceAnchor: undefined,
+        ...(Math.abs(keyTime - mark.time) < 0.04 && (mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' || mark.vfx === 'blood') ? { burstX: x, burstY: y } : {}),
         ...(isFaceVfx(mark.vfx) && !isOpticalSurfaceVfx(mark.vfx)
-          ? { faceOffsetX: drag.faceOffsetStartX + deltaX, faceOffsetY: drag.faceOffsetStartY + deltaY }
+          ? { faceOffsetX: drag.faceOffsetStartX + x - drag.markStartX, faceOffsetY: drag.faceOffsetStartY + y - drag.markStartY }
           : {}),
         ...(mark.objectRemoval
           ? {
               objectRemoval: {
                 ...mark.objectRemoval,
                 points: mark.objectRemoval.points.map((selectionPoint) => ({
-                  x: selectionPoint.x + x - mark.x,
-                  y: selectionPoint.y + y - mark.y,
+                  x: selectionPoint.x + deltaX,
+                  y: selectionPoint.y + deltaY,
                 })),
               },
             }
@@ -3541,52 +3708,13 @@ export default function App() {
     const drag = draggingMarkRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     updateMarkDrag(event);
-    const point = canvasPointWithoutCamera(event.clientX, event.clientY);
-    const tracker = drag.mode === 'move' ? motionTrackersRef.current.get(drag.id) : null;
-    const frame = latestTrackingFrameRef.current?.image;
-    if (tracker && point && frame) {
-      const canvas = canvasRef.current;
-      if (canvas) {
-        const x = Math.max(0, Math.min(canvas.width, drag.markStartX + point.x - drag.pointerStartX));
-        const y = Math.max(0, Math.min(canvas.height, drag.markStartY + point.y - drag.pointerStartY));
-        const mark = marksRef.current.find((candidate) => candidate.id === drag.id);
-        const trackerPoint = mark?.vfx === 'objectRemoval'
-          ? mapVideoPointToRender(x, y, renderTransformRef.current)
-          : { x, y };
-        tracker.template = captureMotionTemplate(frame, trackerPoint.x, trackerPoint.y) ?? tracker.template;
-        tracker.x = trackerPoint.x;
-        tracker.y = trackerPoint.y;
-        tracker.lastVideoTime = videoRef.current?.currentTime ?? tracker.lastVideoTime;
-        tracker.velocityX = 0;
-        tracker.velocityY = 0;
-        tracker.misses = 0;
-        tracker.confidence = 1;
-        trackedPositionsRef.current.set(drag.id, { x, y });
-      }
-    }
-    if (drag.mode === 'move' && point) {
-      const canvas = canvasRef.current;
-      const video = videoRef.current;
-      const movedMark = marksRef.current.find((candidate) => candidate.id === drag.id);
-      if (canvas && video && movedMark && !movedMark.keyframePath && isOpticalSurfaceTrackableVfx(movedMark.vfx)) {
-        const x = Math.max(0, Math.min(canvas.width, drag.markStartX + point.x - drag.pointerStartX));
-        const y = Math.max(0, Math.min(canvas.height, drag.markStartY + point.y - drag.pointerStartY));
-        let image = latestTrackingFrameRef.current?.time === video.currentTime ? latestTrackingFrameRef.current.image : undefined;
-        if (!image) {
-          try { image = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height); } catch { image = undefined; }
-        }
-        const anchor = image ? createOpticalSurfaceAnchor(image, x, y, movedMark.vfx) : null;
-        if (anchor) {
-          opticalSurfaceAnchorsRef.current.set(drag.id, anchor);
-          const nextState = createInitialOpticalSurfaceState(anchor, video.currentTime);
-          opticalSurfaceTrackersRef.current.set(drag.id, nextState);
-          surfaceTargetsRef.current.set(drag.id, nextState.target);
-          setVfxMarks((previous) => previous.map((candidate) => candidate.id === drag.id
-            ? { ...candidate, surfaceTrack: anchor }
-            : candidate));
-        }
-      }
-    }
+    motionTrackersRef.current.delete(drag.id);
+    trackedPositionsRef.current.delete(drag.id);
+    opticalSurfaceAnchorsRef.current.delete(drag.id);
+    opticalSurfaceTrackersRef.current.delete(drag.id);
+    surfaceTargetsRef.current.delete(drag.id);
+    faceTrackersRef.current.delete(drag.id);
+    latestFaceTargetsRef.current.delete(drag.id);
     draggingMarkRef.current = null;
     suppressCanvasClickRef.current = true;
     window.setTimeout(() => {
@@ -3609,6 +3737,7 @@ export default function App() {
         y: point.y,
         time: video.currentTime,
         scale: 1,
+        keyframes: [{ time: video.currentTime, x: point.x, y: point.y, scale: 1, rotation: 0 }],
         title: { ...title, duration: Math.max(0.2, Math.min(title.duration, availableDuration)) },
         realisticBlend: automaticEffectIntegrationRef.current,
         motionTrack: false,
@@ -3866,6 +3995,9 @@ export default function App() {
             endY: mark.keyframePath.endY * scaleY,
           },
         } : {}),
+        ...(mark.keyframes ? {
+          keyframes: mark.keyframes.map((frame) => ({ ...frame, x: frame.x * scaleX, y: frame.y * scaleY })),
+        } : {}),
         ...(mark.telekinesis
           ? {
               telekinesis: {
@@ -3980,7 +4112,7 @@ export default function App() {
       opticalSurfaceTrackersRef.current.clear();
       surfaceTargetsRef.current.clear();
       for (const mark of restoredMarks) {
-        if (!isOpticalSurfaceTrackableVfx(mark.vfx) || mark.keyframePath || !mark.surfaceTrack) continue;
+        if (!isOpticalSurfaceTrackableVfx(mark.vfx) || hasVfxMotionKeyframes(mark) || !mark.surfaceTrack) continue;
         opticalSurfaceAnchorsRef.current.set(mark.id, mark.surfaceTrack);
         const tracker = createInitialOpticalSurfaceState(mark.surfaceTrack, mark.time);
         opticalSurfaceTrackersRef.current.set(mark.id, tracker);
@@ -3996,7 +4128,7 @@ export default function App() {
       segmentIdCounter.current = Math.max(0, ...restoredSegments.map((segment) => segment.id));
       vfxIdCounter.current = Math.max(0, ...restoredMarks.map((mark) => mark.id));
       const restoredTrackedMarkIds = new Set(restoredMarks.filter(usesMotionTracking).map((mark) => mark.id));
-      const restoredFaceMarkIds = new Set(restoredMarks.filter((mark) => isFaceVfx(mark.vfx) && !mark.keyframePath && !isOpticalSurfaceVfx(mark.vfx)).map((mark) => mark.id));
+      const restoredFaceMarkIds = new Set(restoredMarks.filter((mark) => isFaceVfx(mark.vfx) && !hasVfxMotionKeyframes(mark) && !isOpticalSurfaceVfx(mark.vfx)).map((mark) => mark.id));
       motionTrackersRef.current = new Map<number, MotionTrackerState>(state.motionTrackers.map(([id, tracker]) => [id, {
         ...tracker,
         template: Uint8Array.from(tracker.template),
@@ -4856,12 +4988,19 @@ export default function App() {
             const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
             return selected ? Math.max(0.2, duration - selected.time) : 0.2;
           })()}
+          selectedMarkKeyframeCount={vfxMarks.find((mark) => mark.id === selectedVfxMarkId)?.keyframes?.length ?? 0}
           selectedMarkTransform={(() => {
             const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
-            return selected ? { rotation: selected.rotation ?? 0, flipX: selected.flipX ?? false, flipY: selected.flipY ?? false } : null;
+            if (!selected) return null;
+            const transform = getVfxMarkTransformAtTime(selected, videoRef.current?.currentTime ?? selected.time);
+            return { rotation: transform.rotation, flipX: selected.flipX ?? false, flipY: selected.flipY ?? false };
           })()}
+          canAutoTrackSelectedMark={vfxMarks.some((mark) => mark.id === selectedVfxMarkId && isStaticLockedWoundVfx(mark.vfx))}
+          autoTrackBusy={autoTrackBusy}
+          autoTrackProgress={autoTrackProgress}
           keyframePathPending={pendingKeyframePathMarkId === selectedVfxMarkId}
           onAnimateSelectedMark={armSelectedMarkKeyframePath}
+          onAutoTrackSelectedMark={() => void autoTrackSelectedWound()}
           onSelectedMarkDurationChange={(nextDuration) => setVfxMarks((previous) => previous.map((mark) => {
             if (mark.id !== selectedVfxMarkId) return mark;
             const maxDuration = Math.max(0.2, duration - mark.time);
@@ -4870,9 +5009,12 @@ export default function App() {
               ? { ...mark, title: { ...mark.title, duration: next } }
               : { ...mark, duration: next };
           }))}
-          onRotateSelectedMark={(degrees) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId
-            ? { ...mark, rotation: ((mark.rotation ?? 0) + degrees + 360) % 360 }
-            : mark))}
+          onRotateSelectedMark={(degrees) => setVfxMarks((previous) => previous.map((mark) => {
+            if (mark.id !== selectedVfxMarkId) return mark;
+            const time = videoRef.current?.currentTime ?? mark.time;
+            const transform = getVfxMarkTransformAtTime(mark, time);
+            return upsertVfxMarkKeyframe(mark, { time, x: transform.x, y: transform.y, scale: transform.scale, rotation: transform.rotation + degrees });
+          }))}
           onFlipSelectedMark={(axis) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId
             ? axis === 'x' ? { ...mark, flipX: !mark.flipX } : { ...mark, flipY: !mark.flipY }
             : mark))}
