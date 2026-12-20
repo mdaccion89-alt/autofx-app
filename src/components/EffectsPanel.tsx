@@ -380,10 +380,10 @@ export default function EffectsPanel({
                       : mochaOpenCvStatus === 'loading'
                         ? 'bg-cyan-500/20 text-cyan-200'
                         : mochaOpenCvStatus === 'error'
-                          ? 'bg-red-500/20 text-red-200'
-                          : 'bg-night-800 text-gray-400'
+                          ? 'bg-amber-500/20 text-amber-200'
+                          : 'bg-emerald-500/15 text-emerald-200'
                   }`}>
-                    {mochaOpenCvStatus === 'ready' ? 'CV LISTO' : mochaOpenCvStatus === 'loading' ? 'CARGANDO…' : mochaOpenCvStatus === 'error' ? 'ERROR CDN' : 'CDN'}
+                    {mochaOpenCvStatus === 'ready' ? 'CV LISTO' : mochaOpenCvStatus === 'loading' ? 'CARGANDO CV…' : mochaOpenCvStatus === 'error' ? 'JS OFFLINE' : 'LISTO'}
                   </span>
                 </div>
                 <div className="grid grid-cols-1 gap-1.5">

@@ -1062,6 +1062,8 @@ export default function App() {
   const mochaSessionsRef = useRef<Map<number, MochaOpenCvSession>>(new Map());
   const mochaEffectCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mochaWarpCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const mochaLastUiSyncRef = useRef(0);
+  const mochaDraggingCornerRef = useRef<{ markId: number; cornerIndex: number; pointerId: number } | null>(null);
   const [activeEyeVfxMode, setActiveEyeVfxMode] = useState<EyeVfxMode>('fire');
   const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
   const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
@@ -2021,44 +2023,64 @@ export default function App() {
         return cleanCanvas;
       };
 
-      // Step Mocha Pro OpenCV.js planar tracking synced with requestAnimationFrame (clean video frame, zero shake/zoom/VFX)
+      // Step Mocha Pro planar tracking synced with requestAnimationFrame (clean video frame, zero shake/zoom/VFX, zero per-frame React choke)
       const activeMochaId = mochaTrackingMarkIdRef.current;
       if (activeMochaId !== null && !isExportingRef.current) {
         const cv = getLoadedOpenCv();
         const session = mochaSessionsRef.current.get(activeMochaId);
-        const cleanCanvas = captureCleanCanvas();
-        if (cv && session && cleanCanvas && Math.abs(time - session.lastTime) >= 0.008) {
-          const step = stepMochaOpenCvSession(cv, cleanCanvas, session, time);
-          if (step.lost) {
-            video.pause();
-            setIsPlaying(false);
-            disposeMochaSession(session);
-            mochaSessionsRef.current.delete(activeMochaId);
-            mochaTrackingMarkIdRef.current = null;
-            setMochaTrackingMarkId(null);
-            setMochaStatusMessage(step.reason ?? 'Se perdieron los puntos de tracking. Vuelve a dibujar el cuadro.');
+        const clipEnd = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+        const reachedEnd = video.ended || (clipEnd > 0 && time >= clipEnd - 0.04);
+        if (session && reachedEnd) {
+          video.pause();
+          setIsPlaying(false);
+          const liveMark = marksRef.current.find((candidate) => candidate.id === activeMochaId);
+          const finalRecord = liveMark?.mochaTrack ? { ...liveMark.mochaTrack, status: 'paused' as const } : undefined;
+          disposeMochaSession(session);
+          mochaSessionsRef.current.delete(activeMochaId);
+          mochaTrackingMarkIdRef.current = null;
+          setMochaTrackingMarkId(null);
+          if (finalRecord) {
             setVfxMarks((previous) => previous.map((candidate) => (
-              candidate.id === activeMochaId && candidate.mochaTrack
-                ? {
-                    ...candidate,
-                    mochaTrack: {
-                      ...candidate.mochaTrack,
-                      status: 'lost',
-                      trackedPoints: step.trackedPoints,
-                      lostReason: step.reason ?? 'Puntos perdidos',
-                    },
-                  }
-                : candidate
+              candidate.id === activeMochaId ? { ...candidate, mochaTrack: finalRecord } : candidate
             )));
-            renderDirtyRef.current = true;
-          } else {
-            const newKf = {
-              time,
-              quad: step.quad.map((p) => ({ x: p.x, y: p.y })) as MochaQuad,
-              trackedPoints: step.trackedPoints,
-            };
+            setMochaStatusMessage(`Tracking completado (${finalRecord.keyframes.length} frames · ${finalRecord.engine === 'opencv' ? 'OpenCV.js' : 'JS Planar'}).`);
+          }
+          renderDirtyRef.current = true;
+        } else {
+          const cleanCanvas = captureCleanCanvas();
+          if (session && cleanCanvas && Math.abs(time - session.lastTime) >= 0.008) {
+            const step = stepMochaOpenCvSession(cv, cleanCanvas, session, time);
             const liveMark = marksRef.current.find((candidate) => candidate.id === activeMochaId);
-            if (liveMark?.mochaTrack) {
+            if (step.lost) {
+              video.pause();
+              setIsPlaying(false);
+              disposeMochaSession(session);
+              mochaSessionsRef.current.delete(activeMochaId);
+              mochaTrackingMarkIdRef.current = null;
+              setMochaTrackingMarkId(null);
+              const lostReason = step.reason ?? 'Se perdieron los puntos de tracking. Vuelve a dibujar el cuadro.';
+              setMochaStatusMessage(lostReason);
+              if (liveMark?.mochaTrack) {
+                const updated: MochaTrackRecord = {
+                  ...liveMark.mochaTrack,
+                  status: 'lost',
+                  trackedPoints: step.trackedPoints,
+                  lastPoints: step.points,
+                  lostReason,
+                  engine: step.engine,
+                };
+                liveMark.mochaTrack = updated;
+                setVfxMarks((previous) => previous.map((candidate) => (
+                  candidate.id === activeMochaId ? { ...candidate, mochaTrack: updated } : candidate
+                )));
+              }
+              renderDirtyRef.current = true;
+            } else if (liveMark?.mochaTrack) {
+              const newKf = {
+                time,
+                quad: step.quad.map((p) => ({ x: p.x, y: p.y })) as MochaQuad,
+                trackedPoints: step.trackedPoints,
+              };
               const filtered = liveMark.mochaTrack.keyframes.filter((kf) => Math.abs(kf.time - time) >= 0.015);
               filtered.push(newKf);
               filtered.sort((a, b) => a.time - b.time);
@@ -2066,26 +2088,24 @@ export default function App() {
                 ...liveMark.mochaTrack,
                 status: 'tracking',
                 trackedPoints: step.trackedPoints,
+                lastPoints: step.points,
                 lostReason: undefined,
+                engine: step.engine,
                 keyframes: filtered,
               };
+              // Throttle React state updates (~4 Hz) so video stays silky smooth during tracking
+              const nowMs = performance.now();
+              if (nowMs - mochaLastUiSyncRef.current > 260) {
+                mochaLastUiSyncRef.current = nowMs;
+                const snapshot = liveMark.mochaTrack;
+                setMochaStatusMessage(
+                  `Tracking ${step.engine === 'opencv' ? 'OpenCV.js' : 'JS Planar'} activo · ${step.trackedPoints} puntos · ${snapshot.keyframes.length} frames`,
+                );
+                setVfxMarks((previous) => previous.map((candidate) => (
+                  candidate.id === activeMochaId ? { ...candidate, mochaTrack: snapshot } : candidate
+                )));
+              }
             }
-            setVfxMarks((previous) => previous.map((candidate) => {
-              if (candidate.id !== activeMochaId || !candidate.mochaTrack) return candidate;
-              const filtered = candidate.mochaTrack.keyframes.filter((kf) => Math.abs(kf.time - time) >= 0.015);
-              filtered.push(newKf);
-              filtered.sort((a, b) => a.time - b.time);
-              return {
-                ...candidate,
-                mochaTrack: {
-                  ...candidate.mochaTrack,
-                  status: 'tracking',
-                  trackedPoints: step.trackedPoints,
-                  lostReason: undefined,
-                  keyframes: filtered,
-                },
-              };
-            }));
           }
         }
       }
@@ -2405,11 +2425,24 @@ export default function App() {
             const maxDur = mark.duration ?? Number.POSITIVE_INFINITY;
             if (rawElapsed < 0 || rawElapsed > maxDur) continue;
             const bounds = quadBounds(record.initialQuad);
+            const baseTransform = getVfxMarkTransformAtTime(mark, time);
+            const dx = bounds.cx - mark.x;
+            const dy = bounds.cy - mark.y;
+            // Clear keyframes/keyframePath so drawVfxMarks renders right inside initialQuad instead of pulling back to old click coordinates
             const centeredMark: VfxMark = {
               ...mark,
               x: bounds.cx,
               y: bounds.cy,
+              scale: baseTransform.scale,
+              rotation: baseTransform.rotation,
+              keyframes: undefined,
+              keyframeMode: false,
+              keyframePath: undefined,
               mochaTrack: undefined,
+              ...(mark.burstX !== undefined ? { burstX: mark.burstX + dx } : {}),
+              ...(mark.burstY !== undefined ? { burstY: mark.burstY + dy } : {}),
+              ...(mark.floorX !== undefined ? { floorX: mark.floorX + dx } : {}),
+              ...(mark.floorY !== undefined ? { floorY: mark.floorY + dy } : {}),
             };
             effectCtx.setTransform(1, 0, 0, 1, 0, 0);
             effectCtx.clearRect(0, 0, w, h);
@@ -2429,7 +2462,10 @@ export default function App() {
             const dstQuad = interpolateMochaQuad(record, time);
             ctx.save();
             ctx.setTransform(1, 0, 0, 1, 0, 0);
-            if (cv && warpEffectCanvasByQuad(cv, effectCanvas, warpCanvas, record.initialQuad, dstQuad)) {
+            const maxWarpW = isExportingRef.current ? 0 : 960;
+            if (cv && warpEffectCanvasByQuad(cv, effectCanvas, warpCanvas, record.initialQuad, dstQuad, maxWarpW)) {
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality = 'high';
               ctx.drawImage(warpCanvas, 0, 0, w, h);
             } else {
               warpEffectFallbackQuad(ctx, effectCanvas, record.initialQuad, dstQuad);
@@ -2567,6 +2603,20 @@ export default function App() {
                   isLost ? 'rgba(245, 158, 11, 0.12)' : 'rgba(167, 139, 250, 0.10)',
                   isLost,
                 );
+                // Show live tracked feature points inside the Mocha plane
+                const pts = selMark.mochaTrack.lastPoints;
+                if (pts && pts.length > 0 && !isLost) {
+                  previewContext.save();
+                  previewContext.scale(previewScale, previewScale);
+                  previewContext.fillStyle = 'rgba(52, 211, 153, 0.85)';
+                  for (let i = 0; i < Math.min(80, pts.length); i += 1) {
+                    const p = pts[i]!;
+                    previewContext.beginPath();
+                    previewContext.arc(p.x, p.y, 2.2, 0, Math.PI * 2);
+                    previewContext.fill();
+                  }
+                  previewContext.restore();
+                }
               }
             }
           }
@@ -3898,14 +3948,16 @@ export default function App() {
     const bounds = quadBounds(ordered);
     const anchorTime = video.currentTime;
     const cleanCanvas = captureCleanFrameCanvasNow();
-    const cv = await ensureMochaOpenCvLoaded();
-    if (!cv || !cleanCanvas) {
-      setMochaStatusMessage('No se pudo inicializar el plano: verifica OpenCV.js CDN y que el video tenga un frame cargado.');
+    if (!cleanCanvas) {
+      setMochaStatusMessage('El video todavía no tiene un frame cargado. Avanza un instante y vuelve a dibujar.');
       return true;
     }
+
+    // Save the quad IMMEDIATELY using OpenCV.js if ready or built-in pure-JS planar engine (never discard the user's drawing!)
     const prevSession = mochaSessionsRef.current.get(selectedId);
     if (prevSession) disposeMochaSession(prevSession);
-    const init = initMochaOpenCvSession(cv, cleanCanvas, ordered, anchorTime);
+    const cvNow = getLoadedOpenCv();
+    const init = initMochaOpenCvSession(cvNow, cleanCanvas, ordered, anchorTime);
     if (!init.session) {
       setMochaStatusMessage(init.error ?? 'No se encontraron suficientes puntos dentro del cuadro.');
       return true;
@@ -3916,6 +3968,8 @@ export default function App() {
       anchorTime,
       status: 'ready',
       trackedPoints: init.pointCount,
+      engine: init.engine,
+      lastPoints: init.session.prevPts.map((p) => ({ x: p.x / init.session!.scaleX, y: p.y / init.session!.scaleY })),
       keyframes: [{ time: anchorTime, quad: ordered, trackedPoints: init.pointCount }],
     };
     setVfxMarks((previous) => previous.map((candidate) => (
@@ -3928,8 +3982,14 @@ export default function App() {
           }
         : candidate
     )));
-    setMochaStatusMessage(`Plano listo con ${init.pointCount} puntos (goodFeaturesToTrack). Pulsa Track.`);
+    setMochaStatusMessage(
+      init.engine === 'opencv'
+        ? `Plano listo con ${init.pointCount} puntos (OpenCV.js). Pulsa Track.`
+        : `Plano listo con ${init.pointCount} puntos (JS Planar · OpenCV cargando…). Pulsa Track.`,
+    );
     renderDirtyRef.current = true;
+    // Warm up OpenCV.js in background if not ready yet
+    if (!cvNow) void ensureMochaOpenCvLoaded();
     return true;
   }, [captureCleanFrameCanvasNow, ensureMochaOpenCvLoaded]);
 
@@ -3939,13 +3999,21 @@ export default function App() {
     if (selectedId === null || !video) return;
     const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
     if (!mark?.mochaTrack) return;
-    const cv = await ensureMochaOpenCvLoaded();
-    if (!cv) return;
     const cleanCanvas = captureCleanFrameCanvasNow();
-    if (!cleanCanvas) return;
+    if (!cleanCanvas) {
+      setMochaStatusMessage('No hay frame de video disponible para iniciar el tracking.');
+      return;
+    }
+
+    // Use OpenCV.js if already loaded (or give it a brief moment), otherwise seamlessly fall back to pure-JS planar tracking!
+    const cv = getLoadedOpenCv();
+    if (!cv) {
+      void ensureMochaOpenCvLoaded();
+    }
 
     let session = mochaSessionsRef.current.get(selectedId);
-    if (!session || Math.abs(session.lastTime - video.currentTime) > 0.12) {
+    const engineMismatch = !!session && !!cv && session.engine !== 'opencv';
+    if (!session || engineMismatch || Math.abs(session.lastTime - video.currentTime) > 0.12) {
       if (session) disposeMochaSession(session);
       const baseQuad = interpolateMochaQuad(mark.mochaTrack, video.currentTime);
       const init = initMochaOpenCvSession(cv, cleanCanvas, baseQuad, video.currentTime);
@@ -3962,12 +4030,23 @@ export default function App() {
       mochaSessionsRef.current.set(selectedId, session);
     }
 
+    mochaLastUiSyncRef.current = performance.now();
     mochaTrackingMarkIdRef.current = selectedId;
     setMochaTrackingMarkId(selectedId);
-    setMochaStatusMessage(`Tracking Mocha activo (${session.prevPts.length} puntos LK · RANSAC)...`);
+    setMochaStatusMessage(
+      `Tracking ${session.engine === 'opencv' ? 'OpenCV.js' : 'JS Planar'} activo (${session.prevPts.length} puntos LK · RANSAC)...`,
+    );
+    const nextRecord: MochaTrackRecord = {
+      ...mark.mochaTrack,
+      status: 'tracking',
+      lostReason: undefined,
+      engine: session.engine,
+      trackedPoints: session.prevPts.length,
+    };
+    mark.mochaTrack = nextRecord;
     setVfxMarks((previous) => previous.map((candidate) => (
       candidate.id === selectedId && candidate.mochaTrack
-        ? { ...candidate, mochaTrack: { ...candidate.mochaTrack, status: 'tracking', lostReason: undefined } }
+        ? { ...candidate, mochaTrack: nextRecord }
         : candidate
     )));
     try {
@@ -3992,12 +4071,21 @@ export default function App() {
         disposeMochaSession(session);
         mochaSessionsRef.current.delete(activeId);
       }
+      const liveMark = marksRef.current.find((candidate) => candidate.id === activeId);
+      const finalRecord: MochaTrackRecord | undefined = liveMark?.mochaTrack
+        ? { ...liveMark.mochaTrack, status: 'paused' }
+        : undefined;
+      if (liveMark && finalRecord) liveMark.mochaTrack = finalRecord;
       setVfxMarks((previous) => previous.map((candidate) => (
         candidate.id === activeId && candidate.mochaTrack
-          ? { ...candidate, mochaTrack: { ...candidate.mochaTrack, status: 'paused' } }
+          ? { ...candidate, mochaTrack: finalRecord ?? { ...candidate.mochaTrack, status: 'paused' } }
           : candidate
       )));
-      setMochaStatusMessage('Tracking detenido. Keyframes guardados para vista previa y exportación.');
+      setMochaStatusMessage(
+        finalRecord
+          ? `Tracking detenido (${finalRecord.keyframes.length} frames guardados para vista previa y exportación).`
+          : 'Tracking detenido.',
+      );
     }
     mochaTrackingMarkIdRef.current = null;
     setMochaTrackingMarkId(null);
@@ -4652,6 +4740,36 @@ export default function App() {
 
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
     if (mochaDrawModeRef.current) return;
+    // Allow dragging any of the 4 Mocha quad corner handles (TL/TR/BR/BL) directly on the preview canvas
+    const selId = selectedVfxMarkIdRef.current;
+    if (selId !== null && mochaTrackingMarkIdRef.current === null && event.button === 0 && !isExporting) {
+      const selMark = marksRef.current.find((m) => m.id === selId);
+      if (selMark?.mochaTrack) {
+        const pt = canvasPoint(event.clientX, event.clientY);
+        const videoTime = videoRef.current?.currentTime ?? selMark.time;
+        if (pt) {
+          const liveQuad = interpolateMochaQuad(selMark.mochaTrack, videoTime);
+          const canvasEl = canvasRef.current;
+          const hitRadius = canvasEl ? Math.max(16, canvasEl.width * 0.018) : 20;
+          let hitIdx = -1;
+          let bestDist = hitRadius;
+          liveQuad.forEach((corner, idx) => {
+            const d = Math.hypot(pt.x - corner.x, pt.y - corner.y);
+            if (d <= bestDist) {
+              bestDist = d;
+              hitIdx = idx;
+            }
+          });
+          if (hitIdx >= 0) {
+            mochaDraggingCornerRef.current = { markId: selId, cornerIndex: hitIdx, pointerId: event.pointerId };
+            suppressCanvasClickRef.current = true;
+            event.preventDefault();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            return;
+          }
+        }
+      }
+    }
     if (titlePlacementArmedRef.current) {
       if (isAutoEditing || isExporting || event.button !== 0) return;
       const point = canvasPointWithoutCamera(event.clientX, event.clientY);
@@ -4725,6 +4843,35 @@ export default function App() {
       renderDirtyRef.current = true;
       return;
     }
+    const cornerDrag = mochaDraggingCornerRef.current;
+    if (cornerDrag && cornerDrag.pointerId === event.pointerId) {
+      const pt = canvasPoint(event.clientX, event.clientY);
+      if (!pt) return;
+      const liveMark = marksRef.current.find((m) => m.id === cornerDrag.markId);
+      const videoTime = videoRef.current?.currentTime ?? liveMark?.time ?? 0;
+      if (liveMark?.mochaTrack) {
+        const liveQuad = interpolateMochaQuad(liveMark.mochaTrack, videoTime).map((c, idx) => (
+          idx === cornerDrag.cornerIndex ? { x: pt.x, y: pt.y } : { x: c.x, y: c.y }
+        )) as MochaQuad;
+        const filtered = liveMark.mochaTrack.keyframes.filter((kf) => Math.abs(kf.time - videoTime) >= 0.02);
+        filtered.push({ time: videoTime, quad: liveQuad, trackedPoints: liveMark.mochaTrack.trackedPoints });
+        filtered.sort((a, b) => a.time - b.time);
+        const nearAnchor = Math.abs(videoTime - liveMark.mochaTrack.anchorTime) < 0.08;
+        liveMark.mochaTrack = {
+          ...liveMark.mochaTrack,
+          ...(nearAnchor ? { initialQuad: liveQuad } : {}),
+          keyframes: filtered,
+          status: liveMark.mochaTrack.status === 'lost' ? 'ready' : liveMark.mochaTrack.status,
+        };
+        const oldSession = mochaSessionsRef.current.get(cornerDrag.markId);
+        if (oldSession) {
+          disposeMochaSession(oldSession);
+          mochaSessionsRef.current.delete(cornerDrag.markId);
+        }
+        renderDirtyRef.current = true;
+      }
+      return;
+    }
     const draft = objectRemovalDraftRef.current;
     if (!draft || draft.pointerId !== event.pointerId) {
       updateMarkDrag(event);
@@ -4747,6 +4894,20 @@ export default function App() {
   };
 
   const handleCanvasPointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const cornerDrag = mochaDraggingCornerRef.current;
+    if (cornerDrag && cornerDrag.pointerId === event.pointerId) {
+      mochaDraggingCornerRef.current = null;
+      const liveMark = marksRef.current.find((m) => m.id === cornerDrag.markId);
+      if (liveMark?.mochaTrack) {
+        const updatedRecord = liveMark.mochaTrack;
+        setVfxMarks((previous) => previous.map((candidate) => (
+          candidate.id === cornerDrag.markId ? { ...candidate, mochaTrack: updatedRecord } : candidate
+        )));
+        renderDirtyRef.current = true;
+      }
+      window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+      return;
+    }
     const draft = objectRemovalDraftRef.current;
     if (!draft || draft.pointerId !== event.pointerId) {
       finishMarkDrag(event);
@@ -4782,6 +4943,10 @@ export default function App() {
   };
 
   const handleCanvasPointerCancel = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (mochaDraggingCornerRef.current?.pointerId === event.pointerId) {
+      mochaDraggingCornerRef.current = null;
+      return;
+    }
     if (objectRemovalDraftRef.current?.pointerId === event.pointerId) {
       objectRemovalDraftRef.current = null;
       setObjectRemovalDraft(null);
