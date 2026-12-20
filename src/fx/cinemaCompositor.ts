@@ -17,6 +17,7 @@ import {
   getVfxMarkVelocityAtTime,
   getVfxNominalDuration,
   type ArmPosePoint,
+  type BodyVfxTarget,
   type FaceLandmarkPoint,
   type FaceVfxTarget,
   type MotionEchoBuffer,
@@ -65,6 +66,7 @@ export interface CinemaCompositeFrameOptions {
   marks: VfxMark[];
   videoTime: number;
   faceTargets?: ReadonlyMap<number, FaceVfxTarget>;
+  bodyTargets?: ReadonlyMap<number, BodyVfxTarget>;
   surfaceTargets?: ReadonlyMap<number, VfxSurfaceTarget>;
   velocities?: ReadonlyMap<number, { x: number; y: number }>;
   pendingTelekinesis?: VfxTelekinesisSource | null;
@@ -202,15 +204,17 @@ function applyInteractiveRelightingAndLightWrap(
   velocities?: ReadonlyMap<number, { x: number; y: number }>,
   surfaceTargets?: ReadonlyMap<number, VfxSurfaceTarget>,
   houdiniBoost = 1,
+  bodyTargets?: ReadonlyMap<number, BodyVfxTarget>,
 ): void {
   const lightMarks: Array<{ x: number; y: number; color: string; radius: number; intensity: number; mode: 'fire' | 'energy' | 'blood'; instantFlash?: boolean }> = [];
   for (const mark of activeMarks) {
     const spec = getEmitterLightSpec(mark, videoTime);
     if (!spec) continue;
     const transform = getVfxMarkTransformAtTime(mark, videoTime);
+    const body = bodyTargets?.get(mark.id);
     const surface = surfaceTargets?.get(mark.id);
-    const lightX = surface?.x ?? transform.x;
-    const lightY = surface?.y ?? transform.y;
+    const lightX = body?.x ?? surface?.x ?? transform.x;
+    const lightY = body?.y ?? surface?.y ?? transform.y;
     const vel = velocities?.get(mark.id) ?? getVfxMarkVelocityAtTime(mark, videoTime);
     const speedBoost = Math.min(0.28, Math.hypot(vel.x, vel.y) / 900);
     lightMarks.push({
@@ -299,6 +303,7 @@ function applyAtmosphericHalationPass(
   height: number,
   surfaceTargets?: ReadonlyMap<number, VfxSurfaceTarget>,
   houdiniBoost = 1,
+  bodyTargets?: ReadonlyMap<number, BodyVfxTarget>,
 ): void {
   const emissives = activeMarks.filter((m) => FIRE_GLOW_IDS.has(m.vfx) || ENERGY_GLOW_IDS.has(m.vfx) || SMOKE_IDS.has(m.vfx));
   if (emissives.length === 0 || !state.emissiveGlowCtx) return;
@@ -314,9 +319,10 @@ function applyAtmosphericHalationPass(
     if (!spec) continue;
     hasGlow = true;
     const transform = getVfxMarkTransformAtTime(mark, videoTime);
+    const body = bodyTargets?.get(mark.id);
     const surface = surfaceTargets?.get(mark.id);
-    const gx = surface?.x ?? transform.x;
-    const gy = surface?.y ?? transform.y;
+    const gx = body?.x ?? surface?.x ?? transform.x;
+    const gy = body?.y ?? surface?.y ?? transform.y;
     const radius = spec.radius * 0.85 * (0.88 + 0.12 * houdiniBoost);
     const grad = gctx.createRadialGradient(gx, gy, 0, gx, gy, radius);
     grad.addColorStop(0, `rgba(${spec.color}, ${Math.min(0.95, spec.intensity * 0.42 * houdiniBoost)})`);
@@ -361,6 +367,7 @@ export function renderCinemaCompositeFrame(
     marks,
     videoTime,
     faceTargets,
+    bodyTargets,
     surfaceTargets,
     velocities,
     pendingTelekinesis,
@@ -452,6 +459,7 @@ export function renderCinemaCompositeFrame(
         height,
         marks,
         faceTargets,
+        bodyTargets,
         surfaceTargets,
         velocities,
         videoTime,
@@ -512,6 +520,7 @@ export function renderCinemaCompositeFrame(
       height,
       marks: backgroundMarks,
       faceTargets,
+      bodyTargets,
       surfaceTargets,
       velocities,
       videoTime,
@@ -544,6 +553,7 @@ export function renderCinemaCompositeFrame(
     height,
     marks: backgroundMarks.length > 0 && foregroundCutout ? frontMarks : marks,
     faceTargets,
+    bodyTargets,
     surfaceTargets,
     velocities,
     videoTime,
@@ -564,11 +574,11 @@ export function renderCinemaCompositeFrame(
 
   // Step 5: Interactive flickering skin lighting (color-dodge) & edge light wrap locked to tracked targets
   if (automaticEffectIntegration !== false) {
-    applyInteractiveRelightingAndLightWrap(state, ctx, activeMarks, featheredMatte, videoTime, width, height, velocities, packSurfaceTargets, houdiniBoost);
+    applyInteractiveRelightingAndLightWrap(state, ctx, activeMarks, featheredMatte, videoTime, width, height, velocities, packSurfaceTargets, houdiniBoost, bodyTargets);
   }
 
   // Step 6: Atmospheric halation / soft lens scatter locked to tracked targets
-  applyAtmosphericHalationPass(state, ctx, activeMarks, videoTime, width, height, packSurfaceTargets, houdiniBoost);
+  applyAtmosphericHalationPass(state, ctx, activeMarks, videoTime, width, height, packSurfaceTargets, houdiniBoost, bodyTargets);
 
   // Step 6a: 6 Independent Offline Cinema Engine Packs (active by default)
   if (blenderPack.enabled) {
@@ -599,6 +609,7 @@ export function renderCinemaCompositeFrame(
         height,
         marks: selectedOnly,
         faceTargets,
+        bodyTargets,
         surfaceTargets,
         velocities,
         videoTime,

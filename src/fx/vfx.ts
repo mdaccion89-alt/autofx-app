@@ -1082,7 +1082,35 @@ function torsoAffineBetween(initial: TorsoQuad, current: TorsoQuad, u: number, v
   const c = (-to.u.x * from.v.x + to.v.x * from.u.x) * inverseDeterminant;
   const b = (to.u.y * from.v.y - to.v.y * from.u.y) * inverseDeterminant;
   const d = (-to.u.y * from.v.x + to.v.y * from.u.x) * inverseDeterminant;
-  return [a, b, c, d].every(Number.isFinite) ? [a, b, c, d] : undefined;
+  if (![a, b, c, d].every(Number.isFinite)) return undefined;
+  const det = a * d - b * c;
+  // Prevent mirror flips or runaway stretch when a person turns full profile
+  if (det <= 0.18 || det >= 4.5) return undefined;
+  const sx = Math.max(0.45, Math.min(2.2, Math.hypot(a, b)));
+  const sy = Math.max(0.45, Math.min(2.2, Math.hypot(c, d)));
+  const scaleA = sx / Math.max(1e-4, Math.hypot(a, b));
+  const scaleC = sy / Math.max(1e-4, Math.hypot(c, d));
+  return [a * scaleA, b * scaleA, c * scaleC, d * scaleC];
+}
+
+export const BODY_SEGMENT_LABELS_ES: Record<PoseBodySegment, string> = {
+  shoulders: 'Hombros',
+  hips: 'Cadera',
+  leftTorso: 'Pecho / Torso',
+  rightTorso: 'Pecho / Torso',
+  leftUpperArm: 'Brazo Izq.',
+  leftForearm: 'Antebrazo Izq.',
+  rightUpperArm: 'Brazo Der.',
+  rightForearm: 'Antebrazo Der.',
+  leftThigh: 'Muslo Izq.',
+  leftShin: 'Pierna Izq.',
+  rightThigh: 'Muslo Der.',
+  rightShin: 'Pierna Der.',
+};
+
+export function isBodyTrackableVfx(id: VfxId | null): boolean {
+  if (!id) return false;
+  return id !== 'title' && id !== 'objectRemoval' && id !== 'cinemaBokeh' && id !== 'cloneScene' && id !== 'wallCracks' && id !== 'shatteredGlass';
 }
 
 /** Associates a pose with the nearest previously tracked torso center. */
@@ -1190,7 +1218,7 @@ export function createBodyVfxAnchor(
   }
 
   if (bestTorso) {
-    const torsoAttachDistance = Math.max(28, Math.min(120, bestTorso.bodyHeight * 0.16, Math.min(width, height) * 0.18));
+    const torsoAttachDistance = Math.max(52, Math.min(Math.min(width, height) * 0.28, bestTorso.bodyHeight * 0.30));
     if (bestTorso.distance <= torsoAttachDistance) {
       const shoulderDx = bestTorso.corners[1].x - bestTorso.corners[0].x;
       const shoulderDy = bestTorso.corners[1].y - bestTorso.corners[0].y;
@@ -1208,7 +1236,7 @@ export function createBodyVfxAnchor(
     }
   }
 
-  const maxAttachDistance = best ? Math.max(28, Math.min(120, best.bodyHeight * 0.16, Math.min(width, height) * 0.18)) : 0;
+  const maxAttachDistance = best ? Math.max(48, Math.min(Math.min(width, height) * 0.26, best.bodyHeight * 0.26)) : 0;
   if (!best || best.distance > maxAttachDistance) return null;
   return {
     segment: best.segment,
@@ -7026,9 +7054,11 @@ export function drawVfxMarks(frame: VfxFrame): void {
     if (skipMochaIds?.has(sourceMark.id)) continue;
     const transform = getVfxMarkTransformAtTime(sourceMark, videoTime);
     const m = { ...sourceMark, ...transform };
-    const canUseTrackTargets = !sourceMark.mochaTrack && !hasVfxMotionKeyframes(sourceMark) && !isStaticLockedWoundVfx(sourceMark.vfx);
-    const surfaceTarget = canUseTrackTargets ? surfaceTargets?.get(sourceMark.id) : undefined;
-    const bodyTarget = surfaceTarget || !canUseTrackTargets ? undefined : bodyTargets?.get(sourceMark.id);
+    const canUseTrackTargets = !sourceMark.mochaTrack && !hasVfxMotionKeyframes(sourceMark) && (!isStaticLockedWoundVfx(sourceMark.vfx) || !!sourceMark.bodyAnchor);
+    // AI Body Skeleton lock takes priority over flat optical patches so effects stay glued to moving people!
+    const bodyTarget = canUseTrackTargets ? bodyTargets?.get(sourceMark.id) : undefined;
+    const surfaceTarget = bodyTarget || !canUseTrackTargets ? undefined : surfaceTargets?.get(sourceMark.id);
+    const activeTarget = bodyTarget ?? surfaceTarget;
     const keyframeVelocity = getVfxMarkVelocityAtTime(sourceMark, videoTime);
     const velocity = velocities?.get(sourceMark.id) ?? keyframeVelocity;
     const rawElapsed = videoTime - m.time;
@@ -7069,7 +7099,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
     } else {
       ctx = outputContext;
     }
-    const heatHazeTarget = surfaceTarget ?? bodyTarget ?? { x: m.x, y: m.y };
+    const heatHazeTarget = activeTarget ?? { x: m.x, y: m.y };
     const heatHazeScale = Math.max(0.4, Math.min(2.5, m.scale ?? 1));
     if (!meshLayer) {
       let hazeRadius = 0;
@@ -7101,7 +7131,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
       }
     }
     ctx.save();
-    applyVfxTransform(ctx, m, surfaceTarget ?? bodyTarget);
+    applyVfxTransform(ctx, m, activeTarget);
     const realisticBlend = m.realisticBlend ?? frame.automaticEffectIntegration ?? true;
     switch (m.vfx) {
       case 'muzzle':
@@ -7286,10 +7316,10 @@ export function drawVfxMarks(frame: VfxFrame): void {
       }
       const selectedTransform = getVfxMarkTransformAtTime(selected, videoTime);
       const selectedMark = { ...selected, ...selectedTransform };
-      const canUseTrackTargets = !hasVfxMotionKeyframes(selected) && !isStaticLockedWoundVfx(selected.vfx);
-      const selectedSurfaceTarget = canUseTrackTargets ? surfaceTargets?.get(selected.id) : undefined;
-      const selectedBodyTarget = selectedSurfaceTarget || !canUseTrackTargets ? undefined : bodyTargets?.get(selected.id);
-      const selectedTarget = selectedSurfaceTarget ?? selectedBodyTarget;
+      const canUseTrackTargets = !selected.mochaTrack && !hasVfxMotionKeyframes(selected) && (!isStaticLockedWoundVfx(selected.vfx) || !!selected.bodyAnchor);
+      const selectedBodyTarget = canUseTrackTargets ? bodyTargets?.get(selected.id) : undefined;
+      const selectedSurfaceTarget = selectedBodyTarget || !canUseTrackTargets ? undefined : surfaceTargets?.get(selected.id);
+      const selectedTarget = selectedBodyTarget ?? selectedSurfaceTarget;
       const selectionMark = selectedTarget
         ? {
             ...selectedMark,
@@ -7336,17 +7366,19 @@ export function drawVfxMarks(frame: VfxFrame): void {
       ctx.arc(geometry.rotationHandle.x, geometry.rotationHandle.y, handleSize * 0.25, -Math.PI * 0.8, Math.PI * 0.8);
       ctx.stroke();
 
-      // Preview-only lock status badge (planar LK or baked 4x4 After Effects mesh).
+      // Preview-only lock status badge (AI 33-pt body skeleton, planar LK, or baked 4x4 After Effects mesh).
       const hasBakedMesh = !!selectedTransform.mesh && selectedTransform.mesh.points.length === 16;
       const lockLabel = hasBakedMesh
         ? 'AE MESH 4x4'
-        : selectedSurfaceTarget
-          ? `LOCK ${Math.round(Math.max(0, Math.min(1, selectedSurfaceTarget.confidence)) * 100)}%`
-          : '';
+        : selectedBodyTarget
+          ? 'IA CUERPO 33pts'
+          : selectedSurfaceTarget
+            ? `LOCK ${Math.round(Math.max(0, Math.min(1, selectedSurfaceTarget.confidence)) * 100)}%`
+            : '';
       if (lockLabel) {
         const badgeColor = hasBakedMesh
           ? '#22d3ee'
-          : (selectedSurfaceTarget?.confidence ?? 0) >= 0.45
+          : selectedBodyTarget || (selectedSurfaceTarget?.confidence ?? 0) >= 0.45
             ? '#34d399'
             : '#fbbf24';
         const anchorX = selectionMark.x;

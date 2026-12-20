@@ -116,6 +116,13 @@ interface EffectsPanelProps {
   onMochaTrack: () => void;
   onMochaStop: () => void;
   onMochaClearTrack: () => void;
+  bodyLockZoneLabel: string | null;
+  bodyLockStatus: string;
+  bodyLockBusy: boolean;
+  showBodySkeletonOverlay: boolean;
+  onToggleBodySkeletonOverlay: () => void;
+  onLockSelectedMarkToBody: () => void;
+  onUnlockSelectedMarkFromBody: () => void;
 }
 
 export type EffectsPanelTab = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio';
@@ -244,6 +251,13 @@ export default function EffectsPanel({
   onMochaTrack,
   onMochaStop,
   onMochaClearTrack,
+  bodyLockZoneLabel,
+  bodyLockStatus,
+  bodyLockBusy,
+  showBodySkeletonOverlay,
+  onToggleBodySkeletonOverlay,
+  onLockSelectedMarkToBody,
+  onUnlockSelectedMarkFromBody,
 }: EffectsPanelProps) {
   const tab = activeTab;
   const pngOverlayInputRef = useRef<HTMLInputElement | null>(null);
@@ -368,6 +382,56 @@ export default function EffectsPanel({
                   <span className="font-mono tabular-nums">{selectedMarkLockStatus.confidence}%</span>
                 </div>
               )}
+              <div className="rounded-md border border-emerald-400/45 bg-gradient-to-br from-emerald-950/40 to-cyan-950/25 p-2.5">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-200">Seguir Cuerpo · IA 33 pts</span>
+                  <span className={`rounded px-1.5 py-0.5 text-[9px] font-semibold ${bodyLockZoneLabel ? 'bg-emerald-500/25 text-emerald-100' : 'bg-night-800 text-gray-400'}`}>
+                    {bodyLockZoneLabel ? 'FIJADO' : 'AUTO'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!hasVideo || bodyLockBusy}
+                    onClick={onLockSelectedMarkToBody}
+                    className={`rounded-md border px-2.5 py-2 text-left text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                      bodyLockZoneLabel
+                        ? 'border-emerald-300 bg-emerald-500/25 text-white hover:bg-emerald-500/35'
+                        : 'border-emerald-400/60 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25'
+                    }`}
+                  >
+                    {bodyLockBusy
+                      ? 'Detectando cuerpo con IA…'
+                      : bodyLockZoneLabel
+                        ? `✓ Siguiendo: ${bodyLockZoneLabel} (Re-fijar)`
+                        : '🧍 Pegar al Cuerpo (Sigue al personaje)'}
+                  </button>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={onToggleBodySkeletonOverlay}
+                      aria-pressed={showBodySkeletonOverlay}
+                      className={`rounded border px-2 py-1 text-[10px] font-semibold transition ${showBodySkeletonOverlay ? 'border-cyan-300 bg-cyan-500/20 text-cyan-100' : 'border-night-600 bg-night-900/70 text-gray-300 hover:border-cyan-400/50'}`}
+                    >
+                      {showBodySkeletonOverlay ? '◉ Ocultar huesos' : '◎ Ver huesos IA'}
+                    </button>
+                    {bodyLockZoneLabel && (
+                      <button
+                        type="button"
+                        onClick={onUnlockSelectedMarkFromBody}
+                        className="rounded border border-night-600 bg-night-900/70 px-2 py-1 text-[10px] text-gray-300 transition hover:border-rose-400/50 hover:text-rose-200"
+                      >
+                        Soltar cuerpo
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p className="mt-1.5 text-[10px] leading-snug text-emerald-100/80">
+                  {bodyLockStatus || (bodyLockZoneLabel
+                    ? `Anclado al esqueleto real (${bodyLockZoneLabel}). Sigue posición, giro y escala aunque el personaje camine o gire.`
+                    : 'Usa PoseLandmarker local (offline) para pegar el efecto al pecho, torso, brazos o piernas en vista previa y exportación.')}
+                </p>
+              </div>
               <button type="button" onClick={autoTrackBusy ? onCancelAutoTrack : onAutoTrackSelectedMark} disabled={!autoTrackBusy && !canAutoTrackSelectedMark} className="rounded-md border border-emerald-300/40 bg-emerald-500/10 px-3 py-2 text-left text-xs font-semibold text-emerald-100 transition enabled:hover:border-emerald-200 enabled:hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45">
                 {autoTrackBusy ? '✕ Cancelar AUTO VFX' : '⚡ Fijar al objetivo (AUTO VFX 4×4)'}
               </button>
