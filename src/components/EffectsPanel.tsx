@@ -66,6 +66,7 @@ interface EffectsPanelProps {
   selectedMarkMaxDuration: number;
   selectedMarkKeyframeCount: number;
   selectedMarkTransform: { rotation: number; flipX: boolean; flipY: boolean } | null;
+  selectedMarkLockStatus?: { mode: 'mesh' | 'planar' | 'none'; confidence: number } | null;
   canAutoTrackSelectedMark: boolean;
   autoTrackBusy: boolean;
   autoTrackProgress: number;
@@ -172,6 +173,7 @@ export default function EffectsPanel({
   selectedMarkMaxDuration,
   selectedMarkKeyframeCount,
   selectedMarkTransform,
+  selectedMarkLockStatus,
   canAutoTrackSelectedMark,
   autoTrackBusy,
   autoTrackProgress,
@@ -301,10 +303,26 @@ export default function EffectsPanel({
                 {keyframePathPending ? '📍 Haz clic en destino (Punto B) · Cancelar' : '📍 Animar Movimiento (Punto A -> Punto B)'}
               </button>
               {keyframePathPending && <p className="text-[10px] leading-relaxed text-amber-100/70">El efecto comienza en su posición actual y termina en el punto que selecciones.</p>}
+              {selectedMarkLockStatus && selectedMarkLockStatus.mode !== 'none' && (
+                <div className={`flex items-center justify-between rounded-md border px-2.5 py-1.5 text-[10px] font-medium ${
+                  selectedMarkLockStatus.mode === 'mesh'
+                    ? 'border-cyan-400/40 bg-cyan-500/10 text-cyan-100'
+                    : selectedMarkLockStatus.confidence >= 45
+                      ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-100'
+                      : 'border-amber-400/40 bg-amber-500/10 text-amber-100'
+                }`}>
+                  <span>
+                    {selectedMarkLockStatus.mode === 'mesh'
+                      ? 'Malla 4×4 horneada (After Effects)'
+                      : 'Anclado planar (LK + Homografía)'}
+                  </span>
+                  <span className="font-mono tabular-nums">{selectedMarkLockStatus.confidence}%</span>
+                </div>
+              )}
               <button type="button" onClick={autoTrackBusy ? onCancelAutoTrack : onAutoTrackSelectedMark} disabled={!autoTrackBusy && !canAutoTrackSelectedMark} className="rounded-md border border-emerald-300/40 bg-emerald-500/10 px-3 py-2 text-left text-xs font-semibold text-emerald-100 transition enabled:hover:border-emerald-200 enabled:hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45">
-                {autoTrackBusy ? '✕ Cancelar AUTO VFX' : '⚡ AUTO VFX'}
+                {autoTrackBusy ? '✕ Cancelar AUTO VFX' : '⚡ Fijar al objetivo (AUTO VFX 4×4)'}
               </button>
-              <p className="text-[10px] leading-relaxed text-gray-400">Arrastra el efecto en distintos tiempos para añadir o corregir fotogramas clave automáticamente. {selectedMarkKeyframeCount} keyframe{selectedMarkKeyframeCount === 1 ? '' : 's'}.</p>
+              <p className="text-[10px] leading-relaxed text-gray-400">Al colocar un efecto se ancla automáticamente a los píxeles del objetivo. Pulsa “Fijar al objetivo” para hornear malla 4×4 y oclusión en todo el clip ({selectedMarkKeyframeCount} keyframe{selectedMarkKeyframeCount === 1 ? '' : 's'}).</p>
               {autoVfxStage !== 'idle' && (
                 <p className="text-[10px] font-medium text-cyan-100" role="status" aria-live="polite">
                   {autoVfxStage === 'models' ? 'Inicializando modelos IA offline…' : autoVfxStage === 'tracking' ? 'Analizando movimiento, homografía y malla 4x4…' : autoVfxStage === 'occlusion' ? 'Generando máscara de oclusión IA…' : autoVfxStage === 'baking' ? 'Estabilizando con Kalman y horneando keyframes…' : autoVfxStage === 'complete' ? autoVfxMessage : 'AUTO VFX detenido por un error'}

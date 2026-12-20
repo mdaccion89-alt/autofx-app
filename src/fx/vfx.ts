@@ -937,11 +937,17 @@ export function isBodyTrackedVfx(id: VfxId | null): id is 'blood' | 'squibHit' |
   return id === 'blood' || id === 'squibHit' || id === 'arterialPump' || id === 'bodyElectricity';
 }
 
-/** Effects whose position should follow the actual pixels under the placement click. */
+/** Effects whose position should follow the actual pixels under the placement click using planar optical tracking (LK + NCC + Homography). */
 export function isOpticalSurfaceVfx(id: VfxId | null): boolean {
   return id === 'bulletHole' || id === 'blood' || id === 'squibHit' || id === 'arterialPump'
     || id === 'pumpedBlood' || id === 'impactDust' || id === 'sparkBurst'
-    || id === 'bodyElectricity' || id === 'greenVeins' || id === 'faceWound' || id === 'muzzle';
+    || id === 'bodyElectricity' || id === 'greenVeins' || id === 'faceWound' || id === 'muzzle'
+    || id === 'wallCracks' || id === 'impact' || id === 'explosion' || id === 'fireSparks'
+    || id === 'volumetricSmoke' || id === 'dustPlume' || id === 'muzzleSmoke'
+    || id === 'shatteredGlass' || id === 'flyingDebris' || id === 'embers'
+    || id === 'energyBlade' || id === 'lightning' || id === 'shockwave' || id === 'laserBeam'
+    || id === 'forcePush' || id === 'aura' || id === 'teleport' || id === 'lensFlare'
+    || id === 'ashDisintegration';
 }
 
 /** Wounds remain locked only when explicitly authored with static PNG overlays without tracking. */
@@ -949,7 +955,7 @@ export function isStaticLockedWoundVfx(id: VfxId | null): boolean {
   return id === 'pngOverlay';
 }
 
-/** Mocha-style planar optical tracking stays enabled for wounds, blood, bullet holes, muzzle, body electricity, and veins. */
+/** Mocha-style planar optical tracking stays enabled for all world-space surface, impact, fire, energy, blood, and weapon effects. */
 export function isOpticalSurfaceTrackableVfx(id: VfxId | null): boolean {
   return isOpticalSurfaceVfx(id) && !isStaticLockedWoundVfx(id);
 }
@@ -2179,10 +2185,63 @@ function getOpticalSurfaceSpan(id: VfxId): { x: number; y: number } {
   return { x: 68, y: 60 };
 }
 
-/** Captures a 3x3 grid of image features from the exact frame at the placement click. */
+/**
+ * Shi-Tomasi minimum-eigenvalue corner score on the level-0 luma image.
+ * Used to snap outer planar tracking points onto real corners/texture instead of flat featureless pixels.
+ */
+function scoreCornerEnergy(level: SurfaceLumaPyramid['levels'][number], x: number, y: number): number {
+  let sxx = 0;
+  let syy = 0;
+  let sxy = 0;
+  for (let py = -2; py <= 2; py += 1) {
+    for (let px = -2; px <= 2; px += 1) {
+      const gx = sampleLumaBilinear(level, x + px + 1, y + py) - sampleLumaBilinear(level, x + px - 1, y + py);
+      const gy = sampleLumaBilinear(level, x + px, y + py + 1) - sampleLumaBilinear(level, x + px, y + py - 1);
+      sxx += gx * gx;
+      syy += gy * gy;
+      sxy += gx * gy;
+    }
+  }
+  const trace = sxx + syy;
+  const disc = Math.sqrt(Math.max(0, (sxx - syy) * (sxx - syy) + 4 * sxy * sxy));
+  return (trace - disc) * 0.5;
+}
+
+function snapToBestCorner(
+  level: SurfaceLumaPyramid['levels'][number],
+  targetX: number,
+  targetY: number,
+  searchRadius = 10,
+): { x: number; y: number } {
+  let bestX = targetX;
+  let bestY = targetY;
+  let bestScore = scoreCornerEnergy(level, targetX, targetY);
+  const minX = 4;
+  const maxX = Math.max(4, level.width - 5);
+  const minY = 4;
+  const maxY = Math.max(4, level.height - 5);
+  for (let dy = -searchRadius; dy <= searchRadius; dy += 2) {
+    const cy = Math.round(targetY + dy);
+    if (cy < minY || cy > maxY) continue;
+    for (let dx = -searchRadius; dx <= searchRadius; dx += 2) {
+      const cx = Math.round(targetX + dx);
+      if (cx < minX || cx > maxX) continue;
+      const score = scoreCornerEnergy(level, cx, cy);
+      if (score > bestScore * 1.04) {
+        bestScore = score;
+        bestX = cx;
+        bestY = cy;
+      }
+    }
+  }
+  return { x: bestX, y: bestY };
+}
+
+/** Captures a texture-snapped 3x3 grid of corner features from the exact clean frame at the placement click. */
 export function createOpticalSurfaceAnchor(frame: ImageData, x: number, y: number, id: VfxId, featurePatchSpan = 0): OpticalSurfaceAnchor | null {
   if (frame.width < SURFACE_PATCH_SIZE || frame.height < SURFACE_PATCH_SIZE) return null;
   const pyramid = createSurfaceLumaPyramid(frame);
+  const level0 = pyramid.levels[0];
   const patchRadius = featurePatchSpan > 0 ? 8 : SURFACE_PATCH_RADIUS;
   const patchStep = featurePatchSpan > 0 ? featurePatchSpan / (patchRadius * 2) : 1;
   const span = getOpticalSurfaceSpan(id);
@@ -2191,8 +2250,13 @@ export function createOpticalSurfaceAnchor(frame: ImageData, x: number, y: numbe
   const features: OpticalSurfaceFeature[] = [];
   for (const gridY of [-1, 0, 1]) {
     for (const gridX of [-1, 0, 1]) {
-      const featureX = Math.max(0, Math.min(frame.width - 1, centerX + gridX * span.x * 0.5));
-      const featureY = Math.max(0, Math.min(frame.height - 1, centerY + gridY * span.y * 0.5));
+      const rawX = Math.max(0, Math.min(frame.width - 1, centerX + gridX * span.x * 0.5));
+      const rawY = Math.max(0, Math.min(frame.height - 1, centerY + gridY * span.y * 0.5));
+      const snapped = (gridX === 0 && gridY === 0) || !level0
+        ? { x: rawX, y: rawY }
+        : snapToBestCorner(level0, rawX, rawY, 10);
+      const featureX = Math.max(0, Math.min(frame.width - 1, snapped.x));
+      const featureY = Math.max(0, Math.min(frame.height - 1, snapped.y));
       features.push({
         x: featureX,
         y: featureY,
@@ -2518,12 +2582,21 @@ function smoothOpticalSurfaceTarget(
   next: Omit<VfxSurfaceTarget, 'rotation' | 'scale'>,
   anchor: OpticalSurfaceAnchor,
 ): VfxSurfaceTarget {
-  const alpha = 0.35;
-  const deadzone = 1.2;
+  // Adaptive velocity-aware locking: eliminates rubber-band lag on moving targets
+  // while still suppressing sub-pixel jitter on stationary shots.
+  const deadzone = 0.18;
   const surfaceRadius = Math.max(1, Math.hypot(anchor.spanX, anchor.spanY) * 0.5);
   const centerDeltaX = next.x - previous.x;
   const centerDeltaY = next.y - previous.y;
-  const movedCenter = Math.hypot(centerDeltaX, centerDeltaY) > deadzone;
+  const centerDistance = Math.hypot(centerDeltaX, centerDeltaY);
+  const alpha = centerDistance > 2.5 && next.confidence >= 0.5
+    ? 0.94
+    : centerDistance > 0.65 && next.confidence >= 0.42
+      ? 0.84
+      : next.confidence >= 0.55
+        ? 0.72
+        : 0.48;
+  const movedCenter = centerDistance > deadzone;
   const x = movedCenter ? previous.x + centerDeltaX * alpha : previous.x;
   const y = movedCenter ? previous.y + centerDeltaY * alpha : previous.y;
 
@@ -2539,26 +2612,25 @@ function smoothOpticalSurfaceTarget(
       maximumCornerMovement = Math.max(maximumCornerMovement, Math.hypot(deltaX, deltaY));
     }
   }
+  const transformAlpha = Math.max(0.6, alpha * 0.92);
   let affine: [number, number, number, number] = maximumCornerMovement > deadzone
     ? [
-        oldAffine[0] + (rawAffine[0] - oldAffine[0]) * alpha,
-        oldAffine[1] + (rawAffine[1] - oldAffine[1]) * alpha,
-        oldAffine[2] + (rawAffine[2] - oldAffine[2]) * alpha,
-        oldAffine[3] + (rawAffine[3] - oldAffine[3]) * alpha,
+        oldAffine[0] + (rawAffine[0] - oldAffine[0]) * transformAlpha,
+        oldAffine[1] + (rawAffine[1] - oldAffine[1]) * transformAlpha,
+        oldAffine[2] + (rawAffine[2] - oldAffine[2]) * transformAlpha,
+        oldAffine[3] + (rawAffine[3] - oldAffine[3]) * transformAlpha,
       ]
     : [...oldAffine];
 
-  // Apply the same 1.2 px deadzone and 0.35 smoothing to the transform's
-  // rotation and scale, then retain its perspective-derived local shear.
   const affineRotation = Math.atan2(affine[1] - affine[2], affine[0] + affine[3]);
   const rotationDelta = wrapRadians(affineRotation - previous.rotation);
   const rotation = Math.abs(rotationDelta) * surfaceRadius > deadzone
-    ? previous.rotation + rotationDelta * alpha
+    ? previous.rotation + rotationDelta * transformAlpha
     : previous.rotation;
   const affineScale = Math.sqrt(Math.abs(affine[0] * affine[3] - affine[1] * affine[2]));
   const scaleDelta = affineScale - previous.scale;
   const scale = Math.abs(scaleDelta) * surfaceRadius > deadzone
-    ? previous.scale + scaleDelta * alpha
+    ? previous.scale + scaleDelta * transformAlpha
     : previous.scale;
   const correctedRotation = wrapRadians(rotation - affineRotation);
   const cosine = Math.cos(correctedRotation);
@@ -2575,16 +2647,17 @@ function smoothOpticalSurfaceTarget(
 
   const oldHomography = previous.homography ?? [1, 0, 0, 0, 1, 0, 0, 0];
   const rawHomography = next.homography ?? oldHomography;
-  const homography = oldHomography.map((value, index) => value + ((rawHomography[index] ?? value) - value) * alpha) as VfxSurfaceTarget['homography'];
+  const homography = oldHomography.map((value, index) => value + ((rawHomography[index] ?? value) - value) * transformAlpha) as VfxSurfaceTarget['homography'];
   return { x, y, affine, rotation, scale, confidence: next.confidence, ...(homography ? { homography } : {}) };
 }
 
-/** Tracks all nine points with pyramidal Lucas–Kanade, then refines and fits a local perspective surface. */
+/** Tracks all nine corner-snapped points with pyramidal Lucas–Kanade, then refines and fits a local perspective surface. */
 export function trackOpticalSurface(
   pyramid: SurfaceLumaPyramid,
   anchor: OpticalSurfaceAnchor,
   previous: OpticalSurfaceTrackerState,
   videoTime: number,
+  forceWideSearch = false,
 ): OpticalSurfaceTrackerState {
   if (Math.abs(videoTime - previous.lastVideoTime) < 0.0001 || anchor.features.length !== 9) return previous;
   const points = previous.points.slice();
@@ -2603,11 +2676,11 @@ export function trackOpticalSurface(
     if (!feature || !previousPoint) continue;
     const lk = trackSurfacePointLK(pyramid, feature, previousPoint);
     let refined = refineSurfacePointNcc(pyramid, feature, lk);
-    if (refined.confidence < 0.32) {
+    if (forceWideSearch || refined.confidence < 0.44) {
       const recovered = recoverSurfacePointNcc(pyramid, feature, previousPoint);
       if (recovered.confidence > refined.confidence) refined = recovered;
     }
-    if (refined.confidence < 0.32 || !Number.isFinite(refined.x) || !Number.isFinite(refined.y)) continue;
+    if (refined.confidence < 0.30 || !Number.isFinite(refined.x) || !Number.isFinite(refined.y)) continue;
     candidates.push({
       index,
       x: feature.x,
@@ -2623,7 +2696,7 @@ export function trackOpticalSurface(
   const deviations = candidates.map((candidate) => Math.hypot(candidate.dx - medianDx, candidate.dy - medianDy));
   const medianDeviation = median(deviations);
   const deviationMad = median(deviations.map((deviation) => Math.abs(deviation - medianDeviation)));
-  const outlierLimit = Math.max(2.8, medianDeviation + Math.max(2.5, deviationMad * 3.5));
+  const outlierLimit = Math.max(2.2, medianDeviation + Math.max(1.9, deviationMad * 2.8));
   const matches: Array<{ x: number; y: number; point: { x: number; y: number }; confidence: number }> = [];
   for (const candidate of candidates) {
     const displacementDeviation = Math.hypot(candidate.dx - medianDx, candidate.dy - medianDy);
@@ -2635,7 +2708,6 @@ export function trackOpticalSurface(
   if (!fitted) {
     return { ...previous, points, lastVideoTime: videoTime, misses: previous.misses + 1 };
   }
-  const [a, b, c, d] = fitted.affine;
   const fittedTarget: Omit<VfxSurfaceTarget, 'rotation' | 'scale'> = {
     x: fitted.x,
     y: fitted.y,
@@ -7237,6 +7309,45 @@ export function drawVfxMarks(frame: VfxFrame): void {
       ctx.beginPath();
       ctx.arc(geometry.rotationHandle.x, geometry.rotationHandle.y, handleSize * 0.25, -Math.PI * 0.8, Math.PI * 0.8);
       ctx.stroke();
+
+      // Preview-only lock status badge (planar LK or baked 4x4 After Effects mesh).
+      const hasBakedMesh = !!selectedTransform.mesh && selectedTransform.mesh.points.length === 16;
+      const lockLabel = hasBakedMesh
+        ? 'AE MESH 4x4'
+        : selectedSurfaceTarget
+          ? `LOCK ${Math.round(Math.max(0, Math.min(1, selectedSurfaceTarget.confidence)) * 100)}%`
+          : '';
+      if (lockLabel) {
+        const badgeColor = hasBakedMesh
+          ? '#22d3ee'
+          : (selectedSurfaceTarget?.confidence ?? 0) >= 0.45
+            ? '#34d399'
+            : '#fbbf24';
+        const anchorX = selectionMark.x;
+        const anchorY = selectionMark.y;
+        const crossSize = Math.max(5, handleSize * 0.42);
+        ctx.strokeStyle = badgeColor;
+        ctx.lineWidth = Math.max(1.2, handleSize * 0.1);
+        ctx.beginPath();
+        ctx.moveTo(anchorX - crossSize, anchorY);
+        ctx.lineTo(anchorX + crossSize, anchorY);
+        ctx.moveTo(anchorX, anchorY - crossSize);
+        ctx.lineTo(anchorX, anchorY + crossSize);
+        ctx.stroke();
+
+        const fontSize = Math.max(9, Math.min(13, Math.round(Math.min(width, height) * 0.016)));
+        ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        const textWidth = ctx.measureText(lockLabel).width;
+        const bx = geometry.corners[0].x;
+        const by = geometry.corners[0].y - fontSize - 10;
+        ctx.fillStyle = 'rgba(7, 7, 12, 0.82)';
+        ctx.fillRect(bx - 4, by - 2, textWidth + 12, fontSize + 6);
+        ctx.strokeStyle = badgeColor;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx - 4, by - 2, textWidth + 12, fontSize + 6);
+        ctx.fillStyle = badgeColor;
+        ctx.fillText(lockLabel, bx + 2, by + fontSize - 1);
+      }
       ctx.restore();
     }
   }

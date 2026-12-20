@@ -186,17 +186,21 @@ function applyInteractiveRelightingAndLightWrap(
   width: number,
   height: number,
   velocities?: ReadonlyMap<number, { x: number; y: number }>,
+  surfaceTargets?: ReadonlyMap<number, VfxSurfaceTarget>,
 ): void {
   const lightMarks: Array<{ x: number; y: number; color: string; radius: number; intensity: number; mode: 'fire' | 'energy' | 'blood'; instantFlash?: boolean }> = [];
   for (const mark of activeMarks) {
     const spec = getEmitterLightSpec(mark, videoTime);
     if (!spec) continue;
     const transform = getVfxMarkTransformAtTime(mark, videoTime);
+    const surface = surfaceTargets?.get(mark.id);
+    const lightX = surface?.x ?? transform.x;
+    const lightY = surface?.y ?? transform.y;
     const vel = velocities?.get(mark.id) ?? getVfxMarkVelocityAtTime(mark, videoTime);
     const speedBoost = Math.min(0.28, Math.hypot(vel.x, vel.y) / 900);
     lightMarks.push({
-      x: transform.x,
-      y: transform.y,
+      x: lightX,
+      y: lightY,
       color: spec.color,
       radius: spec.radius * (1 + speedBoost * 0.35),
       intensity: Math.min(0.9, spec.intensity * (1 + speedBoost)),
@@ -278,6 +282,7 @@ function applyAtmosphericHalationPass(
   videoTime: number,
   width: number,
   height: number,
+  surfaceTargets?: ReadonlyMap<number, VfxSurfaceTarget>,
 ): void {
   const emissives = activeMarks.filter((m) => FIRE_GLOW_IDS.has(m.vfx) || ENERGY_GLOW_IDS.has(m.vfx) || SMOKE_IDS.has(m.vfx));
   if (emissives.length === 0 || !state.emissiveGlowCtx) return;
@@ -293,14 +298,17 @@ function applyAtmosphericHalationPass(
     if (!spec) continue;
     hasGlow = true;
     const transform = getVfxMarkTransformAtTime(mark, videoTime);
+    const surface = surfaceTargets?.get(mark.id);
+    const gx = surface?.x ?? transform.x;
+    const gy = surface?.y ?? transform.y;
     const radius = spec.radius * 0.85;
-    const grad = gctx.createRadialGradient(transform.x, transform.y, 0, transform.x, transform.y, radius);
+    const grad = gctx.createRadialGradient(gx, gy, 0, gx, gy, radius);
     grad.addColorStop(0, `rgba(${spec.color}, ${spec.intensity * 0.42})`);
     grad.addColorStop(0.5, `rgba(${spec.color}, ${spec.intensity * 0.14})`);
     grad.addColorStop(1, `rgba(${spec.color}, 0)`);
     gctx.fillStyle = grad;
     gctx.beginPath();
-    gctx.arc(transform.x, transform.y, radius, 0, Math.PI * 2);
+    gctx.arc(gx, gy, radius, 0, Math.PI * 2);
     gctx.fill();
   }
   gctx.restore();
@@ -503,13 +511,13 @@ export function renderCinemaCompositeFrame(
     invalidate,
   });
 
-  // Step 5: Interactive flickering skin lighting (color-dodge) & edge light wrap
+  // Step 5: Interactive flickering skin lighting (color-dodge) & edge light wrap locked to tracked targets
   if (automaticEffectIntegration !== false) {
-    applyInteractiveRelightingAndLightWrap(state, ctx, activeMarks, featheredMatte, videoTime, width, height, velocities);
+    applyInteractiveRelightingAndLightWrap(state, ctx, activeMarks, featheredMatte, videoTime, width, height, velocities, surfaceTargets);
   }
 
-  // Step 6: Atmospheric halation / soft lens scatter
-  applyAtmosphericHalationPass(state, ctx, activeMarks, videoTime, width, height);
+  // Step 6: Atmospheric halation / soft lens scatter locked to tracked targets
+  applyAtmosphericHalationPass(state, ctx, activeMarks, videoTime, width, height, surfaceTargets);
 
   // Step 6b: Post-processing Quality Enhancer (sharpen, denoise, contrast, auto-grade, film grain)
   if (qualityEnhancer?.enabled) {

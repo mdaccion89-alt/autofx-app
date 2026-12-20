@@ -909,6 +909,7 @@ export default function App() {
   const faceInterpolationStepRef = useRef(0);
   const opticalSurfaceAnchorsRef = useRef(new Map<number, OpticalSurfaceAnchor>());
   const opticalSurfaceTrackersRef = useRef(new Map<number, OpticalSurfaceTrackerState>());
+  const cleanVideoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const surfaceTargetsRef = useRef(new Map<number, VfxSurfaceTarget>());
   const faceTrackersRef = useRef(new Map<number, { faceX: number; faceY: number; landmarkIndex: number }>());
   const latestFaceTargetsRef = useRef(new Map<number, FaceVfxTarget>());
@@ -1971,12 +1972,13 @@ export default function App() {
             }
             if (!anchor) continue;
             let tracker = opticalSurfaceTrackersRef.current.get(mark.id);
-            if (!tracker) {
+            if (!tracker || Math.abs(time - mark.time) < 0.025) {
+              // Returning to the placement frame resets lock cleanly to the exact clicked pixels.
               tracker = createInitialOpticalSurfaceState(anchor, mark.time);
               opticalSurfaceTrackersRef.current.set(mark.id, tracker);
-            }
-            if (Math.abs(time - tracker.lastVideoTime) >= 0.0001) {
-              tracker = trackOpticalSurface(pyramid, anchor, tracker, time);
+            } else if (Math.abs(time - tracker.lastVideoTime) >= 0.0001) {
+              const forceWideSearch = Math.abs(time - tracker.lastVideoTime) > 0.18;
+              tracker = trackOpticalSurface(pyramid, anchor, tracker, time, forceWideSearch);
               opticalSurfaceTrackersRef.current.set(mark.id, tracker);
             }
             surfaceTargets.set(mark.id, tracker.target);
@@ -3303,7 +3305,24 @@ export default function App() {
         : undefined;
       if ((shouldMotionTrack || shouldSurfaceTrack) && !trackingFrame) {
         try {
-          trackingFrame = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+          // Capture clean raw <video> pixels (never dirty canvas with VFX glows or cyan selection boxes).
+          let cleanCanvas = cleanVideoCanvasRef.current;
+          if (!cleanCanvas) {
+            cleanCanvas = document.createElement('canvas');
+            cleanVideoCanvasRef.current = cleanCanvas;
+          }
+          if (cleanCanvas.width !== canvas.width || cleanCanvas.height !== canvas.height) {
+            cleanCanvas.width = canvas.width;
+            cleanCanvas.height = canvas.height;
+          }
+          const cleanCtx = cleanCanvas.getContext('2d');
+          if (cleanCtx && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+            cleanCtx.clearRect(0, 0, canvas.width, canvas.height);
+            cleanCtx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            trackingFrame = cleanCtx.getImageData(0, 0, canvas.width, canvas.height);
+          } else {
+            trackingFrame = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+          }
         } catch {
           trackingFrame = undefined;
         }
@@ -5607,6 +5626,19 @@ export default function App() {
             if (!selected) return null;
             const transform = getVfxMarkTransformAtTime(selected, videoRef.current?.currentTime ?? selected.time);
             return { rotation: transform.rotation, flipX: selected.flipX ?? false, flipY: selected.flipY ?? false };
+          })()}
+          selectedMarkLockStatus={(() => {
+            const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
+            if (!selected) return null;
+            const transform = getVfxMarkTransformAtTime(selected, videoRef.current?.currentTime ?? selected.time);
+            if (transform.mesh && transform.mesh.points.length === 16) {
+              return { mode: 'mesh' as const, confidence: Math.round((transform.confidence ?? 1) * 100) };
+            }
+            const surface = surfaceTargetsRef.current.get(selected.id);
+            if (surface) {
+              return { mode: 'planar' as const, confidence: Math.round(Math.max(0, Math.min(1, surface.confidence)) * 100) };
+            }
+            return { mode: 'none' as const, confidence: 0 };
           })()}
           canAutoTrackSelectedMark={vfxMarks.some((mark) => mark.id === selectedVfxMarkId && mark.vfx !== 'title' && mark.vfx !== 'objectRemoval')}
           autoTrackBusy={autoTrackBusy}
