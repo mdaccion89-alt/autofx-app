@@ -534,7 +534,7 @@ export function renderCinemaCompositeFrame(
       motionEchoBuffer,
       faceLandmarks,
       poseLandmarks,
-      sourceFrameCanvas: hasCloak ? state.baseFrameCanvas : null,
+      sourceFrameCanvas: needsCleanSource ? state.baseFrameCanvas : null,
       muzzleRelightingEnabled,
       skipMochaIds,
       invalidate,

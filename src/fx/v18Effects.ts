@@ -1,4 +1,5 @@
 import { getMuzzlePresetById } from './muzzlePresets';
+import { getRealVfxPlate } from './realVfxAssets';
 import { drawHeatHazeDisplacement, type FaceLandmarkPoint, type VfxMark } from './vfx';
 
 export type EyeVfxMode =
@@ -55,6 +56,7 @@ export function drawMuzzlePreset500Overlay(
   mark: VfxMark,
   elapsed: number,
   width: number,
+  hasRealMuzzlePlate = false,
 ): void {
   const preset = getMuzzlePresetById(mark.muzzlePresetId);
   if (!preset || elapsed < 0 || elapsed > preset.duration) return;
@@ -69,50 +71,52 @@ export function drawMuzzlePreset500Overlay(
   if (rawAngle === 'topDown') ctx.rotate(Math.PI * 0.5);
   ctx.scale(dir, 1);
 
-  // Unique deterministic multi-point starburst with pure white core
-  ctx.globalCompositeOperation = 'lighter';
   const outerR = (38 + rnd(seed) * 28) * scale * (0.72 + fade * 0.45);
-  const innerR = outerR * (0.14 + rnd(seed + 1) * 0.12);
-  ctx.fillStyle = preset.outerColor;
-  ctx.globalAlpha = fade * 0.72;
-  ctx.beginPath();
-  for (let i = 0; i < preset.starPoints * 2; i += 1) {
-    const a = (i / (preset.starPoints * 2)) * Math.PI * 2 + rnd(seed + 2) * 0.4;
-    const isTip = i % 2 === 0;
-    const jitter = isTip ? 0.65 + rnd(seed + 10 + i * 3) * 0.75 : 0.8 + rnd(seed + 20 + i) * 0.35;
-    const r = (isTip ? outerR : innerR) * jitter;
-    const px = Math.cos(a) * r * (isTip && i === 0 ? 1.55 : 1);
-    const py = Math.sin(a) * r;
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
+  if (!hasRealMuzzlePlate) {
+    // Fallback procedural starburst when real photographic plate has not decoded yet
+    ctx.globalCompositeOperation = 'lighter';
+    const innerR = outerR * (0.14 + rnd(seed + 1) * 0.12);
+    ctx.fillStyle = preset.outerColor;
+    ctx.globalAlpha = fade * 0.72;
+    ctx.beginPath();
+    for (let i = 0; i < preset.starPoints * 2; i += 1) {
+      const a = (i / (preset.starPoints * 2)) * Math.PI * 2 + rnd(seed + 2) * 0.4;
+      const isTip = i % 2 === 0;
+      const jitter = isTip ? 0.65 + rnd(seed + 10 + i * 3) * 0.75 : 0.8 + rnd(seed + 20 + i) * 0.35;
+      const r = (isTip ? outerR : innerR) * jitter;
+      const px = Math.cos(a) * r * (isTip && i === 0 ? 1.55 : 1);
+      const py = Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // Horizontal anamorphic optical flare streak
+    const streakW = Math.max(160, width * 0.34 * preset.anamorphicStreak) * fade;
+    const streakH = Math.max(3, 12 * scale * fade);
+    const streakGrad = ctx.createLinearGradient(-streakW * 0.4, 0, streakW * 0.65, 0);
+    streakGrad.addColorStop(0, 'rgba(255,255,255,0)');
+    streakGrad.addColorStop(0.38, preset.outerColor);
+    streakGrad.addColorStop(0.5, preset.coreColor);
+    streakGrad.addColorStop(0.62, preset.outerColor);
+    streakGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = fade * 0.68;
+    ctx.fillStyle = streakGrad;
+    ctx.fillRect(-streakW * 0.4, -streakH * 0.5, streakW * 1.05, streakH);
   }
-  ctx.closePath();
-  ctx.fill();
 
-  // Horizontal anamorphic optical flare streak
-  const streakW = Math.max(160, width * 0.34 * preset.anamorphicStreak) * fade;
-  const streakH = Math.max(3, 12 * scale * fade);
-  const streakGrad = ctx.createLinearGradient(-streakW * 0.4, 0, streakW * 0.65, 0);
-  streakGrad.addColorStop(0, 'rgba(255,255,255,0)');
-  streakGrad.addColorStop(0.38, preset.outerColor);
-  streakGrad.addColorStop(0.5, preset.coreColor);
-  streakGrad.addColorStop(0.62, preset.outerColor);
-  streakGrad.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.globalCompositeOperation = 'screen';
-  ctx.globalAlpha = fade * 0.68;
-  ctx.fillStyle = streakGrad;
-  ctx.fillRect(-streakW * 0.4, -streakH * 0.5, streakW * 1.05, streakH);
-
-  // Hot white nucleus
+  // Subtle preset-tinted incandescent core glint
   ctx.globalCompositeOperation = 'lighter';
-  ctx.globalAlpha = fade * 0.95;
-  const core = ctx.createRadialGradient(0, 0, 1, 0, 0, outerR * 0.38);
+  ctx.globalAlpha = fade * (hasRealMuzzlePlate ? 0.42 : 0.95);
+  const core = ctx.createRadialGradient(0, 0, 1, 0, 0, outerR * (hasRealMuzzlePlate ? 0.24 : 0.38));
   core.addColorStop(0, '#ffffff');
   core.addColorStop(0.45, preset.coreColor);
   core.addColorStop(1, 'rgba(255,255,255,0)');
   ctx.fillStyle = core;
   ctx.beginPath();
-  ctx.arc(0, 0, outerR * 0.38, 0, Math.PI * 2);
+  ctx.arc(0, 0, outerR * (hasRealMuzzlePlate ? 0.24 : 0.38), 0, Math.PI * 2);
   ctx.fill();
 
   // Ballistic spark streaks
@@ -157,30 +161,50 @@ export function drawPumpedBloodEffect(
   ctx.save();
   ctx.translate(mark.x, mark.y);
 
-  // Embedded wound absorption (multiply)
-  ctx.save();
-  ctx.globalCompositeOperation = 'multiply';
-  const stain = ctx.createRadialGradient(0, 0, 2, 0, 0, 34 * scale);
-  stain.addColorStop(0, 'rgba(65, 4, 12, 0.96)');
-  stain.addColorStop(0.55, 'rgba(130, 12, 22, 0.78)');
-  stain.addColorStop(1, 'rgba(130, 12, 22, 0)');
-  ctx.fillStyle = stain;
-  ctx.beginPath();
-  ctx.ellipse(0, 0, 34 * scale, 38 * scale, rnd(seed) * 0.6 - 0.3, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
+  const realWound = getRealVfxPlate('gunshotWound');
+  const realSplatter = getRealVfxPlate('bloodSplatter');
+  if (realWound) {
+    const wSize = (62 + pulse * 6) * scale;
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (realSplatter) {
+      const spSize = wSize * 1.45;
+      ctx.save();
+      ctx.globalAlpha = 0.58;
+      ctx.rotate((rnd(seed + 4) - 0.5) * 0.6);
+      ctx.drawImage(realSplatter, -spSize / 2, -spSize * 0.44, spSize, spSize);
+      ctx.restore();
+    }
+    ctx.rotate(rnd(seed + 2) * Math.PI * 2);
+    ctx.drawImage(realWound, -wSize / 2, -wSize / 2, wSize, wSize);
+    ctx.restore();
+  } else {
+    // Embedded wound absorption (multiply) fallback
+    ctx.save();
+    ctx.globalCompositeOperation = 'multiply';
+    const stain = ctx.createRadialGradient(0, 0, 2, 0, 0, 34 * scale);
+    stain.addColorStop(0, 'rgba(65, 4, 12, 0.96)');
+    stain.addColorStop(0.55, 'rgba(130, 12, 22, 0.78)');
+    stain.addColorStop(1, 'rgba(130, 12, 22, 0)');
+    ctx.fillStyle = stain;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 34 * scale, 38 * scale, rnd(seed) * 0.6 - 0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
 
-  // Pulsing cavity with inner depth shadow
-  const r = (9 + pulse * 3.2) * scale;
-  const cavity = ctx.createRadialGradient(-1, -1, 0.5, 0, 0, r * 1.15);
-  cavity.addColorStop(0, '#090002');
-  cavity.addColorStop(0.55, '#4a030c');
-  cavity.addColorStop(0.85, '#991b1b');
-  cavity.addColorStop(1, 'rgba(40,0,6,0)');
-  ctx.fillStyle = cavity;
-  ctx.beginPath();
-  ctx.arc(0, 0, r * 1.15, 0, Math.PI * 2);
-  ctx.fill();
+    // Pulsing cavity with inner depth shadow
+    const r = (9 + pulse * 3.2) * scale;
+    const cavity = ctx.createRadialGradient(-1, -1, 0.5, 0, 0, r * 1.15);
+    cavity.addColorStop(0, '#090002');
+    cavity.addColorStop(0.55, '#4a030c');
+    cavity.addColorStop(0.85, '#991b1b');
+    cavity.addColorStop(1, 'rgba(40,0,6,0)');
+    ctx.fillStyle = cavity;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 1.15, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   // Pressurized blood jets ejected every heartbeat
   const beatIndex = Math.floor(elapsed / beatPeriod);
@@ -225,10 +249,11 @@ export function drawPumpedBloodEffect(
     }
   }
 
-  // Wet specular rim glint on systolic peak
-  if (pulse > 0.3) {
+  // Subtle wet specular rim glint only for the procedural fallback (real plate already carries wet highlights)
+  if (!realWound && pulse > 0.3) {
+    const r = (9 + pulse * 3.2) * scale;
     ctx.globalCompositeOperation = 'screen';
-    ctx.fillStyle = `rgba(255, 190, 190, ${0.38 * pulse})`;
+    ctx.fillStyle = `rgba(255, 190, 190, ${0.26 * pulse})`;
     ctx.beginPath();
     ctx.ellipse(-r * 0.25, -r * 0.22, r * 0.34, r * 0.16, -0.5, 0, Math.PI * 2);
     ctx.fill();

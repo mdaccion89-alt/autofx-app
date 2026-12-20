@@ -80,6 +80,7 @@ import {
   type QualityEnhancerSettings,
 } from './fx/postProcessor';
 import { playActionPack50Sound, playMuzzleCategorySound } from './fx/sound';
+import { ensureRealVfxAssetsLoaded, onRealVfxAssetsUpdate } from './fx/realVfxAssets';
 import {
   disposeMochaSession,
   getLoadedOpenCv,
@@ -1538,6 +1539,13 @@ export default function App() {
       || vfxMarks.some((mark) => !!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx));
     if (needsPose) void ensurePoseLandmarker().catch(() => {});
   }, [activeVfx, ensurePoseLandmarker, hasVideo, showBodySkeletonOverlay, vfxMarks]);
+
+  useEffect(() => {
+    ensureRealVfxAssetsLoaded();
+    return onRealVfxAssetsUpdate(() => {
+      renderDirtyRef.current = true;
+    });
+  }, []);
 
   useEffect(() => {
     retainStaticSurfaceWounds(vfxMarks);
@@ -5933,6 +5941,11 @@ export default function App() {
       soundedMarkIdsRef.current.clear();
       lastSoundTimeRef.current = null;
       latestTrackingFrameRef.current = null;
+      lastPoseInferenceTimeRef.current = Number.NaN;
+      previousBodyTargetsRef.current.clear();
+      if (marksRef.current.some((mark) => !!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx))) {
+        await ensurePoseLandmarker().catch(() => null);
+      }
       const firstStart = getSegmentEntrySourceTime(currentSegments[0], 1);
       for (const mark of marksRef.current) {
         if (!usesMotionTracking(mark)) continue;

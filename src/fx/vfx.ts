@@ -1,6 +1,7 @@
 import { getBurstShotCount, getBurstShotInterval, playCloakShimmer, playEnergyBladeHum, playExplosion, playEyeVfxHum, playFireWrapWhoosh, playGunshot, playHeartbeatPump, playLightningCrack, playPresetAccent, playShockwave, playSquibImpact, playTelekinesis, playTeleport, type WeaponBurstMode, type WeaponId } from './sound';
 import { interpolatePlanarMesh, transformPlanarMesh } from './leoEngine.mjs';
 import type { MochaTrackRecord } from './mochaOpenCvTracker';
+import { getRealVfxAssetsVersion, getRealVfxPlate } from './realVfxAssets';
 import {
   drawArmFireWrapEffect,
   drawEyeVfxEffect,
@@ -3339,7 +3340,48 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   }
 
   const geometry = preset?.geometry ?? defaultGeometry;
-  drawPresetMuzzleGeometry(ctx, geometry, fade * (preset?.intensity ?? 1), plasmaVent ? '#67e8f9' : '#ff9a2f', seed, angle, weapon);
+  const realMuzzle = !plasmaVent ? getRealVfxPlate('muzzleFlash') : null;
+  if (realMuzzle) {
+    // Draw authentic photographic ActionVFX rifle muzzle flash aligned right at barrel origin
+    const flashLen = (weapon === 'shotgun' || weapon === 'sniper' || weapon === 'sniper50' ? 230 : weapon === 'assaultRifle' ? 195 : weapon === 'silenced' ? 92 : 155)
+      * (angle === 'front' ? 0.62 : angle === 'back' ? 0.72 : 1)
+      * (0.84 + fade * 0.24);
+    const flashHeight = flashLen * (realMuzzle.height / Math.max(1, realMuzzle.width)) * (angle === 'front' ? 1.48 : 1.08);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (rnd(seed + 19) > 0.5) ctx.scale(1, -1);
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = Math.min(1, fade * 1.15);
+    ctx.drawImage(realMuzzle, -flashLen * 0.165, -flashHeight * 0.52, flashLen, flashHeight);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = Math.min(0.68, fade * 0.72);
+    ctx.drawImage(realMuzzle, -flashLen * 0.165, -flashHeight * 0.52, flashLen, flashHeight);
+    ctx.restore();
+  } else {
+    drawPresetMuzzleGeometry(ctx, geometry, fade * (preset?.intensity ?? 1), plasmaVent ? '#67e8f9' : '#ff9a2f', seed, angle, weapon);
+  }
+
+  // Only apply wide stylized anamorphic laser streak & lens ghost rings for sci-fi/procedural fallback;
+  // when using the real photographic ActionVFX rifle flash, add only a tight, natural optical core glow.
+  if (realMuzzle) {
+    if (elapsed < 0.08) {
+      const coreFade = Math.max(0, 1 - elapsed / 0.08);
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const tightGlow = ctx.createRadialGradient(0, 0, 1, 0, 0, 42 * (0.7 + 0.35 * coreFade));
+      tightGlow.addColorStop(0, `rgba(255,248,225,${0.55 * coreFade})`);
+      tightGlow.addColorStop(0.35, `rgba(255,190,105,${0.22 * coreFade})`);
+      tightGlow.addColorStop(1, 'rgba(255,120,30,0)');
+      ctx.fillStyle = tightGlow;
+      ctx.beginPath();
+      ctx.arc(0, 0, 42 * (0.7 + 0.35 * coreFade), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+    return;
+  }
 
   // Video Copilot Optical Flares: horizontal anamorphic streak + starburst core
   if (elapsed < 0.14) {
@@ -3612,7 +3654,8 @@ function drawMuzzle(
       }
       drawMuzzleFlash(ctx, mark, shotElapsed, width, height);
       if (mark.muzzlePresetId) {
-        drawMuzzlePreset500Overlay(ctx, mark, shotElapsed, width);
+        const hasRealMuzzlePlate = weapon !== 'sciFiLaser' && weapon !== 'sciFiPlasma' && !!getRealVfxPlate('muzzleFlash');
+        drawMuzzlePreset500Overlay(ctx, mark, shotElapsed, width, hasRealMuzzlePlate);
       }
     }
     drawMuzzleSparks(ctx, mark, shotElapsed, width, height);
@@ -3622,6 +3665,19 @@ function drawMuzzle(
 }
 
 function drawBulletHole(ctx: CanvasRenderingContext2D, mark: VfxMark, lighting?: SurfaceLightingSample): void {
+  const realHole = getRealVfxPlate('bulletHole');
+  if (realHole) {
+    const seed = mark.id * 19;
+    const size = 44 + rnd(seed + 2) * 14;
+    ctx.save();
+    ctx.translate(mark.x, mark.y);
+    ctx.rotate(rnd(seed + 1) * Math.PI * 2);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(realHole, -size / 2, -size / 2, size, size);
+    ctx.restore();
+    return;
+  }
   const seed = mark.id * 19;
   const radius = 7 + rnd(seed) * 2.5;
   ctx.save();
@@ -5029,6 +5085,22 @@ function drawWeldedBodyBurst(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
   const burstY = screenOrigin.y;
   const age = Math.max(0, Math.min(1, elapsed / 0.15));
   const fade = 1 - age;
+  const realBurst = getRealVfxPlate('bloodBurst');
+  if (realBurst) {
+    const baseScale = Math.max(0.5, mark.scale ?? 1);
+    const size = (48 + Math.pow(age, 0.55) * 145) * baseScale;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.translate(burstX, burstY);
+    ctx.rotate(rnd(mark.id * 43 + 7) * Math.PI * 2);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = Math.max(0, Math.min(1, (1 - age * age) * 0.96));
+    ctx.drawImage(realBurst, -size / 2, -size / 2, size, size);
+    ctx.restore();
+    return 1;
+  }
   const mistCount = Math.min(12, particleBudget);
   const dropletCount = Math.min(18, particleBudget - mistCount);
   const gravity = 760;
@@ -5079,6 +5151,20 @@ function drawWeldedBodyBurst(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
 
 function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 40): number {
   if (elapsed < 0.15) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
+  const realBlood = getRealVfxPlate('bloodSplatter');
+  if (realBlood) {
+    const seed = getMarkSeed(mark, 401);
+    const size = 96 + rnd(seed + 1) * 28;
+    ctx.save();
+    ctx.translate(mark.x, mark.y + size * 0.04);
+    ctx.rotate((rnd(seed + 3) - 0.5) * 0.45);
+    if (rnd(seed + 5) > 0.5) ctx.scale(-1, 1);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(realBlood, -size / 2, -size / 2, size, size);
+    ctx.restore();
+    return 0;
+  }
   const seed = getMarkSeed(mark, 401);
   const stainWidth = 28 + rnd(seed + 1) * 10;
   const stainHeight = 20 + rnd(seed + 2) * 9;
@@ -5156,6 +5242,28 @@ function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
 
 function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 24): number {
   if (elapsed < 0.15) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
+  const realWound = getRealVfxPlate('gunshotWound');
+  if (realWound) {
+    const seed = getMarkSeed(mark, 709);
+    const size = 66 + rnd(seed + 1) * 18;
+    const realSplatter = getRealVfxPlate('bloodSplatter');
+    ctx.save();
+    ctx.translate(mark.x, mark.y);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (realSplatter) {
+      const spSize = size * 1.48;
+      ctx.save();
+      ctx.globalAlpha = 0.62;
+      ctx.rotate((rnd(seed + 9) - 0.5) * 0.65);
+      ctx.drawImage(realSplatter, -spSize / 2, -spSize * 0.42, spSize, spSize);
+      ctx.restore();
+    }
+    ctx.rotate(rnd(seed + 3) * Math.PI * 2);
+    ctx.drawImage(realWound, -size / 2, -size / 2, size, size);
+    ctx.restore();
+    return 0;
+  }
   const seed = getMarkSeed(mark, 709);
   const stainX = 24 + rnd(seed + 1) * 8;
   const stainY = 18 + rnd(seed + 2) * 7;
@@ -5606,6 +5714,18 @@ function drawFaceWound(
   faceWidth: number,
   id: number,
 ): void {
+  const realWound = getRealVfxPlate('gunshotWound');
+  if (realWound) {
+    const size = Math.max(26, Math.min(72, faceWidth * 0.28));
+    ctx.save();
+    ctx.translate(point.x, point.y);
+    ctx.rotate(rnd(id * 17 + 3) * Math.PI * 2);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(realWound, -size / 2, -size / 2, size, size);
+    ctx.restore();
+    return;
+  }
   const radius = Math.max(3, Math.min(11, faceWidth * 0.035));
   ctx.save();
   ctx.translate(point.x, point.y);
@@ -6508,7 +6628,7 @@ export function prepareStaticSurfaceWound(mark: VfxMark, width: number, height: 
   if (!isCachedSurfaceWound(mark)) return;
   const resolution = Math.max(2, Math.min(3, Math.ceil(Math.max(width, height) / 1440)));
   const extent = getStaticSurfaceWoundExtent(mark);
-  const signature = `${mark.vfx}:${mark.presetId ?? ''}:${width}x${height}:${resolution}`;
+  const signature = `${mark.vfx}:${mark.presetId ?? ''}:${width}x${height}:${resolution}:rv${getRealVfxAssetsVersion()}`;
   const cached = staticSurfaceWoundBitmaps.get(mark.id);
   if (cached?.signature === signature) return;
 
@@ -6559,20 +6679,24 @@ export function prepareStaticSurfaceWound(mark: VfxMark, width: number, height: 
       break;
     }
   }
-  // A tiny deterministic grain layer helps the pre-rendered decal share the
-  // footage texture without regenerating its geometry during playback.
-  context.save();
-  context.globalCompositeOperation = 'source-atop';
-  for (let index = 0; index < 120; index += 1) {
-    const seed = getMarkSeed(mark, 11003 + index * 13);
-    const x = (rnd(seed + 1) - 0.5) * extent * 1.82;
-    const y = (rnd(seed + 2) - 0.5) * extent * 1.82;
-    context.fillStyle = index % 2 === 0 ? 'rgba(255, 230, 224, 0.12)' : 'rgba(15, 4, 8, 0.15)';
-    context.beginPath();
-    context.arc(x, y, 0.22 + rnd(seed + 3) * 0.72, 0, Math.PI * 2);
-    context.fill();
+  // Only add synthetic procedural grain specks when real photographic VFX plates are not yet loaded
+  const usedRealPlate = (mark.vfx === 'bulletHole' && !!getRealVfxPlate('bulletHole'))
+    || (mark.vfx === 'blood' && !!getRealVfxPlate('bloodSplatter'))
+    || ((mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' || mark.vfx === 'faceWound') && !!getRealVfxPlate('gunshotWound'));
+  if (!usedRealPlate) {
+    context.save();
+    context.globalCompositeOperation = 'source-atop';
+    for (let index = 0; index < 120; index += 1) {
+      const seed = getMarkSeed(mark, 11003 + index * 13);
+      const x = (rnd(seed + 1) - 0.5) * extent * 1.82;
+      const y = (rnd(seed + 2) - 0.5) * extent * 1.82;
+      context.fillStyle = index % 2 === 0 ? 'rgba(255, 230, 224, 0.12)' : 'rgba(15, 4, 8, 0.15)';
+      context.beginPath();
+      context.arc(x, y, 0.22 + rnd(seed + 3) * 0.72, 0, Math.PI * 2);
+      context.fill();
+    }
+    context.restore();
   }
-  context.restore();
   staticSurfaceWoundBitmaps.set(mark.id, { signature, canvas, extent });
 }
 
