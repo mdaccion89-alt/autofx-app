@@ -29,8 +29,8 @@ protocol.registerSchemesAsPrivileged([
 
 const devServerUrl = process.env.VITE_DEV_SERVER_URL || 'http://127.0.0.1:5173';
 const liveAppUrl = 'https://mdaccion89-alt.github.io/autofx-app/';
-const localAppUrl = 'autofx://app/index.html';
-const liveProbeTimeoutMs = 2500;
+const liveAppFilterPattern = 'https://mdaccion89-alt.github.io/autofx-app/*';
+const localDistIndexPath = path.join(__dirname, '..', 'dist', 'index.html');
 const updateStatus = { state: 'idle', progress: 0 };
 
 const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mov', '.mkv', '.avi', '.m4v']);
@@ -139,16 +139,12 @@ function writeProjectsIndex(entries) {
   return sorted;
 }
 
-function withCacheBuster(url) {
-  const cacheBusted = new URL(url);
-  cacheBusted.searchParams.set('autofx_boot', Date.now().toString());
-  return cacheBusted.href;
-}
-
 function isTrustedAppUrl(rawUrl) {
   try {
     const url = new URL(rawUrl);
     if (url.protocol === 'autofx:' && url.hostname === 'app') return true;
+    if (url.protocol === 'file:' && path.resolve(decodeURIComponent(url.pathname)) === path.resolve(localDistIndexPath)) return true;
+    if (url.protocol === 'file:' && rawUrl === pathToFileURL(localDistIndexPath).href) return true;
     if (url.origin === new URL(liveAppUrl).origin && url.pathname.startsWith('/autofx-app/')) return true;
     return url.origin === new URL(devServerUrl).origin;
   } catch {
@@ -156,40 +152,70 @@ function isTrustedAppUrl(rawUrl) {
   }
 }
 
-async function findReachableLiveApp() {
-  if (!net.isOnline()) return null;
-  const candidateUrl = withCacheBuster(liveAppUrl);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), liveProbeTimeoutMs);
+function disableGitHubPagesCaching() {
+  session.defaultSession.webRequest.onHeadersReceived(
+    { urls: [liveAppFilterPattern] },
+    (details, callback) => {
+      const responseHeaders = { ...(details.responseHeaders || {}) };
+      for (const headerName of Object.keys(responseHeaders)) {
+        const lower = headerName.toLowerCase();
+        if (lower === 'cache-control' || lower === 'pragma' || lower === 'expires') {
+          delete responseHeaders[headerName];
+        }
+      }
+      responseHeaders['Cache-Control'] = ['no-store, no-cache, must-revalidate'];
+      responseHeaders['Pragma'] = ['no-cache'];
+      responseHeaders['Expires'] = ['0'];
+      callback({ responseHeaders });
+    },
+  );
+}
+
+async function clearLiveAppCacheAndWorkers() {
   try {
-    const response = await net.fetch(candidateUrl, {
-      method: 'GET',
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    const reachable = response.ok && (response.headers.get('content-type') || '').toLowerCase().includes('text/html');
-    await response.body?.cancel();
-    return reachable ? candidateUrl : null;
+    await session.defaultSession.clearCache();
   } catch {
-    return null;
-  } finally {
-    clearTimeout(timeout);
+    // Non-fatal; continue loading fresh URL.
+  }
+  try {
+    await session.defaultSession.clearStorageData({
+      storages: ['serviceworkers', 'cachestorage'],
+    });
+  } catch {
+    // Non-fatal; keep IndexedDB and localStorage untouched for saved projects.
   }
 }
 
-async function loadPackagedApp(window) {
-  // Render the bundled editor immediately while checking whether Pages is reachable.
-  const localLoad = window.loadURL(localAppUrl).catch(() => {});
-  const liveUrl = await findReachableLiveApp();
-  await localLoad;
-  if (!liveUrl || window.isDestroyed()) return;
+async function loadPackagedApp(mainWindow) {
+  await clearLiveAppCacheAndWorkers();
+  if (mainWindow.isDestroyed()) return;
 
+  let fallbackLoaded = false;
+  const loadLocalFallback = () => {
+    if (fallbackLoaded || mainWindow.isDestroyed()) return;
+    fallbackLoaded = true;
+    void mainWindow.loadFile(localDistIndexPath).catch(() => {});
+  };
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return;
+    if (typeof validatedURL === 'string' && validatedURL.startsWith(liveAppUrl)) {
+      loadLocalFallback();
+    }
+  });
+
+  if (!net.isOnline()) {
+    loadLocalFallback();
+    return;
+  }
+
+  const freshLiveUrl = `${liveAppUrl}?t=${Date.now()}`;
   try {
-    await session.defaultSession.clearCache();
-    if (window.isDestroyed()) return;
-    await window.loadURL(liveUrl);
+    await mainWindow.loadURL(freshLiveUrl, {
+      extraHeaders: 'pragma: no-cache\nCache-Control: no-store, no-cache, must-revalidate\n',
+    });
   } catch {
-    if (!window.isDestroyed()) await window.loadURL(localAppUrl).catch(() => {});
+    loadLocalFallback();
   }
 }
 
@@ -453,6 +479,7 @@ app.whenReady().then(() => {
   } catch {
     // Non-fatal if Documents folder is temporarily unavailable.
   }
+  disableGitHubPagesCaching();
   registerMediaProtocol();
   if (app.isPackaged) registerAppProtocol();
   createMainWindow();

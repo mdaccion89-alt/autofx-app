@@ -1,4 +1,4 @@
-const CACHE_NAME = 'autofx-shell-v4';
+const CACHE_NAME = 'autofx-shell-v5';
 const STATIC_PATHS = [
   'manifest.json',
   'icons/autofx-192.svg',
@@ -17,7 +17,7 @@ self.addEventListener('install', (event) => {
     (async () => {
       const cache = await caches.open(CACHE_NAME);
       const appRoot = new URL('./', self.registration.scope).href;
-      const shellResponse = await fetch(appRoot);
+      const shellResponse = await fetch(appRoot, { cache: 'no-store' });
       if (!shellResponse.ok) throw new Error('Unable to cache the AutoFX app shell.');
 
       const html = await shellResponse.clone().text();
@@ -54,7 +54,7 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: 'no-store' })
         .then((response) => {
           if (response.ok) {
             event.waitUntil(
@@ -66,14 +66,13 @@ self.addEventListener('fetch', (event) => {
         .catch(async () => {
           const appRoot = new URL('./', self.registration.scope).href;
           return (await caches.match(request)) ?? (await caches.match(appRoot));
-        },
-      ),
+        }),
     );
     return;
   }
 
   const isVisionAsset = url.pathname.includes('/models/') || url.pathname.includes('/mediapipe/wasm/');
-  if (['script', 'style', 'image', 'font', 'manifest'].includes(request.destination) || isVisionAsset) {
+  if (isVisionAsset || ['image', 'font', 'manifest'].includes(request.destination)) {
     event.respondWith(
       caches.match(request).then(async (cached) => {
         if (cached) return cached;
@@ -85,6 +84,22 @@ self.addEventListener('fetch', (event) => {
         }
         return response;
       }),
+    );
+    return;
+  }
+
+  if (['script', 'style'].includes(request.destination)) {
+    event.respondWith(
+      fetch(request, { cache: 'no-store' })
+        .then((response) => {
+          if (response.ok) {
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, response.clone())),
+            );
+          }
+          return response;
+        })
+        .catch(async () => (await caches.match(request)) ?? Response.error()),
     );
   }
 });
