@@ -1177,3 +1177,126 @@ export function playTelekinesis(): void {
     });
   });
 }
+
+/** Category-aware realistic layered gunshot: sub-bass punch, dry crack, reverb tail, and metallic casing bounce. */
+export function playMuzzleCategorySound(
+  category: string,
+  weapon: WeaponId = 'pistol9mm',
+  seed = 0,
+  burstMode: WeaponBurstMode = 'single',
+): void {
+  playGunshot(weapon, seed, burstMode);
+  void withAudioContext((context) => {
+    const shotCount = getBurstShotCount(burstMode);
+    const interval = getBurstShotInterval(weapon);
+    const cat = category.toLowerCase();
+    const isHeavy = cat.includes('pesada') || cat.includes('francotirador') || cat.includes('escopeta');
+    const isPlasma = cat.includes('plasma');
+    const isPistol = cat.includes('pistola') || cat.includes('subfusil');
+    try {
+      for (let i = 0; i < shotCount; i += 1) {
+        audioScheduleOffset = i * interval;
+        const detune = 0.92 + ((Math.abs(seed + i * 29) % 17) / 100);
+        // Sub-bass chest punch
+        playTone(context, {
+          duration: isHeavy ? 0.34 : isPlasma ? 0.28 : 0.19,
+          peak: isHeavy ? 0.34 : isPlasma ? 0.24 : 0.22,
+          type: isPlasma ? 'sawtooth' : 'sine',
+          startFrequency: (isHeavy ? 62 : isPlasma ? 240 : 88) * detune,
+          endFrequency: isPlasma ? 48 : 22,
+          filter: 'lowpass',
+          filterFrequency: isPlasma ? 980 : 210,
+        });
+        // Outdoor reverb tail
+        playNoise(context, {
+          duration: isHeavy ? 0.72 : isPistol ? 0.38 : 0.54,
+          peak: isHeavy ? 0.11 : 0.065,
+          filter: 'lowpass',
+          startFrequency: (isPlasma ? 1400 : 760) * detune,
+          endFrequency: 95,
+          q: 0.65,
+          attack: 0.02,
+          delay: 0.08,
+        });
+        // Double metallic casing bounce for conventional firearms
+        if (!isPlasma && weapon !== 'flintlock') {
+          const baseDelay = isHeavy ? 0.44 : 0.36;
+          playTone(context, {
+            duration: 0.06,
+            peak: 0.042,
+            type: 'triangle',
+            startFrequency: (isHeavy ? 2800 : 4100) * detune,
+            endFrequency: (isHeavy ? 1400 : 2100) * detune,
+            filter: 'bandpass',
+            filterFrequency: 3600,
+            delay: baseDelay + (Math.abs(seed + i * 7) % 5) * 0.014,
+          });
+          playTone(context, {
+            duration: 0.04,
+            peak: 0.025,
+            type: 'sine',
+            startFrequency: (isHeavy ? 3100 : 4450) * detune,
+            endFrequency: 1850,
+            filter: 'highpass',
+            filterFrequency: 2400,
+            delay: baseDelay + 0.095,
+          });
+        }
+      }
+    } finally {
+      audioScheduleOffset = 0;
+    }
+  });
+}
+
+/** Realistic cardiac lub-dub pulse paired with pressurized wet arterial spray. */
+export function playHeartbeatPump(): void {
+  void withAudioContext((context) => {
+    // Systolic lub
+    playTone(context, { duration: 0.16, peak: 0.28, type: 'sine', startFrequency: 68, endFrequency: 34 });
+    // Wet arterial spray
+    playNoise(context, { duration: 0.22, peak: 0.19, filter: 'bandpass', startFrequency: 2400, endFrequency: 380, q: 1.2, attack: 0.004, delay: 0.015 });
+    // Diastolic dub
+    playTone(context, { duration: 0.13, peak: 0.2, type: 'sine', startFrequency: 56, endFrequency: 30, delay: 0.22 });
+    playNoise(context, { duration: 0.16, peak: 0.11, filter: 'bandpass', startFrequency: 1800, endFrequency: 260, q: 1.4, attack: 0.005, delay: 0.23 });
+  });
+}
+
+/** Sci-fi refractive shimmer for optical invisibility cloak activation. */
+export function playCloakShimmer(): void {
+  void withAudioContext((context) => {
+    playNoise(context, { duration: 0.65, peak: 0.09, filter: 'bandpass', startFrequency: 600, endFrequency: 4200, q: 2.6, attack: 0.06 });
+    playTone(context, { duration: 0.55, peak: 0.08, type: 'sine', startFrequency: 310, endFrequency: 890, filter: 'lowpass', filterFrequency: 2200 });
+    playTone(context, { duration: 0.42, peak: 0.05, type: 'triangle', startFrequency: 620, endFrequency: 1780, delay: 0.06 });
+  });
+}
+
+/** Warm turbulent whoosh for arm fire wrap ignition. */
+export function playFireWrapWhoosh(): void {
+  void withAudioContext((context) => {
+    playNoise(context, { duration: 0.58, peak: 0.24, filter: 'lowpass', startFrequency: 1400, endFrequency: 190, q: 0.8, attack: 0.04 });
+    playNoise(context, { duration: 0.72, peak: 0.1, filter: 'bandpass', startFrequency: 3200, endFrequency: 640, q: 1.4, attack: 0.05, delay: 0.04 });
+    playTone(context, { duration: 0.45, peak: 0.12, type: 'sine', startFrequency: 96, endFrequency: 42 });
+  });
+}
+
+/** Mode-specific hum/crackle for face-tracked eye VFX. */
+export function playEyeVfxHum(mode = 'glowTrail'): void {
+  void withAudioContext((context) => {
+    if (mode === 'laser') {
+      playTone(context, { duration: 0.48, peak: 0.16, type: 'sawtooth', startFrequency: 1420, endFrequency: 420, filter: 'lowpass', filterFrequency: 2800 });
+      playNoise(context, { duration: 0.24, peak: 0.08, filter: 'highpass', startFrequency: 4200, endFrequency: 1200 });
+      return;
+    }
+    if (mode === 'fire') {
+      playNoise(context, { duration: 0.44, peak: 0.16, filter: 'bandpass', startFrequency: 1800, endFrequency: 380, q: 1.0, attack: 0.03 });
+      return;
+    }
+    if (mode === 'zombieVeins') {
+      playTone(context, { duration: 0.52, peak: 0.12, type: 'triangle', startFrequency: 112, endFrequency: 52, filter: 'lowpass', filterFrequency: 360 });
+      return;
+    }
+    playTone(context, { duration: 0.42, peak: 0.11, type: 'sine', startFrequency: 480, endFrequency: 920, filter: 'bandpass', filterFrequency: 1200 });
+  });
+}
+

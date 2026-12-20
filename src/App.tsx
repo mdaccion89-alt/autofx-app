@@ -60,7 +60,17 @@ import {
   type VfxTelekinesisSource,
   type ObjectRemovalSelection,
   type VfxTitle,
+  type ArmPosePoint,
+  type EyeVfxMode,
 } from './fx/vfx';
+import { getMuzzlePresetById, type MuzzlePreset500 } from './fx/muzzlePresets';
+import {
+  DEFAULT_BACKGROUND_CHANGER,
+  DEFAULT_QUALITY_ENHANCER,
+  type BackgroundChangerSettings,
+  type QualityEnhancerSettings,
+} from './fx/postProcessor';
+import { playMuzzleCategorySound } from './fx/sound';
 import { bakeOcclusionMasks, generateSmartMotionTrack } from './fx/tracker';
 import {
   createCinemaCompositorState,
@@ -443,6 +453,10 @@ interface AutoFxProject {
     activeFiringAngle?: FiringAngle;
     activePresetId?: string;
     muzzleRelightingEnabled?: boolean;
+    selectedMuzzlePresetId?: string | null;
+    activeEyeVfxMode?: EyeVfxMode;
+    backgroundChanger?: BackgroundChangerSettings;
+    qualityEnhancer?: QualityEnhancerSettings;
     projectAspectRatio?: ProjectAspectRatio;
     motionTrackEnabled: boolean;
     chromaEnabled: boolean;
@@ -1068,6 +1082,10 @@ export default function App() {
   const [activeBurstMode, setActiveBurstMode] = useState<WeaponBurstMode>('single');
   const [activeFiringAngle, setActiveFiringAngle] = useState<FiringAngle>('right');
   const [activeHollywoodPreset, setActiveHollywoodPreset] = useState<HollywoodVfxPreset | null>(null);
+  const [selectedMuzzlePresetId, setSelectedMuzzlePresetId] = useState<string | null>(null);
+  const [activeEyeVfxMode, setActiveEyeVfxMode] = useState<EyeVfxMode>('fire');
+  const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
+  const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
   const [motionTrackEnabled, setMotionTrackEnabled] = useState(false);
   const [chromaEnabled, setChromaEnabled] = useState(false);
   const [chromaKeyColor, setChromaKeyColor] = useState('#00ff00');
@@ -1279,6 +1297,13 @@ export default function App() {
   automaticEffectIntegrationRef.current = automaticEffectIntegration;
   const muzzleRelightingEnabledRef = useRef(muzzleRelightingEnabled);
   muzzleRelightingEnabledRef.current = muzzleRelightingEnabled;
+  const backgroundChangerRef = useRef<BackgroundChangerSettings>(backgroundChanger);
+  backgroundChangerRef.current = backgroundChanger;
+  const qualityEnhancerRef = useRef<QualityEnhancerSettings>(qualityEnhancer);
+  qualityEnhancerRef.current = qualityEnhancer;
+  const poseLandmarksRef = useRef<ArmPosePoint[][]>([]);
+  const lastPoseInferenceTimeRef = useRef(Number.NaN);
+  const poseInferenceFrameRef = useRef(0);
   const chromaEnabledRef = useRef(chromaEnabled);
   chromaEnabledRef.current = chromaEnabled;
   const chromaEyedropperActiveRef = useRef(chromaEyedropperActive);
@@ -1470,11 +1495,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const hasFaceEffects = activeVfx === 'zombieEyes'
+    const hasFaceEffects = activeVfx === 'zombieEyes' || activeVfx === 'eyeVfx'
       || (muzzleRelightingEnabled && (activeVfx === 'muzzle' || vfxMarks.some((mark) => mark.vfx === 'muzzle')))
-      || vfxMarks.some((mark) => mark.vfx === 'zombieEyes');
+      || vfxMarks.some((mark) => mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx');
     if (hasFaceEffects) void ensureFaceLandmarker().catch(() => {});
   }, [activeVfx, ensureFaceLandmarker, muzzleRelightingEnabled, vfxMarks]);
+
+  useEffect(() => {
+    const needsPose = activeVfx === 'armFireWrap' || vfxMarks.some((mark) => mark.vfx === 'armFireWrap');
+    if (needsPose) void ensurePoseLandmarker().catch(() => {});
+  }, [activeVfx, ensurePoseLandmarker, vfxMarks]);
 
   useEffect(() => {
     retainStaticSurfaceWounds(vfxMarks);
@@ -1487,12 +1517,14 @@ export default function App() {
     const cinemaSubjectEffects = new Set<VfxId>([
       'cinemaBokeh', 'cloneScene', 'aura', 'fireSparks', 'volumetricSmoke', 'explosion',
       'bodyElectricity', 'lightning', 'energyBlade', 'laserBeam', 'embers',
-      'blood', 'squibHit', 'arterialPump',
+      'blood', 'squibHit', 'arterialPump', 'muzzle', 'bulletHole',
+      'pumpedBlood', 'opticalInvisibility', 'armFireWrap',
     ]);
-    const hasSubjectEffects = (activeVfx !== null && cinemaSubjectEffects.has(activeVfx))
+    const hasSubjectEffects = backgroundChanger.enabled
+      || (activeVfx !== null && cinemaSubjectEffects.has(activeVfx))
       || vfxMarks.some((mark) => cinemaSubjectEffects.has(mark.vfx));
     if (hasSubjectEffects) void ensureImageSegmenter().catch(() => {});
-  }, [activeVfx, ensureImageSegmenter, vfxMarks]);
+  }, [activeVfx, backgroundChanger.enabled, ensureImageSegmenter, vfxMarks]);
 
   const stopTimelinePlayback = () => {
     playbackActiveRef.current = false;
@@ -1657,9 +1689,9 @@ export default function App() {
         }
       }
       const editTime = getEditElapsed(time, activeSegments);
-      const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes'
+      const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes' || activeVfxRef.current === 'eyeVfx'
         || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle')
-        || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
+        || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
       if (!autoTrackBusyRef.current && faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
         lastFaceVideoFrameTimeRef.current = time;
         faceVideoFrameCountRef.current += 1;
@@ -1697,12 +1729,32 @@ export default function App() {
           faceLandmarksRef.current = [];
         }
       }
+      const poseDetectionNeeded = activeVfxRef.current === 'armFireWrap'
+        || marksRef.current.some((mark) => mark.vfx === 'armFireWrap' && time >= mark.time);
+      if (!autoTrackBusyRef.current && poseDetectionNeeded && poseLandmarkerRef.current && time !== lastPoseInferenceTimeRef.current) {
+        lastPoseInferenceTimeRef.current = time;
+        poseInferenceFrameRef.current += 1;
+        if ((poseInferenceFrameRef.current - 1) % 3 === 0) {
+          try {
+            const poseResult = poseLandmarkerRef.current.detectForVideo(video, performance.now());
+            poseLandmarksRef.current = poseResult.landmarks.map((body) => body.map((pt) => {
+              const mapped = mapPointToCoverFrame({ x: pt.x, y: pt.y, z: pt.z }, video.videoWidth, video.videoHeight, w, h);
+              return { ...mapped, visibility: pt.visibility };
+            }));
+          } catch {
+            // Keep last valid pose frame on transient decode errors
+          }
+        }
+      }
       const isSubjectPipelineEffect = (id: VfxId | null) => id === 'cinemaBokeh'
         || id === 'cloneScene' || id === 'aura' || id === 'fireSparks'
         || id === 'volumetricSmoke' || id === 'explosion' || id === 'bodyElectricity'
         || id === 'lightning' || id === 'energyBlade' || id === 'laserBeam'
-        || id === 'embers' || id === 'blood' || id === 'squibHit' || id === 'arterialPump';
-      const subjectEffectNeeded = isSubjectPipelineEffect(activeVfxRef.current)
+        || id === 'embers' || id === 'blood' || id === 'squibHit' || id === 'arterialPump'
+        || id === 'muzzle' || id === 'bulletHole'
+        || id === 'pumpedBlood' || id === 'opticalInvisibility' || id === 'armFireWrap';
+      const subjectEffectNeeded = backgroundChangerRef.current.enabled
+        || isSubjectPipelineEffect(activeVfxRef.current)
         || marksRef.current.some((mark) => isSubjectPipelineEffect(mark.vfx) && time >= mark.time);
       if (subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
         lastSubjectInferenceTimeRef.current = time;
@@ -2204,7 +2256,11 @@ export default function App() {
         subjectMask: subjectMaskCanvasRef.current,
         motionEchoBuffer: motionEchoBufferRef.current,
         faceLandmarks: faceLandmarksRef.current,
+        poseLandmarks: poseLandmarksRef.current,
         muzzleRelightingEnabled: muzzleRelightingEnabledRef.current,
+        backgroundChanger: backgroundChangerRef.current,
+        backgroundMedia: chromaBackgroundMediaRef.current,
+        qualityEnhancer: qualityEnhancerRef.current,
         invalidate: () => { renderDirtyRef.current = true; },
       });
       const exportState = exportStateRef.current;
@@ -3295,17 +3351,17 @@ export default function App() {
         }],
         scale: initialScale,
         duration: markDuration,
-          ...(activeVfx === 'muzzle' ? { weapon: activeWeapon, burstMode: activeBurstMode } : {}),
-        ...(activeVfx === 'muzzle' ? { firingAngle: activeFiringAngle } : {}),
+        ...(activeVfx === 'muzzle' ? { weapon: activeWeapon, burstMode: activeBurstMode, firingAngle: activeFiringAngle, ...(selectedMuzzlePresetId ? { muzzlePresetId: selectedMuzzlePresetId } : {}) } : {}),
+        ...(activeVfx === 'eyeVfx' ? { eyeVfxMode: activeEyeVfxMode } : {}),
         ...(activeHollywoodPreset ? { presetId: activeHollywoodPreset.id } : {}),
-        ...(activeVfx === 'squibHit' || activeVfx === 'arterialPump' || activeVfx === 'blood' ? { burstX: normalizedX, burstY: normalizedY } : {}),
+        ...(activeVfx === 'squibHit' || activeVfx === 'arterialPump' || activeVfx === 'pumpedBlood' || activeVfx === 'blood' ? { burstX: normalizedX, burstY: normalizedY } : {}),
         ...(objectRemoval ? { objectRemoval } : {}),
         ...(pngOverlay ? { pngOverlay } : {}),
         motionTrack: shouldMotionTrack,
         realisticBlend: automaticEffectIntegration,
         ...(faceAnchor ? { faceAnchor } : {}),
         ...(surfaceTrack ? { surfaceTrack } : {}),
-        ...(activeVfx === 'arterialPump'
+        ...(activeVfx === 'arterialPump' || activeVfx === 'pumpedBlood'
           ? {
               floorX: normalizedX,
               floorY: canvas.height * 0.84,
@@ -3357,7 +3413,13 @@ export default function App() {
         });
         trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
       }
-      playVfxSound(mark.vfx, mark.weapon, activeHollywoodPreset?.seed ?? 0, activeHollywoodPreset?.family ?? '', mark.burstMode);
+      if (mark.vfx === 'muzzle' && mark.muzzlePresetId) {
+        const mp = getMuzzlePresetById(mark.muzzlePresetId);
+        if (mp) playMuzzleCategorySound(mp.category, mp.weapon, mp.seed, mark.burstMode);
+        else playVfxSound(mark.vfx, mark.weapon, activeHollywoodPreset?.seed ?? 0, activeHollywoodPreset?.family ?? '', mark.burstMode);
+      } else {
+        playVfxSound(mark.vfx, mark.weapon, activeHollywoodPreset?.seed ?? 0, activeHollywoodPreset?.family ?? (mark.vfx === 'eyeVfx' ? mark.eyeVfxMode ?? 'fire' : ''), mark.burstMode);
+      }
       soundedMarkIdsRef.current.add(mark.id);
       if (telekinesisSource) setPendingTelekinesis(null);
       if (pngOverlay) {
@@ -3365,7 +3427,7 @@ export default function App() {
         setActiveVfx(null);
       }
     },
-    [activeBurstMode, activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, automaticEffectIntegration, duration, motionTrackEnabled, pendingTelekinesis],
+    [activeBurstMode, activeEyeVfxMode, activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, automaticEffectIntegration, duration, motionTrackEnabled, pendingTelekinesis, selectedMuzzlePresetId],
   );
 
   const clearVfxMarks = () => {
@@ -4404,6 +4466,10 @@ export default function App() {
       setActiveBurstMode(state.activeBurstMode === 'medium' || state.activeBurstMode === 'long' ? state.activeBurstMode : 'single');
       setActiveFiringAngle(normalizeFiringAngle(state.activeFiringAngle));
       setMuzzleRelightingEnabled(state.muzzleRelightingEnabled ?? true);
+      setSelectedMuzzlePresetId(state.selectedMuzzlePresetId ?? null);
+      setActiveEyeVfxMode(state.activeEyeVfxMode ?? 'fire');
+      setBackgroundChanger(state.backgroundChanger ? { ...DEFAULT_BACKGROUND_CHANGER, ...state.backgroundChanger } : DEFAULT_BACKGROUND_CHANGER);
+      setQualityEnhancer(state.qualityEnhancer ? { ...DEFAULT_QUALITY_ENHANCER, ...state.qualityEnhancer } : DEFAULT_QUALITY_ENHANCER);
       setActiveHollywoodPreset(getHollywoodVfxPreset(state.activePresetId) ?? null);
       setProjectAspectRatio(state.projectAspectRatio ?? '16:9');
       setHasSelectedProjectFormat(true);
@@ -4520,6 +4586,10 @@ export default function App() {
           activeBurstMode,
           activeFiringAngle,
           muzzleRelightingEnabled,
+          selectedMuzzlePresetId,
+          activeEyeVfxMode,
+          backgroundChanger,
+          qualityEnhancer,
           ...(activeHollywoodPreset ? { activePresetId: activeHollywoodPreset.id } : {}),
           projectAspectRatio,
           motionTrackEnabled,
@@ -5218,6 +5288,29 @@ export default function App() {
           activeBurstMode={activeBurstMode}
           activeFiringAngle={activeFiringAngle}
           selectedPresetId={activeHollywoodPreset?.id ?? null}
+          selectedMuzzlePresetId={selectedMuzzlePresetId}
+          onMuzzlePresetSelect={(preset: MuzzlePreset500 | null) => {
+            setSelectedMuzzlePresetId(preset?.id ?? null);
+            if (preset) {
+              setActiveHollywoodPreset(null);
+              setActiveVfx('muzzle');
+              setActiveWeapon(preset.weapon);
+              setShakeIntensity((prev) => Math.max(prev, Math.round(preset.cameraShake * 35)));
+              playMuzzleCategorySound(preset.category, preset.weapon, preset.seed, activeBurstMode);
+            }
+          }}
+          activeEyeVfxMode={activeEyeVfxMode}
+          onEyeVfxModeChange={setActiveEyeVfxMode}
+          backgroundChanger={backgroundChanger}
+          onBackgroundChangerChange={(patch) => {
+            setBackgroundChanger((prev) => ({ ...prev, ...patch }));
+            renderDirtyRef.current = true;
+          }}
+          qualityEnhancer={qualityEnhancer}
+          onQualityEnhancerChange={(patch) => {
+            setQualityEnhancer((prev) => ({ ...prev, ...patch }));
+            renderDirtyRef.current = true;
+          }}
           motionTrackEnabled={motionTrackEnabled}
           automaticEffectIntegration={automaticEffectIntegration}
           muzzleRelightingEnabled={muzzleRelightingEnabled}

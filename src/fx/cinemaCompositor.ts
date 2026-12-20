@@ -16,6 +16,7 @@ import {
   getVfxMarkTransformAtTime,
   getVfxMarkVelocityAtTime,
   getVfxNominalDuration,
+  type ArmPosePoint,
   type FaceLandmarkPoint,
   type FaceVfxTarget,
   type MotionEchoBuffer,
@@ -23,6 +24,14 @@ import {
   type VfxSurfaceTarget,
   type VfxTelekinesisSource,
 } from './vfx';
+import {
+  applyQualityEnhancer,
+  createPostProcessorState,
+  renderBackgroundReplacement,
+  type BackgroundChangerSettings,
+  type PostProcessorState,
+  type QualityEnhancerSettings,
+} from './postProcessor';
 
 export interface CinemaCompositorState {
   baseFrameCanvas: HTMLCanvasElement;
@@ -33,6 +42,7 @@ export interface CinemaCompositorState {
   lightWrapCtx: CanvasRenderingContext2D | null;
   depthEstimator: DepthEstimatorState;
   rotoscope: RotoscopeOcclusionState;
+  postProcessor: PostProcessorState;
   width: number;
   height: number;
 }
@@ -54,14 +64,18 @@ export interface CinemaCompositeFrameOptions {
   subjectMask?: HTMLCanvasElement | null;
   motionEchoBuffer?: MotionEchoBuffer | null;
   faceLandmarks?: FaceLandmarkPoint[][];
+  poseLandmarks?: ArmPosePoint[][];
   muzzleRelightingEnabled?: boolean;
+  backgroundChanger?: BackgroundChangerSettings;
+  backgroundMedia?: HTMLImageElement | HTMLVideoElement | null;
+  qualityEnhancer?: QualityEnhancerSettings;
   invalidate?: () => void;
 }
 
-const FIRE_GLOW_IDS = new Set(['fireSparks', 'explosion', 'embers', 'muzzle']);
-const ENERGY_GLOW_IDS = new Set(['lightning', 'bodyElectricity', 'aura', 'energyBlade', 'laserBeam', 'speedEcho', 'teleport', 'forcePush']);
-const SMOKE_IDS = new Set(['volumetricSmoke', 'dustPlume', 'muzzleSmoke']);
-const BLOOD_IDS = new Set(['blood', 'squibHit', 'arterialPump', 'faceWound', 'greenVeins']);
+const FIRE_GLOW_IDS = new Set(['fireSparks', 'explosion', 'embers', 'muzzle', 'armFireWrap', 'sparkBurst']);
+const ENERGY_GLOW_IDS = new Set(['lightning', 'bodyElectricity', 'aura', 'energyBlade', 'laserBeam', 'speedEcho', 'teleport', 'forcePush', 'eyeVfx']);
+const SMOKE_IDS = new Set(['volumetricSmoke', 'dustPlume', 'muzzleSmoke', 'impactDust']);
+const BLOOD_IDS = new Set(['blood', 'squibHit', 'arterialPump', 'pumpedBlood', 'faceWound', 'greenVeins']);
 
 function ensureCanvasSize(canvas: HTMLCanvasElement, width: number, height: number): void {
   if (canvas.width !== width || canvas.height !== height) {
@@ -89,6 +103,7 @@ export function createCinemaCompositorState(width = 1280, height = 720): CinemaC
     lightWrapCtx: lightWrapCanvas.getContext('2d'),
     depthEstimator: createDepthEstimatorState(),
     rotoscope: createRotoscopeOcclusionState(width, height),
+    postProcessor: createPostProcessorState(width, height),
     width,
     height,
   };
@@ -106,11 +121,12 @@ function getActiveMarks(marks: VfxMark[], videoTime: number): VfxMark[] {
   });
 }
 
-function getEmitterLightSpec(mark: VfxMark, videoTime: number): { color: string; radius: number; intensity: number; mode: 'fire' | 'energy' | 'blood' } | null {
+function getEmitterLightSpec(mark: VfxMark, videoTime: number): { color: string; radius: number; intensity: number; mode: 'fire' | 'energy' | 'blood'; instantFlash?: boolean } | null {
   const elapsed = Math.max(0, videoTime - mark.time);
   const seed = mark.id * 37.13;
   if (FIRE_GLOW_IDS.has(mark.vfx)) {
     const flicker = 0.72 + 0.18 * Math.sin(elapsed * 19 + seed) + 0.1 * Math.sin(elapsed * 41 + seed * 1.7);
+    const isMuzzleInstantFlash = mark.vfx === 'muzzle' && elapsed < 0.068;
     const fade = mark.vfx === 'muzzle'
       ? Math.max(0, 1 - elapsed / 0.25)
       : mark.vfx === 'explosion'
@@ -120,10 +136,11 @@ function getEmitterLightSpec(mark: VfxMark, videoTime: number): { color: string;
           : 1;
     if (fade <= 0.01) return null;
     return {
-      color: '255, 138, 44',
-      radius: (mark.vfx === 'explosion' ? 280 : mark.vfx === 'fireSparks' ? 220 : 180) * (mark.scale ?? 1),
-      intensity: (mark.vfx === 'muzzle' ? 0.52 : mark.vfx === 'explosion' ? 0.62 : 0.34) * flicker * fade,
+      color: isMuzzleInstantFlash ? '255, 224, 148' : '255, 138, 44',
+      radius: (mark.vfx === 'explosion' ? 280 : mark.vfx === 'muzzle' ? (isMuzzleInstantFlash ? 340 : 210) : mark.vfx === 'fireSparks' ? 220 : 180) * (mark.scale ?? 1),
+      intensity: (mark.vfx === 'muzzle' ? (isMuzzleInstantFlash ? 0.85 : 0.52) : mark.vfx === 'explosion' ? 0.62 : 0.34) * flicker * fade,
       mode: 'fire',
+      instantFlash: isMuzzleInstantFlash,
     };
   }
   if (ENERGY_GLOW_IDS.has(mark.vfx)) {
@@ -170,7 +187,7 @@ function applyInteractiveRelightingAndLightWrap(
   height: number,
   velocities?: ReadonlyMap<number, { x: number; y: number }>,
 ): void {
-  const lightMarks: Array<{ x: number; y: number; color: string; radius: number; intensity: number; mode: 'fire' | 'energy' | 'blood' }> = [];
+  const lightMarks: Array<{ x: number; y: number; color: string; radius: number; intensity: number; mode: 'fire' | 'energy' | 'blood'; instantFlash?: boolean }> = [];
   for (const mark of activeMarks) {
     const spec = getEmitterLightSpec(mark, videoTime);
     if (!spec) continue;
@@ -182,11 +199,14 @@ function applyInteractiveRelightingAndLightWrap(
       y: transform.y,
       color: spec.color,
       radius: spec.radius * (1 + speedBoost * 0.35),
-      intensity: Math.min(0.75, spec.intensity * (1 + speedBoost)),
+      intensity: Math.min(0.9, spec.intensity * (1 + speedBoost)),
       mode: spec.mode,
+      instantFlash: spec.instantFlash,
     });
   }
   if (lightMarks.length === 0) return;
+
+  const hasInstantFlash = lightMarks.some((light) => light.instantFlash);
 
   if (featheredMatte && state.lightWrapCtx) {
     const lctx = state.lightWrapCtx;
@@ -211,8 +231,13 @@ function applyInteractiveRelightingAndLightWrap(
     targetCtx.save();
     targetCtx.setTransform(1, 0, 0, 1, 0, 0);
     targetCtx.globalCompositeOperation = 'color-dodge';
-    targetCtx.globalAlpha = 0.72;
+    targetCtx.globalAlpha = hasInstantFlash ? 0.88 : 0.72;
     targetCtx.drawImage(state.lightWrapCanvas, 0, 0);
+    if (hasInstantFlash) {
+      targetCtx.globalCompositeOperation = 'overlay';
+      targetCtx.globalAlpha = 0.48;
+      targetCtx.drawImage(state.lightWrapCanvas, 0, 0);
+    }
     targetCtx.globalCompositeOperation = 'screen';
     targetCtx.globalAlpha = 0.28;
     targetCtx.drawImage(state.lightWrapCanvas, 0, 0);
@@ -225,11 +250,17 @@ function applyInteractiveRelightingAndLightWrap(
       g.addColorStop(0, `rgba(${light.color}, ${light.intensity * 0.45})`);
       g.addColorStop(0.5, `rgba(${light.color}, ${light.intensity * 0.16})`);
       g.addColorStop(1, `rgba(${light.color}, 0)`);
-      targetCtx.globalCompositeOperation = light.mode === 'energy' ? 'color-dodge' : 'screen';
+      targetCtx.globalCompositeOperation = light.mode === 'energy' || light.instantFlash ? 'color-dodge' : 'screen';
       targetCtx.fillStyle = g;
       targetCtx.beginPath();
       targetCtx.arc(light.x, light.y, light.radius, 0, Math.PI * 2);
       targetCtx.fill();
+      if (light.instantFlash) {
+        targetCtx.globalCompositeOperation = 'overlay';
+        targetCtx.globalAlpha = 0.42;
+        targetCtx.fill();
+        targetCtx.globalAlpha = 1;
+      }
     }
     targetCtx.restore();
   }
@@ -316,12 +347,40 @@ export function renderCinemaCompositeFrame(
     subjectMask,
     motionEchoBuffer,
     faceLandmarks,
+    poseLandmarks,
     muzzleRelightingEnabled,
+    backgroundChanger,
+    backgroundMedia,
+    qualityEnhancer,
     invalidate,
   } = options;
 
+  ensureCanvasSize(state.baseFrameCanvas, width, height);
+  ensureCanvasSize(state.emissiveGlowCanvas, width, height);
+  ensureCanvasSize(state.lightWrapCanvas, width, height);
+
+  // Step 3: Build feathered rotoscope matte when MediaPipe mask is active
+  const featheredMatte = buildFeatheredSubjectMatte(state.rotoscope, subjectMask, width, height, backgroundChanger?.enabled ? Math.max(1, backgroundChanger.edgeFeather) : 3);
+
+  // Step 3a: Optional Background Changer (virtual scene or custom image/video + automatic Light Wrap)
+  if (backgroundChanger?.enabled && featheredMatte) {
+    renderBackgroundReplacement(
+      state.postProcessor,
+      ctx,
+      featheredMatte,
+      backgroundChanger,
+      backgroundMedia,
+      width,
+      height,
+      videoTime,
+    );
+  }
+
   const activeMarks = getActiveMarks(marks, videoTime);
   if (activeMarks.length === 0 && !pendingTelekinesis) {
+    if (qualityEnhancer?.enabled) {
+      applyQualityEnhancer(state.postProcessor, ctx, qualityEnhancer, width, height, videoTime);
+    }
     if (showSelection && selectedMarkId !== null && selectedMarkId !== undefined) {
       drawVfxMarks({
         ctx,
@@ -340,6 +399,7 @@ export function renderCinemaCompositeFrame(
         subjectMask,
         motionEchoBuffer,
         faceLandmarks,
+        poseLandmarks,
         muzzleRelightingEnabled,
         invalidate,
       });
@@ -347,9 +407,15 @@ export function renderCinemaCompositeFrame(
     return;
   }
 
-  ensureCanvasSize(state.baseFrameCanvas, width, height);
-  ensureCanvasSize(state.emissiveGlowCanvas, width, height);
-  ensureCanvasSize(state.lightWrapCanvas, width, height);
+  // Capture clean source frame for optical invisibility refraction / background separation
+  const hasCloak = activeMarks.some((m) => m.vfx === 'opticalInvisibility');
+  if (hasCloak && state.baseFrameCtx) {
+    state.baseFrameCtx.save();
+    state.baseFrameCtx.setTransform(1, 0, 0, 1, 0, 0);
+    state.baseFrameCtx.clearRect(0, 0, width, height);
+    state.baseFrameCtx.drawImage(ctx.canvas, 0, 0, width, height);
+    state.baseFrameCtx.restore();
+  }
 
   // Step 2: Estimate per-frame depth field
   const depthEstimate = estimateDepthMap(
@@ -360,9 +426,6 @@ export function renderCinemaCompositeFrame(
     subjectMask,
     faceLandmarks,
   );
-
-  // Step 3: Build feathered rotoscope matte when MediaPipe mask is active
-  const featheredMatte = buildFeatheredSubjectMatte(state.rotoscope, subjectMask, width, height, 3);
 
   // Partition marks into background-plane (behind actor) and midground/foreground-plane
   const backgroundMarks: VfxMark[] = [];
@@ -385,7 +448,7 @@ export function renderCinemaCompositeFrame(
     state.baseFrameCtx.drawImage(ctx.canvas, 0, 0, width, height);
     state.baseFrameCtx.restore();
 
-    // Step 4a: Render background-plane VFX (aura, dense smoke, distant debris) behind actor
+    // Step 4a: Render background-plane VFX behind actor
     drawVfxMarks({
       ctx,
       width,
@@ -403,6 +466,8 @@ export function renderCinemaCompositeFrame(
       subjectMask,
       motionEchoBuffer,
       faceLandmarks,
+      poseLandmarks,
+      sourceFrameCanvas: hasCloak ? state.baseFrameCanvas : null,
       muzzleRelightingEnabled,
       invalidate,
     });
@@ -414,7 +479,7 @@ export function renderCinemaCompositeFrame(
     }
   }
 
-  // Step 4b: Render midground/foreground VFX (hybrid Fire/Smoke, 4-pass Energy/Lightning, Blood, Wounds, Titles)
+  // Step 4b: Render midground/foreground VFX
   drawVfxMarks({
     ctx,
     width,
@@ -432,6 +497,8 @@ export function renderCinemaCompositeFrame(
     subjectMask,
     motionEchoBuffer,
     faceLandmarks,
+    poseLandmarks,
+    sourceFrameCanvas: hasCloak ? state.baseFrameCanvas : null,
     muzzleRelightingEnabled,
     invalidate,
   });
@@ -443,6 +510,11 @@ export function renderCinemaCompositeFrame(
 
   // Step 6: Atmospheric halation / soft lens scatter
   applyAtmosphericHalationPass(state, ctx, activeMarks, videoTime, width, height);
+
+  // Step 6b: Post-processing Quality Enhancer (sharpen, denoise, contrast, auto-grade, film grain)
+  if (qualityEnhancer?.enabled) {
+    applyQualityEnhancer(state.postProcessor, ctx, qualityEnhancer, width, height, videoTime);
+  }
 
   // Step 7: Preview-only selection chrome on top of the final composite (suppressed during export)
   if (backgroundMarks.length > 0 && showSelection && selectedMarkId !== null && selectedMarkId !== undefined) {
@@ -465,6 +537,7 @@ export function renderCinemaCompositeFrame(
         subjectMask,
         motionEchoBuffer,
         faceLandmarks,
+        poseLandmarks,
         muzzleRelightingEnabled,
         invalidate,
       });

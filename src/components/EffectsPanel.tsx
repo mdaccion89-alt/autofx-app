@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type } from 'lucide-react';
+import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type, Volume2, Flame, Eye, Sparkle } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
-import { ARTERIAL_BLOOD_WOUND_PRESETS, FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
-import type { StudioAudioEngineId, StudioAudioPresetId, StudioAudioSettings, WeaponBurstMode, WeaponId } from '../fx/sound';
+import { ARTERIAL_BLOOD_WOUND_PRESETS, EYE_VFX_MODES, FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type EyeVfxMode, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
+import { MUZZLE_CATEGORIES, filterMuzzlePresets, type MuzzleCategory, type MuzzlePreset500 } from '../fx/muzzlePresets';
+import { QUALITY_PRESETS, VIRTUAL_SCENES, type BackgroundChangerSettings, type QualityEnhancerSettings, type QualityPresetId, type VirtualSceneId } from '../fx/postProcessor';
+import { playMuzzleCategorySound, type StudioAudioEngineId, type StudioAudioPresetId, type StudioAudioSettings, type WeaponBurstMode, type WeaponId } from '../fx/sound';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
@@ -82,6 +84,14 @@ interface EffectsPanelProps {
   onFlipSelectedMark: (axis: 'x' | 'y') => void;
   onPlaceTitle: (title: VfxTitle) => void;
   onUpdateSelectedTitle: (patch: Partial<VfxTitle>) => void;
+  selectedMuzzlePresetId: string | null;
+  onMuzzlePresetSelect: (preset: MuzzlePreset500 | null) => void;
+  activeEyeVfxMode: EyeVfxMode;
+  onEyeVfxModeChange: (mode: EyeVfxMode) => void;
+  backgroundChanger: BackgroundChangerSettings;
+  onBackgroundChangerChange: (patch: Partial<BackgroundChangerSettings>) => void;
+  qualityEnhancer: QualityEnhancerSettings;
+  onQualityEnhancerChange: (patch: Partial<QualityEnhancerSettings>) => void;
 }
 
 export type EffectsPanelTab = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio';
@@ -180,12 +190,27 @@ export default function EffectsPanel({
   onFlipSelectedMark,
   onPlaceTitle,
   onUpdateSelectedTitle,
+  selectedMuzzlePresetId,
+  onMuzzlePresetSelect,
+  activeEyeVfxMode,
+  onEyeVfxModeChange,
+  backgroundChanger,
+  onBackgroundChangerChange,
+  qualityEnhancer,
+  onQualityEnhancerChange,
 }: EffectsPanelProps) {
   const tab = activeTab;
   const pngOverlayInputRef = useRef<HTMLInputElement | null>(null);
   const [presetQuery, setPresetQuery] = useState('');
   const [presetCategory, setPresetCategory] = useState<'all' | VfxPresetCategory>('all');
   const [presetLimit, setPresetLimit] = useState(36);
+  const [muzzleCategory, setMuzzleCategory] = useState<'all' | MuzzleCategory>('all');
+  const [muzzleQuery, setMuzzleQuery] = useState('');
+  const [muzzleLimit, setMuzzleLimit] = useState(24);
+  const filteredMuzzles = useMemo(
+    () => filterMuzzlePresets(muzzleCategory, muzzleQuery),
+    [muzzleCategory, muzzleQuery],
+  );
   const [titleDraft, setTitleDraft] = useState<VfxTitle>(INITIAL_TITLE);
   useEffect(() => {
     if (selectedTitleId !== null && selectedTitle) setTitleDraft({ ...selectedTitle });
@@ -223,7 +248,7 @@ export default function EffectsPanel({
       >
         <CircleCheck className="h-3.5 w-3.5 flex-shrink-0" />
         <span className="min-w-0 flex-1 truncate">
-          LEO AUTO VFX ENGINE v1.7.0 • Offline GPU/CPU
+          LEO AUTO VFX ENGINE v1.8.0 • Offline GPU/CPU
         </span>
       </div>
       {faceTrackingStatus !== 'idle' && (
@@ -423,6 +448,60 @@ export default function EffectsPanel({
                 })}
               </div>
             </section>
+            <section className="rounded-lg border border-amber-400/30 bg-gradient-to-br from-amber-500/10 to-night-900 p-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-widest text-amber-200">
+                  <Sparkle className="h-3.5 w-3.5" /> Mejorador de Calidad
+                </h3>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={qualityEnhancer.enabled}
+                  onClick={() => onQualityEnhancerChange({ enabled: !qualityEnhancer.enabled })}
+                  className={`relative h-5 w-9 flex-shrink-0 rounded-full transition ${qualityEnhancer.enabled ? 'bg-amber-400/80' : 'bg-night-600'}`}
+                >
+                  <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${qualityEnhancer.enabled ? 'translate-x-4' : 'translate-x-0.5'}`} />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(Object.keys(QUALITY_PRESETS) as QualityPresetId[]).map((presetId) => {
+                  const p = QUALITY_PRESETS[presetId];
+                  const active = qualityEnhancer.preset === presetId;
+                  return (
+                    <button
+                      key={presetId}
+                      type="button"
+                      onClick={() => onQualityEnhancerChange({ enabled: true, preset: presetId, ...p.settings })}
+                      className={`rounded-md border px-2 py-1.5 text-[10px] font-semibold transition ${active && qualityEnhancer.enabled ? 'border-amber-300 bg-amber-400/20 text-white' : 'border-night-600 bg-night-900/70 text-gray-300 hover:border-amber-300/50'}`}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="space-y-2 text-[10px] text-gray-300">
+                <label className="block">
+                  <span className="mb-1 flex justify-between"><span>Nitidez adaptativa</span><span className="font-mono text-amber-200">{Math.round(qualityEnhancer.sharpen * 100)}%</span></span>
+                  <input type="range" min="0" max="1" step="0.02" value={qualityEnhancer.sharpen} onChange={(e) => onQualityEnhancerChange({ enabled: true, sharpen: Number(e.target.value) })} className="w-full accent-amber-400" />
+                </label>
+                <label className="block">
+                  <span className="mb-1 flex justify-between"><span>Limpieza de ruido</span><span className="font-mono text-amber-200">{Math.round(qualityEnhancer.denoise * 100)}%</span></span>
+                  <input type="range" min="0" max="1" step="0.02" value={qualityEnhancer.denoise} onChange={(e) => onQualityEnhancerChange({ enabled: true, denoise: Number(e.target.value) })} className="w-full accent-amber-400" />
+                </label>
+                <label className="block">
+                  <span className="mb-1 flex justify-between"><span>Contraste cinematográfico</span><span className="font-mono text-amber-200">{Math.round(qualityEnhancer.contrast * 100)}%</span></span>
+                  <input type="range" min="0" max="1" step="0.02" value={qualityEnhancer.contrast} onChange={(e) => onQualityEnhancerChange({ enabled: true, contrast: Number(e.target.value) })} className="w-full accent-amber-400" />
+                </label>
+                <label className="block">
+                  <span className="mb-1 flex justify-between"><span>Grano fílmico</span><span className="font-mono text-amber-200">{Math.round(qualityEnhancer.filmGrain * 100)}%</span></span>
+                  <input type="range" min="0" max="1" step="0.02" value={qualityEnhancer.filmGrain} onChange={(e) => onQualityEnhancerChange({ enabled: true, filmGrain: Number(e.target.value) })} className="w-full accent-amber-400" />
+                </label>
+                <label className="flex items-center justify-between pt-1">
+                  <span>Color grading automático</span>
+                  <input type="checkbox" checked={qualityEnhancer.autoGrade} onChange={(e) => onQualityEnhancerChange({ enabled: true, autoGrade: e.target.checked })} className="accent-amber-400" />
+                </label>
+              </div>
+            </section>
           </>
         )}
 
@@ -534,6 +613,60 @@ export default function EffectsPanel({
                   {language === 'es' ? 'Quitar fondo' : 'Remove background'}
                 </button>
               )}
+            </div>
+            <div className="mt-4 space-y-3 rounded-lg border border-cyan-400/30 bg-gradient-to-br from-cyan-950/35 to-night-900 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-widest text-cyan-200">Cambiador de Fondo AI</h3>
+                  <p className="mt-0.5 text-[10px] text-gray-400">Reemplaza el fondo sin tela verde + Light Wrap automático</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={backgroundChanger.enabled}
+                  onClick={() => onBackgroundChangerChange({ enabled: !backgroundChanger.enabled })}
+                  className={`relative h-5 w-9 flex-shrink-0 rounded-full transition ${backgroundChanger.enabled ? 'bg-cyan-400/80' : 'bg-night-600'}`}
+                >
+                  <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${backgroundChanger.enabled ? 'translate-x-4' : 'translate-x-0.5'}`} />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button type="button" onClick={() => onBackgroundChangerChange({ enabled: true, mode: 'virtual' })} className={`rounded-md border px-2 py-1.5 text-[10px] font-semibold ${backgroundChanger.mode === 'virtual' ? 'border-cyan-300 bg-cyan-400/20 text-white' : 'border-night-600 bg-night-900 text-gray-300'}`}>
+                  Escena Virtual
+                </button>
+                <button type="button" onClick={() => onBackgroundChangerChange({ enabled: true, mode: 'media' })} className={`rounded-md border px-2 py-1.5 text-[10px] font-semibold ${backgroundChanger.mode === 'media' ? 'border-cyan-300 bg-cyan-400/20 text-white' : 'border-night-600 bg-night-900 text-gray-300'}`}>
+                  Imagen / Video
+                </button>
+              </div>
+              {backgroundChanger.mode === 'virtual' && (
+                <div className="grid grid-cols-1 gap-1.5">
+                  {VIRTUAL_SCENES.map((scene) => (
+                    <button
+                      key={scene.id}
+                      type="button"
+                      onClick={() => onBackgroundChangerChange({ enabled: true, mode: 'virtual', virtualScene: scene.id as VirtualSceneId })}
+                      className={`rounded-md border px-2.5 py-2 text-left transition ${backgroundChanger.virtualScene === scene.id && backgroundChanger.enabled ? 'border-cyan-300 bg-cyan-400/15 text-white' : 'border-night-700 bg-night-900/70 text-gray-300 hover:border-cyan-300/40'}`}
+                    >
+                      <span className="block text-[11px] font-semibold">{scene.label}</span>
+                      <span className="block text-[9px] text-gray-500">{scene.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="space-y-2 text-[10px] text-gray-300">
+                <label className="block">
+                  <span className="mb-1 flex justify-between"><span>Light Wrap de bordes</span><span className="font-mono text-cyan-200">{Math.round(backgroundChanger.lightWrapStrength * 100)}%</span></span>
+                  <input type="range" min="0" max="1" step="0.02" value={backgroundChanger.lightWrapStrength} onChange={(e) => onBackgroundChangerChange({ lightWrapStrength: Number(e.target.value) })} className="w-full accent-cyan-400" />
+                </label>
+                <label className="block">
+                  <span className="mb-1 flex justify-between"><span>Suavizado rotoscopia</span><span className="font-mono text-cyan-200">{backgroundChanger.edgeFeather}px</span></span>
+                  <input type="range" min="0" max="12" step="1" value={backgroundChanger.edgeFeather} onChange={(e) => onBackgroundChangerChange({ edgeFeather: Number(e.target.value) })} className="w-full accent-cyan-400" />
+                </label>
+                <label className="block">
+                  <span className="mb-1 flex justify-between"><span>Desenfoque del fondo</span><span className="font-mono text-cyan-200">{backgroundChanger.backgroundBlur}px</span></span>
+                  <input type="range" min="0" max="24" step="1" value={backgroundChanger.backgroundBlur} onChange={(e) => onBackgroundChangerChange({ backgroundBlur: Number(e.target.value) })} className="w-full accent-cyan-400" />
+                </label>
+              </div>
             </div>
           </section>
         )}
@@ -702,6 +835,118 @@ export default function EffectsPanel({
                   ? 'PNG listo: haz clic en el cuerpo para colocarlo; luego ejecuta AUTO VFX.'
                   : 'Importa un PNG transparente; se incrusta en el proyecto para trabajar sin conexión.'}
               </p>
+            </div>
+            <div className="mb-4 rounded-lg border border-orange-400/35 bg-gradient-to-br from-orange-950/35 to-rose-950/25 p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-widest text-orange-200">
+                  <Flame className="h-3.5 w-3.5" /> Poderes y Acción v1.8
+                </h3>
+                <span className="rounded bg-orange-400/20 px-1.5 py-0.5 text-[9px] font-semibold text-orange-100">LISTO</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {([
+                  ['pumpedBlood', 'Sangre Bombeada', '#be123c'],
+                  ['impactDust', 'Impacto Polvo', '#d6d3d1'],
+                  ['sparkBurst', 'Chispas Impacto', '#fbbf24'],
+                  ['bulletHole', 'Agujero de Bala', '#9ca3af'],
+                  ['opticalInvisibility', 'Invisibilidad AI', '#67e8f9'],
+                  ['armFireWrap', 'Candela Brazos', '#f97316'],
+                  ['eyeVfx', 'Ojos VFX', '#f43f5e'],
+                  ['fireSparks', 'Fuego + Chispas', '#fb923c'],
+                ] as Array<[VfxId, string, string]>).map(([id, label, dot]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      onPresetSelect(null);
+                      onVfxChange(activeVfx === id ? null : id);
+                    }}
+                    className={`rounded-md border px-2 py-2 text-left text-[10px] font-semibold transition ${activeVfx === id ? 'border-orange-300 bg-orange-400/20 text-white' : 'border-night-700 bg-night-900/75 text-gray-200 hover:border-orange-300/50'}`}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <span className="h-2 w-2 flex-shrink-0 rounded-full" style={{ backgroundColor: dot }} />
+                      <span className="truncate">{label}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+              {activeVfx === 'eyeVfx' && (
+                <div className="mt-2.5 rounded-md border border-rose-400/30 bg-night-950/70 p-2">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold text-rose-200">
+                    <Eye className="h-3 w-3" /> Modo Ojos VFX
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {EYE_VFX_MODES.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => onEyeVfxModeChange(m.id)}
+                        className={`rounded border px-1.5 py-1 text-left text-[9px] font-semibold transition ${activeEyeVfxMode === m.id ? 'border-rose-300 bg-rose-400/20 text-white' : 'border-night-700 bg-night-900 text-gray-300'}`}
+                      >
+                        <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: m.color }} />{m.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="mb-4 rounded-lg border border-amber-400/35 bg-gradient-to-br from-amber-950/35 to-night-900 p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-widest text-amber-200">500 Fogonazos Reales</h3>
+                  <p className="mt-0.5 text-[10px] text-gray-400">7 categorías con estrella anamórfica y sonido sincronizado</p>
+                </div>
+                <span className="rounded-full bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">{filteredMuzzles.length}</span>
+              </div>
+              <label className="mb-2 flex items-center gap-2 rounded-md border border-night-600 bg-night-900 px-2.5 py-1.5">
+                <Search className="h-3.5 w-3.5 flex-shrink-0 text-gray-500" />
+                <input
+                  type="search"
+                  value={muzzleQuery}
+                  onChange={(e) => { setMuzzleQuery(e.target.value); setMuzzleLimit(24); }}
+                  placeholder="Buscar Glock, Barrett, Plasma, #042…"
+                  className="min-w-0 flex-1 bg-transparent text-[11px] text-white outline-none placeholder:text-gray-600"
+                />
+              </label>
+              <div className="mb-2 flex flex-wrap gap-1">
+                <button type="button" onClick={() => { setMuzzleCategory('all'); setMuzzleLimit(24); }} className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${muzzleCategory === 'all' ? 'border-amber-300 bg-amber-400/20 text-white' : 'border-night-700 bg-night-900 text-gray-400'}`}>Todas · 500</button>
+                {MUZZLE_CATEGORIES.map((cat) => (
+                  <button key={cat} type="button" onClick={() => { setMuzzleCategory(cat); setMuzzleLimit(24); }} className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${muzzleCategory === cat ? 'border-amber-300 bg-amber-400/20 text-white' : 'border-night-700 bg-night-900 text-gray-400'}`}>{cat}</button>
+                ))}
+              </div>
+              <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                {filteredMuzzles.slice(0, muzzleLimit).map((mp) => {
+                  const active = selectedMuzzlePresetId === mp.id;
+                  return (
+                    <div key={mp.id} className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 transition ${active ? 'border-amber-300 bg-amber-400/20 text-white' : 'border-night-700 bg-night-900/70 text-gray-300 hover:border-amber-300/40'}`}>
+                      <button
+                        type="button"
+                        onClick={() => onMuzzlePresetSelect(mp)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <span className="h-2 w-2 flex-shrink-0 rounded-full" style={{ backgroundColor: mp.outerColor }} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[10px] font-semibold">{mp.name}</span>
+                          <span className="block truncate text-[9px] text-gray-500">{mp.category} · {mp.starPoints} puntas · shake {Math.round(mp.cameraShake * 100)}%</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        title="Probar sonido"
+                        onClick={() => playMuzzleCategorySound(mp.category, mp.weapon, mp.seed, activeBurstMode)}
+                        className="rounded p-1 text-amber-200/80 hover:bg-amber-400/20 hover:text-white"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              {filteredMuzzles.length > muzzleLimit && (
+                <button type="button" onClick={() => setMuzzleLimit((n) => n + 36)} className="mt-2 w-full rounded-md border border-night-600 px-2 py-1 text-[10px] text-gray-300 hover:border-amber-300/50 hover:text-white">
+                  Cargar 36 más ({filteredMuzzles.length - muzzleLimit} restantes)
+                </button>
+              )}
             </div>
             <div className="mb-4 rounded-lg border border-cyan-300/25 bg-gradient-to-br from-cyan-950/40 to-violet-950/30 p-3">
               <div className="mb-2">

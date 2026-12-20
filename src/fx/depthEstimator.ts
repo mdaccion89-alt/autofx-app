@@ -191,10 +191,17 @@ export function classifyVfxDepthPlane(
   canvasWidth = 1280,
   canvasHeight = 720,
 ): DepthPlane {
-  if (vfx === 'aura' || vfx === 'volumetricSmoke' || vfx === 'dustPlume' || vfx === 'cloneScene' || vfx === 'cinemaBokeh' || vfx === 'wallCracks' || vfx === 'bulletHole' || vfx === 'ashDisintegration') {
+  if (vfx === 'bulletHole') {
+    if (depthEstimate?.subjectMaskPresent && mark) {
+      const localDepth = sampleDepthAt(depthEstimate, mark.x, mark.y, canvasWidth, canvasHeight);
+      return localDepth >= depthEstimate.subjectDepth - 0.18 ? 'foreground' : 'background';
+    }
+    return 'foreground';
+  }
+  if (vfx === 'aura' || vfx === 'volumetricSmoke' || vfx === 'dustPlume' || vfx === 'cloneScene' || vfx === 'cinemaBokeh' || vfx === 'wallCracks' || vfx === 'ashDisintegration') {
     return 'background';
   }
-  if (vfx === 'zombieEyes' || vfx === 'greenVeins' || vfx === 'faceWound' || vfx === 'pngOverlay' || vfx === 'blood' || vfx === 'squibHit' || vfx === 'arterialPump' || vfx === 'bodyElectricity' || vfx === 'energyBlade' || vfx === 'title' || vfx === 'lensFlare') {
+  if (vfx === 'zombieEyes' || vfx === 'greenVeins' || vfx === 'faceWound' || vfx === 'eyeVfx' || vfx === 'pngOverlay' || vfx === 'blood' || vfx === 'pumpedBlood' || vfx === 'squibHit' || vfx === 'arterialPump' || vfx === 'bodyElectricity' || vfx === 'armFireWrap' || vfx === 'opticalInvisibility' || vfx === 'energyBlade' || vfx === 'title' || vfx === 'lensFlare') {
     return 'foreground';
   }
   if (depthEstimate && mark) {

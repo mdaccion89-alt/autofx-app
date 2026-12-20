@@ -1,5 +1,20 @@
-import { getBurstShotCount, getBurstShotInterval, playEnergyBladeHum, playExplosion, playGunshot, playLightningCrack, playPresetAccent, playShockwave, playSquibImpact, playTelekinesis, playTeleport, type WeaponBurstMode, type WeaponId } from './sound';
+import { getBurstShotCount, getBurstShotInterval, playCloakShimmer, playEnergyBladeHum, playExplosion, playEyeVfxHum, playFireWrapWhoosh, playGunshot, playHeartbeatPump, playLightningCrack, playPresetAccent, playShockwave, playSquibImpact, playTelekinesis, playTeleport, type WeaponBurstMode, type WeaponId } from './sound';
 import { interpolatePlanarMesh, transformPlanarMesh } from './leoEngine.mjs';
+import {
+  drawArmFireWrapEffect,
+  drawEyeVfxEffect,
+  drawImpactDustEffect,
+  drawMuzzlePreset500Overlay,
+  drawOpticalInvisibilityEffect,
+  drawPumpedBloodEffect,
+  drawPumpedFloorPool,
+  drawSparkBurstEffect,
+  type ArmPosePoint,
+  type EyeVfxMode,
+} from './v18Effects';
+
+export type { EyeVfxMode, ArmPosePoint };
+export { EYE_VFX_MODES } from './v18Effects';
 
 export type VfxId =
   | 'muzzle'
@@ -10,6 +25,12 @@ export type VfxId =
   | 'telekinesis'
   | 'blood'
   | 'arterialPump'
+  | 'pumpedBlood'
+  | 'impactDust'
+  | 'sparkBurst'
+  | 'opticalInvisibility'
+  | 'armFireWrap'
+  | 'eyeVfx'
   | 'bulletHole'
   | 'zombieEyes'
   | 'greenVeins'
@@ -107,13 +128,19 @@ VFX_EFFECTS.push(
   { id: 'cinemaBokeh', label: 'Enfoque Cine / Bokeh AI', hint: 'Aísla al sujeto y desenfoca el fondo con bokeh cinematográfico', duration: Infinity },
   { id: 'speedEcho', label: 'Supervelocidad (Estela + Rayos)', hint: 'Estelas de movimiento con arcos eléctricos', duration: 2.4 },
   { id: 'cloneScene', label: 'Clonar Persona (Doble en Escena)', hint: 'Duplica al sujeto con una máscara de bordes suaves', duration: Infinity },
+  { id: 'pumpedBlood', label: 'Sangre Bombeada (Pulso + Charco)', hint: 'Herida arterial con ritmo cardíaco real, chorros y charco en el suelo', duration: Infinity },
+  { id: 'impactDust', label: 'Impacto Polvo y Escombros', hint: 'Nube de polvo y fragmentos con gravedad en pared o cuerpo', duration: 2.1 },
+  { id: 'sparkBurst', label: 'Chispas de Impacto', hint: 'Lluvia metálica de chispas con núcleo incandescente', duration: 1.1 },
+  { id: 'opticalInvisibility', label: 'Invisibilidad Óptica (Depredador)', hint: 'Camuflaje con refracción del fondo y aberración cromática', duration: Infinity },
+  { id: 'armFireWrap', label: 'Candela en los Brazos', hint: 'Envuelve ambos brazos en fuego vivo con tracking corporal', duration: Infinity },
+  { id: 'eyeVfx', label: 'Ojos VFX (6 Modos)', hint: 'Fuego, Láser, Energía Azul/Roja, Zombi y Brillo con estela', duration: Infinity },
 );
 
 const MOTION_TRACKABLE_VFX = new Set<VfxId>([
   'muzzle', 'teleport', 'impact', 'explosion', 'aura', 'telekinesis',
   'energyBlade', 'lightning', 'shockwave', 'lensFlare', 'shatteredGlass', 'flyingDebris',
   'dustPlume', 'cinematicRain', 'embers', 'laserBeam', 'forcePush', 'muzzleSmoke',
-  'fireSparks', 'volumetricSmoke', 'wallCracks', 'ashDisintegration',
+  'fireSparks', 'volumetricSmoke', 'wallCracks', 'ashDisintegration', 'impactDust', 'sparkBurst',
 ]);
 
 export function isMotionTrackableVfx(id: VfxId | null): boolean {
@@ -512,6 +539,10 @@ export interface VfxMark {
   firingAngle?: FiringAngle;
   /** Selected procedural preset from the generated library. */
   presetId?: string;
+  /** Selected preset ID from the 500-muzzle catalog (`mzf-001`..`mzf-500`). */
+  muzzlePresetId?: string;
+  /** Active Eye VFX mode when `vfx === 'eyeVfx'`. */
+  eyeVfxMode?: EyeVfxMode;
   /** Fixed launch point so body-hit droplets detach while the wound remains tracked. */
   burstX?: number;
   burstY?: number;
@@ -899,7 +930,7 @@ export interface ObjectRemovalSelection {
 }
 
 export function isFaceVfx(id: VfxId | null): boolean {
-  return id === 'zombieEyes' || id === 'greenVeins' || id === 'faceWound';
+  return id === 'zombieEyes' || id === 'greenVeins' || id === 'faceWound' || id === 'eyeVfx';
 }
 
 export function isBodyTrackedVfx(id: VfxId | null): id is 'blood' | 'squibHit' | 'arterialPump' | 'bodyElectricity' {
@@ -909,15 +940,16 @@ export function isBodyTrackedVfx(id: VfxId | null): id is 'blood' | 'squibHit' |
 /** Effects whose position should follow the actual pixels under the placement click. */
 export function isOpticalSurfaceVfx(id: VfxId | null): boolean {
   return id === 'bulletHole' || id === 'blood' || id === 'squibHit' || id === 'arterialPump'
-    || id === 'bodyElectricity' || id === 'greenVeins' || id === 'faceWound';
+    || id === 'pumpedBlood' || id === 'impactDust' || id === 'sparkBurst'
+    || id === 'bodyElectricity' || id === 'greenVeins' || id === 'faceWound' || id === 'muzzle';
 }
 
-/** Wounds remain locked to the placement coordinate unless the user adds a keyframe path. */
+/** Wounds remain locked only when explicitly authored with static PNG overlays without tracking. */
 export function isStaticLockedWoundVfx(id: VfxId | null): boolean {
-  return id === 'blood' || id === 'bulletHole' || id === 'squibHit' || id === 'arterialPump' || id === 'faceWound' || id === 'pngOverlay';
+  return id === 'pngOverlay';
 }
 
-/** Optical tracking stays enabled for non-wound surface effects such as body electricity and veins. */
+/** Mocha-style planar optical tracking stays enabled for wounds, blood, bullet holes, muzzle, body electricity, and veins. */
 export function isOpticalSurfaceTrackableVfx(id: VfxId | null): boolean {
   return isOpticalSurfaceVfx(id) && !isStaticLockedWoundVfx(id);
 }
@@ -1452,6 +1484,18 @@ export function vfxColor(id: VfxId): string {
       return '#c4b5fd';
     case 'pngOverlay':
       return '#f0abfc';
+    case 'pumpedBlood':
+      return '#be123c';
+    case 'impactDust':
+      return '#d6d3d1';
+    case 'sparkBurst':
+      return '#fbbf24';
+    case 'opticalInvisibility':
+      return '#67e8f9';
+    case 'armFireWrap':
+      return '#f97316';
+    case 'eyeVfx':
+      return '#f43f5e';
   }
 }
 
@@ -1520,6 +1564,12 @@ export function getVfxBounds(
     objectRemoval: [120, 120],
     pngOverlay: [160, 160],
     title: [640, 160],
+    pumpedBlood: [210, 190],
+    impactDust: [220, 220],
+    sparkBurst: [210, 210],
+    opticalInvisibility: [280, 420],
+    armFireWrap: [320, 320],
+    eyeVfx: [160, 130],
   };
   let bounds: VfxBounds;
   if (faceTarget && isFaceVfx(mark.vfx) && faceTarget.landmarks.length > 0) {
@@ -2826,6 +2876,25 @@ export function playVfxSound(id: VfxId, weapon?: WeaponId, seed = 0, family = ''
     case 'shockwave':
       playShockwave();
       break;
+    case 'pumpedBlood':
+    case 'arterialPump':
+      playHeartbeatPump();
+      break;
+    case 'impactDust':
+      playPresetAccent('dustPlume', seed, family);
+      break;
+    case 'sparkBurst':
+      playPresetAccent('embers', seed, family);
+      break;
+    case 'opticalInvisibility':
+      playCloakShimmer();
+      break;
+    case 'armFireWrap':
+      playFireWrapWhoosh();
+      break;
+    case 'eyeVfx':
+      playEyeVfxHum(family || 'fire');
+      break;
     case 'impact':
     case 'aura':
     case 'objectRemoval':
@@ -3128,7 +3197,66 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
 
   const geometry = preset?.geometry ?? defaultGeometry;
   drawPresetMuzzleGeometry(ctx, geometry, fade * (preset?.intensity ?? 1), plasmaVent ? '#67e8f9' : '#ff9a2f', seed, angle, weapon);
+
+  // Video Copilot Optical Flares: horizontal anamorphic streak + starburst core
+  if (elapsed < 0.14) {
+    const flareFade = Math.max(0, 1 - elapsed / 0.14);
+    const streakWidth = Math.max(220, width * (weapon === 'shotgun' || weapon === 'sniper' || weapon === 'sniper50' ? 0.85 : 0.56)) * flareFade;
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const anamorphic = ctx.createLinearGradient(-streakWidth * 0.5, 0, streakWidth * 0.5, 0);
+    anamorphic.addColorStop(0, 'rgba(0,0,0,0)');
+    anamorphic.addColorStop(0.28, plasmaVent ? `rgba(34,211,238,${0.26 * flareFade})` : `rgba(255,155,60,${0.24 * flareFade})`);
+    anamorphic.addColorStop(0.47, plasmaVent ? `rgba(207,250,254,${0.86 * flareFade})` : `rgba(255,244,205,${0.88 * flareFade})`);
+    anamorphic.addColorStop(0.5, `rgba(255,255,255,${0.98 * flareFade})`);
+    anamorphic.addColorStop(0.53, plasmaVent ? `rgba(125,211,252,${0.86 * flareFade})` : `rgba(255,230,150,${0.88 * flareFade})`);
+    anamorphic.addColorStop(0.72, plasmaVent ? `rgba(139,92,246,${0.2 * flareFade})` : `rgba(255,120,40,${0.22 * flareFade})`);
+    anamorphic.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = anamorphic;
+    ctx.fillRect(-streakWidth * 0.5, -3.5, streakWidth, 7);
+
+    // Wide soft bloom pass
+    ctx.globalCompositeOperation = 'lighter';
+    const starGlow = ctx.createRadialGradient(0, 0, 1, 0, 0, 74 * (0.65 + 0.55 * flareFade));
+    starGlow.addColorStop(0, `rgba(255,255,255,${0.96 * flareFade})`);
+    starGlow.addColorStop(0.18, plasmaVent ? `rgba(125,211,252,${0.65 * flareFade})` : `rgba(255,205,105,${0.68 * flareFade})`);
+    starGlow.addColorStop(0.52, plasmaVent ? `rgba(56,189,248,${0.22 * flareFade})` : `rgba(255,112,28,${0.24 * flareFade})`);
+    starGlow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = starGlow;
+    ctx.beginPath();
+    ctx.arc(0, 0, 74 * (0.65 + 0.55 * flareFade), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
   ctx.restore();
+
+  // Optical lens ghosts mirrored across optical axis
+  if (elapsed < 0.13) {
+    const ghostFade = Math.max(0, 1 - elapsed / 0.13);
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const dx = width * 0.5 - mark.x;
+    const dy = height * 0.5 - mark.y;
+    const ghosts: Array<[number, number, string]> = [
+      [0.35, 16, plasmaVent ? '103,232,249' : '255,204,112'],
+      [0.72, 28, plasmaVent ? '196,181,253' : '255,148,74'],
+      [1.18, 12, plasmaVent ? '186,230,253' : '253,230,138'],
+      [1.48, 38, plasmaVent ? '56,189,248' : '255,115,48'],
+    ];
+    for (const [factor, radius, rgb] of ghosts) {
+      const gx = mark.x + dx * factor;
+      const gy = mark.y + dy * factor;
+      const g = ctx.createRadialGradient(gx, gy, radius * 0.2, gx, gy, radius);
+      g.addColorStop(0, `rgba(${rgb},${0.06 * ghostFade})`);
+      g.addColorStop(0.75, `rgba(${rgb},${0.16 * ghostFade})`);
+      g.addColorStop(1, `rgba(${rgb},0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(gx, gy, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
 }
 
 function drawMuzzleSparks(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
@@ -3310,14 +3438,40 @@ function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed:
   }
 }
 
-function drawMuzzle(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+function drawMuzzle(
+  ctx: CanvasRenderingContext2D,
+  mark: VfxMark,
+  elapsed: number,
+  width: number,
+  height: number,
+  velocity: { x: number; y: number } = { x: 0, y: 0 },
+): void {
   const weapon = mark.weapon ?? 'pistol9mm';
   const shotCount = getBurstShotCount(mark.burstMode);
   const shotInterval = getBurstShotInterval(weapon);
+  const speed = Math.hypot(velocity.x, velocity.y);
   for (let shotIndex = 0; shotIndex < shotCount; shotIndex += 1) {
     const shotElapsed = elapsed - shotIndex * shotInterval;
     if (shotElapsed < 0 || shotElapsed >= 0.42) continue;
-    if (shotElapsed < 0.17) drawMuzzleFlash(ctx, mark, shotElapsed, width, height);
+    if (shotElapsed < 0.17) {
+      // CC Force Motion Blur: sub-frame streak copies when panning or recoiling fast
+      if (speed > 60) {
+        ctx.save();
+        const samples = 3;
+        for (let s = samples; s >= 1; s -= 1) {
+          ctx.save();
+          ctx.globalAlpha = 0.22 / s;
+          ctx.translate(-velocity.x * 0.014 * s, -velocity.y * 0.014 * s);
+          drawMuzzleFlash(ctx, mark, shotElapsed, width, height);
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+      drawMuzzleFlash(ctx, mark, shotElapsed, width, height);
+      if (mark.muzzlePresetId) {
+        drawMuzzlePreset500Overlay(ctx, mark, shotElapsed, width);
+      }
+    }
     drawMuzzleSparks(ctx, mark, shotElapsed, width, height);
   }
   drawMuzzleSmoke(ctx, mark, elapsed);
@@ -3350,14 +3504,25 @@ function drawBulletHole(ctx: CanvasRenderingContext2D, mark: VfxMark, lighting?:
   ctx.fill();
   ctx.stroke();
 
-  const crater = ctx.createRadialGradient(-2, -2, 0.5, 0, 0, radius * 0.95);
-  crater.addColorStop(0, '#020304');
-  crater.addColorStop(0.62, '#08090b');
-  crater.addColorStop(0.88, '#242426');
-  crater.addColorStop(1, '#090a0c');
+  const crater = ctx.createRadialGradient(-2, -2, 0.4, 0, 0, radius * 1.05);
+  crater.addColorStop(0, '#000000');
+  crater.addColorStop(0.54, '#050608');
+  crater.addColorStop(0.78, '#1a1b1f');
+  crater.addColorStop(0.92, '#3a3836');
+  crater.addColorStop(1, 'rgba(6,7,9,0.92)');
   ctx.fillStyle = crater;
-  traceFractalEllipse(ctx, 0, 0, radius * 0.92, radius * 0.76, seed + 41, 0.19, 42);
+  traceFractalEllipse(ctx, 0, 0, radius * 0.96, radius * 0.8, seed + 41, 0.22, 42);
   ctx.fill();
+
+  // Inner depth shadow rim for embedded parallax feel
+  ctx.save();
+  ctx.strokeStyle = 'rgba(0,0,0,0.88)';
+  ctx.lineWidth = 1.8;
+  ctx.shadowColor = 'rgba(0,0,0,0.95)';
+  ctx.shadowBlur = 4;
+  traceFractalEllipse(ctx, 0.7, 0.7, radius * 0.82, radius * 0.68, seed + 53, 0.18, 36);
+  ctx.stroke();
+  ctx.restore();
 
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
@@ -5815,6 +5980,8 @@ export interface VfxFrame {
   subjectMask?: HTMLCanvasElement | null;
   motionEchoBuffer?: MotionEchoBuffer | null;
   faceLandmarks?: FaceLandmarkPoint[][];
+  poseLandmarks?: ArmPosePoint[][];
+  sourceFrameCanvas?: HTMLCanvasElement | null;
   muzzleRelightingEnabled?: boolean;
   invalidate?: () => void;
 }
@@ -6296,24 +6463,126 @@ function drawCachedSurfaceWound(
   }
   ctx.globalCompositeOperation = realisticBlend ? 'multiply' : 'source-over';
   ctx.globalAlpha = realisticBlend
-    ? 0.62 + (lighting ? (1 - lighting.luminance) * 0.2 : 0)
+    ? 0.72 + (lighting ? (1 - lighting.luminance) * 0.22 : 0)
     : 1;
-  ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+  // Subtle organic edge displacement strips so blood/bullet holes conform to skin/cloth texture
+  const strips = mark.vfx === 'blood' || mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' || mark.vfx === 'bulletHole' ? 8 : 1;
+  const drawDisplacedWound = () => {
+    if (strips <= 1) {
+      ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+      return;
+    }
+    const sourceStep = wound.canvas.height / strips;
+    const destStep = (wound.extent * 2) / strips;
+    const seed = mark.id * 13.7;
+    for (let s = 0; s < strips; s += 1) {
+      const wave = Math.sin(s * 1.15 + seed) * 1.15 + Math.cos(s * 2.1 + seed * 0.7) * 0.55;
+      ctx.drawImage(
+        wound.canvas,
+        0,
+        s * sourceStep,
+        wound.canvas.width,
+        sourceStep + 0.5,
+        mark.x - wound.extent + wave,
+        mark.y - wound.extent + s * destStep,
+        wound.extent * 2,
+        destStep + 0.5,
+      );
+    }
+  };
+  drawDisplacedWound();
   if (realisticBlend) {
+    // Inner depth contact shadow so craters and clots sit inside surface pores/fabric
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.globalAlpha = 0.28;
+    ctx.filter = 'blur(1.4px)';
+    ctx.drawImage(wound.canvas, mark.x - wound.extent + 0.8, mark.y - wound.extent + 1, wound.extent * 2, wound.extent * 2);
+    ctx.filter = 'none';
+
     ctx.globalCompositeOperation = 'soft-light';
-    ctx.globalAlpha = lighting ? 0.16 + (1 - lighting.luminance) * 0.1 : 0.22;
-    ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+    ctx.globalAlpha = lighting ? 0.22 + (1 - lighting.luminance) * 0.12 : 0.26;
+    drawDisplacedWound();
     ctx.globalCompositeOperation = 'overlay';
-    ctx.globalAlpha = lighting ? 0.09 + lighting.highlight * 0.12 : 0.14;
-    ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+    ctx.globalAlpha = lighting ? 0.24 + lighting.highlight * 0.16 : 0.24;
+    drawDisplacedWound();
     if (lighting && lighting.highlight > 0.08) {
       ctx.globalCompositeOperation = 'screen';
-      ctx.globalAlpha = Math.min(0.12, lighting.highlight * 0.16);
-      ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+      ctx.globalAlpha = Math.min(0.14, lighting.highlight * 0.18);
+      drawDisplacedWound();
     }
   }
   ctx.restore();
   return 0;
+}
+
+let heatHazeCanvas: HTMLCanvasElement | null = null;
+let heatHazeCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Turbulent Displace / Heat Haze distortion over background canvas pixels
+ * right behind active Fire, Lightning, Aura, and Energy powers.
+ */
+export function drawHeatHazeDisplacement(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  elapsed: number,
+  seed: number,
+  strength = 4.2,
+  canvasWidth = ctx.canvas.width,
+  canvasHeight = ctx.canvas.height,
+): void {
+  if (typeof document === 'undefined' || strength <= 0.1 || radius < 16) return;
+  const r = Math.min(180, Math.round(radius));
+  const left = Math.max(0, Math.floor(x - r));
+  const top = Math.max(0, Math.floor(y - r));
+  const right = Math.min(canvasWidth, Math.ceil(x + r));
+  const bottom = Math.min(canvasHeight, Math.ceil(y + r));
+  const roiW = right - left;
+  const roiH = bottom - top;
+  if (roiW < 12 || roiH < 12) return;
+
+  if (!heatHazeCanvas) {
+    heatHazeCanvas = document.createElement('canvas');
+    heatHazeCtx = heatHazeCanvas.getContext('2d');
+  }
+  if (!heatHazeCtx) return;
+  if (heatHazeCanvas.width !== roiW || heatHazeCanvas.height !== roiH) {
+    heatHazeCanvas.width = roiW;
+    heatHazeCanvas.height = roiH;
+  }
+
+  heatHazeCtx.setTransform(1, 0, 0, 1, 0, 0);
+  heatHazeCtx.clearRect(0, 0, roiW, roiH);
+  heatHazeCtx.drawImage(ctx.canvas, left, top, roiW, roiH, 0, 0, roiW, roiH);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, r * 0.92, 0, Math.PI * 2);
+  ctx.clip();
+
+  const bandHeight = 4;
+  for (let sy = 0; sy < roiH; sy += bandHeight) {
+    const ny = (top + sy - y) / Math.max(1, r);
+    const falloff = Math.max(0, 1 - ny * ny);
+    if (falloff <= 0.02) continue;
+    const wave = Math.sin(ny * 7.5 - elapsed * 18 + seed * 0.17) * 0.65
+      + Math.sin(ny * 15.3 - elapsed * 29 + seed * 0.43) * 0.35;
+    const offsetX = wave * strength * falloff;
+    ctx.drawImage(
+      heatHazeCanvas,
+      0,
+      sy,
+      roiW,
+      bandHeight,
+      left + offsetX,
+      top + sy,
+      roiW,
+      bandHeight,
+    );
+  }
+  ctx.restore();
 }
 
 let cinemaSourceCanvas: HTMLCanvasElement | null = null;
@@ -6452,21 +6721,43 @@ function drawMuzzleRelighting(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
   const shotAge = Math.abs(elapsed - shotIndex * interval);
   const strength = Math.max(0, 1 - shotAge / 0.22);
   if (strength <= 0 || (elapsed > (shotCount - 1) * interval + 0.22)) return;
+  const plasmaVent = mark.weapon === 'sciFiLaser' || mark.weapon === 'sciFiPlasma';
+  const instantFlash = shotAge < 0.068 ? Math.max(0, 1 - shotAge / 0.068) : 0;
   const angleByDirection: Record<FiringAngle, number> = { front: -Math.PI / 2, side: 0, left: Math.PI, right: 0, back: Math.PI / 2, topDown: Math.PI / 2 };
   const angle = angleByDirection[mark.firingAngle ?? 'right'];
   const lightX = mark.x + Math.cos(angle) * 110;
   const lightY = mark.y + Math.sin(angle) * 110;
   ctx.save();
   ctx.globalCompositeOperation = 'screen';
-  ctx.globalAlpha = 0.52 * strength;
-  const glow = ctx.createRadialGradient(mark.x, mark.y, 2, lightX, lightY, 250);
-  glow.addColorStop(0, 'rgba(255,245,198,0.88)');
-  glow.addColorStop(0.32, 'rgba(255,166,74,0.42)');
-  glow.addColorStop(1, 'rgba(255,104,34,0)');
+  ctx.globalAlpha = 0.56 * strength;
+  const glow = ctx.createRadialGradient(mark.x, mark.y, 2, lightX, lightY, 275);
+  glow.addColorStop(0, plasmaVent ? 'rgba(207,250,254,0.9)' : 'rgba(255,245,198,0.9)');
+  glow.addColorStop(0.32, plasmaVent ? 'rgba(56,189,248,0.44)' : 'rgba(255,166,74,0.44)');
+  glow.addColorStop(1, plasmaVent ? 'rgba(14,165,233,0)' : 'rgba(255,104,34,0)');
   ctx.fillStyle = glow;
   ctx.beginPath();
-  ctx.ellipse(lightX, lightY, 250, 150, angle, 0, Math.PI * 2);
+  ctx.ellipse(lightX, lightY, 275, 165, angle, 0, Math.PI * 2);
   ctx.fill();
+
+  // Instant 1-2 frame illumination flash (color-dodge + overlay) over clothes & nearby environment
+  if (instantFlash > 0) {
+    const envRadius = Math.max(240, Math.min(width, height) * 0.62);
+    const envGlow = ctx.createRadialGradient(mark.x, mark.y, 4, mark.x, mark.y, envRadius);
+    envGlow.addColorStop(0, plasmaVent ? `rgba(186,230,253,${0.48 * instantFlash})` : `rgba(255,228,175,${0.5 * instantFlash})`);
+    envGlow.addColorStop(0.42, plasmaVent ? `rgba(34,211,238,${0.22 * instantFlash})` : `rgba(255,152,66,${0.24 * instantFlash})`);
+    envGlow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'color-dodge';
+    ctx.fillStyle = envGlow;
+    ctx.beginPath();
+    ctx.arc(mark.x, mark.y, envRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalCompositeOperation = 'overlay';
+    ctx.fillStyle = plasmaVent ? `rgba(125,211,252,${0.22 * instantFlash})` : `rgba(255,190,110,${0.24 * instantFlash})`;
+    ctx.fillRect(0, 0, width, height);
+  }
+
   for (const face of faces) {
     if (!face.length) continue;
     let left = width; let right = 0; let top = height; let bottom = 0;
@@ -6476,14 +6767,17 @@ function drawMuzzleRelighting(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
     }
     const centerX = (left + right) * 0.5;
     const centerY = (top + bottom) * 0.5;
-    if (Math.hypot(centerX - mark.x, centerY - mark.y) > 280) continue;
-    const faceGlow = ctx.createRadialGradient(centerX, centerY, 1, centerX, centerY, Math.max(36, (right - left) * 0.72));
-    faceGlow.addColorStop(0, 'rgba(255,219,150,0.46)');
-    faceGlow.addColorStop(0.58, 'rgba(255,128,52,0.18)');
+    if (Math.hypot(centerX - mark.x, centerY - mark.y) > 340) continue;
+    const faceRadius = Math.max(42, (right - left) * 0.78);
+    const faceGlow = ctx.createRadialGradient(centerX, centerY, 1, centerX, centerY, faceRadius);
+    faceGlow.addColorStop(0, plasmaVent ? 'rgba(207,250,254,0.62)' : 'rgba(255,224,162,0.62)');
+    faceGlow.addColorStop(0.58, plasmaVent ? 'rgba(34,211,238,0.24)' : 'rgba(255,134,52,0.24)');
     faceGlow.addColorStop(1, 'rgba(255,90,30,0)');
+    ctx.globalCompositeOperation = instantFlash > 0 ? 'color-dodge' : 'screen';
+    ctx.globalAlpha = 0.65 * strength;
     ctx.fillStyle = faceGlow;
     ctx.beginPath();
-    ctx.ellipse(centerX, centerY, Math.max(30, (right - left) * 0.7), Math.max(36, (bottom - top) * 0.65), 0, 0, Math.PI * 2);
+    ctx.ellipse(centerX, centerY, Math.max(32, (right - left) * 0.74), Math.max(38, (bottom - top) * 0.68), 0, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
@@ -6625,7 +6919,7 @@ function compositeVfxMesh(
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx: outputContext, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, velocities, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
+  const { ctx: outputContext, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, velocities, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [], poseLandmarks = [], sourceFrameCanvas } = frame;
   let ctx = outputContext;
   // The trajectories are derived from the playhead time and allocate no particle objects.
   // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
@@ -6677,13 +6971,44 @@ export function drawVfxMarks(frame: VfxFrame): void {
     } else {
       ctx = outputContext;
     }
+    const heatHazeTarget = surfaceTarget ?? bodyTarget ?? { x: m.x, y: m.y };
+    const heatHazeScale = Math.max(0.4, Math.min(2.5, m.scale ?? 1));
+    if (!meshLayer) {
+      let hazeRadius = 0;
+      let hazeStrength = 0;
+      if (m.vfx === 'explosion' && e <= 1.2) {
+        hazeRadius = 155 * heatHazeScale;
+        hazeStrength = Math.max(0, (1 - e / 1.2) * 5.8);
+      } else if (m.vfx === 'fireSparks') {
+        hazeRadius = 115 * heatHazeScale;
+        hazeStrength = 3.8;
+      } else if (m.vfx === 'aura') {
+        hazeRadius = 140 * heatHazeScale;
+        hazeStrength = 3.2;
+      } else if (m.vfx === 'lightning' && e <= 0.95) {
+        hazeRadius = 135 * heatHazeScale;
+        hazeStrength = Math.max(0, (1 - e / 0.95) * 4.5);
+      } else if (m.vfx === 'bodyElectricity') {
+        hazeRadius = 110 * heatHazeScale;
+        hazeStrength = 2.6;
+      } else if (m.vfx === 'energyBlade' && e <= 2.8) {
+        hazeRadius = 105 * heatHazeScale;
+        hazeStrength = 3.0;
+      } else if (m.vfx === 'laserBeam' && e <= 0.8) {
+        hazeRadius = 120 * heatHazeScale;
+        hazeStrength = Math.max(0, (1 - e / 0.8) * 4.2);
+      }
+      if (hazeRadius > 0 && hazeStrength > 0.2) {
+        drawHeatHazeDisplacement(outputContext, heatHazeTarget.x, heatHazeTarget.y, hazeRadius, e, m.id * 17, hazeStrength, width, height);
+      }
+    }
     ctx.save();
     applyVfxTransform(ctx, m, surfaceTarget ?? bodyTarget);
     const realisticBlend = m.realisticBlend ?? frame.automaticEffectIntegration ?? true;
     switch (m.vfx) {
       case 'muzzle':
         if (e <= 2.4) {
-          drawMuzzle(ctx, m, e, width, height);
+          drawMuzzle(ctx, m, e, width, height, velocity);
           if (frame.muzzleRelightingEnabled) drawMuzzleRelighting(ctx, m, e, width, height, faceLandmarks);
           const heavyWeapon = m.weapon === 'assaultRifle' || m.weapon === 'shotgun' || m.weapon === 'sniper';
           const pairedFlare = marks.some((candidate) => candidate.vfx === 'lensFlare' && Math.abs(candidate.time - m.time) < 0.12 && Math.hypot(candidate.x - m.x, candidate.y - m.y) < 80);
@@ -6799,6 +7124,30 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'laserBeam':
         if (e <= 0.8) drawAtmosphereAction(ctx, m, e, width, height, velocity);
         break;
+      case 'pumpedBlood':
+        drawPumpedBloodEffect(ctx, m, rawElapsed, height);
+        break;
+      case 'impactDust':
+        if (e <= 2.1) drawImpactDustEffect(ctx, m, e);
+        break;
+      case 'sparkBurst':
+        if (e <= 1.1) drawSparkBurstEffect(ctx, m, e);
+        break;
+      case 'opticalInvisibility':
+        drawOpticalInvisibilityEffect(ctx, m, rawElapsed, width, height, subjectMask, sourceFrameCanvas, velocity);
+        break;
+      case 'armFireWrap':
+        drawArmFireWrapEffect(ctx, m, rawElapsed, width, height, poseLandmarks);
+        break;
+      case 'eyeVfx': {
+        const target = (!surfaceTarget && !hasVfxMotionKeyframes(m) ? faceTargets?.get(m.id) : undefined) ?? {
+          landmarks: createApproximateFaceLandmarks(m, width, height),
+          landmarkIndex: m.faceAnchor?.landmarkIndex ?? 205,
+        };
+        ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
+        drawEyeVfxEffect(ctx, m, rawElapsed, width, height, target.landmarks, velocity);
+        break;
+      }
     }
     ctx.restore();
     if (meshLayer && mesh) {
@@ -6813,6 +7162,12 @@ export function drawVfxMarks(frame: VfxFrame): void {
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       drawArterialFloorPool(ctx, sourceMark, rawElapsed);
+      ctx.restore();
+    }
+    if (m.vfx === 'pumpedBlood') {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      drawPumpedFloorPool(ctx, sourceMark, rawElapsed, height);
       ctx.restore();
     }
   }
