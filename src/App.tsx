@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FaceLandmarker, FilesetResolver, ImageSegmenter, PoseLandmarker } from '@mediapipe/tasks-vision';
-import { Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, RefreshCw, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard, ChevronLeft, ChevronRight } from 'lucide-react';
+import { AlertTriangle, Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, RefreshCw, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard, ChevronLeft, ChevronRight } from 'lucide-react';
 import Header from './components/Header';
 import EffectsPanel, { type EffectsPanelTab } from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
@@ -77,6 +77,19 @@ import {
   renderCinemaCompositeFrame,
   type CinemaCompositorState,
 } from './fx/cinemaCompositor';
+import {
+  captureVideoThumbnail,
+  createProjectId,
+  deleteProjectPersistent,
+  getElectronVideoPath,
+  isElectronProjectsAvailable,
+  listProjectsPersistent,
+  loadProjectPersistent,
+  pickVideoElectron,
+  relinkProjectVideoPersistent,
+  saveProjectPersistent,
+  type PersistentProjectSummary,
+} from './utils/projectStorage';
 import { AutoVfxPipelineError, formatTimeRange } from './fx/leoEngine.mjs';
 import {
   connectMediaElementAudio,
@@ -490,7 +503,7 @@ interface AutoFxProject {
 
 interface PendingProjectRestore {
   project: AutoFxProject;
-  video: File;
+  video: File | null;
   audio: File | null;
   chromaBackground: File | null;
 }
@@ -503,23 +516,6 @@ interface AutoSaveSnapshot {
   savedAt: number;
 }
 
-interface RecentProjectEntry {
-  id: string;
-  name: string;
-  thumbnail: string;
-  project: AutoFxProject;
-  savedAt: number;
-}
-
-interface RecentProjectSummary {
-  id: string;
-  name: string;
-  thumbnail: string;
-  savedAt: number;
-}
-
-const MAX_RECENT_PROJECTS = 8;
-
 function openAutoSaveDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open('autofx-editor', 1);
@@ -531,17 +527,6 @@ function openAutoSaveDatabase(): Promise<IDBDatabase> {
   });
 }
 
-async function writeAutoSave(snapshot: AutoSaveSnapshot): Promise<void> {
-  const database = await openAutoSaveDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const transaction = database.transaction('autosave', 'readwrite');
-    transaction.objectStore('autosave').put(snapshot, 'latest');
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error ?? new Error('Autosave failed.'));
-  });
-  database.close();
-}
-
 async function readAutoSave(): Promise<AutoSaveSnapshot | null> {
   const database = await openAutoSaveDatabase();
   const snapshot = await new Promise<AutoSaveSnapshot | null>((resolve, reject) => {
@@ -551,75 +536,6 @@ async function readAutoSave(): Promise<AutoSaveSnapshot | null> {
   });
   database.close();
   return snapshot;
-}
-
-function openRecentProjectsDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open('AutoFX_RecentProjects', 1);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains('projects')) {
-        request.result.createObjectStore('projects', { keyPath: 'id' });
-      }
-      if (!request.result.objectStoreNames.contains('index')) {
-        request.result.createObjectStore('index', { keyPath: 'id' });
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('Recent projects storage could not be opened.'));
-  });
-}
-
-async function readRecentProjects(): Promise<RecentProjectSummary[]> {
-  const database = await openRecentProjectsDatabase();
-  try {
-    const entries = await new Promise<RecentProjectSummary[]>((resolve, reject) => {
-      const request = database.transaction('index', 'readonly').objectStore('index').getAll();
-      request.onsuccess = () => resolve((request.result as RecentProjectSummary[]).sort((a, b) => b.savedAt - a.savedAt));
-      request.onerror = () => reject(request.error ?? new Error('Recent projects could not be read.'));
-    });
-    return entries.slice(0, MAX_RECENT_PROJECTS);
-  } finally {
-    database.close();
-  }
-}
-
-async function readRecentProject(id: string): Promise<RecentProjectEntry | null> {
-  const database = await openRecentProjectsDatabase();
-  try {
-    return await new Promise<RecentProjectEntry | null>((resolve, reject) => {
-      const request = database.transaction('projects', 'readonly').objectStore('projects').get(id);
-      request.onsuccess = () => resolve((request.result as RecentProjectEntry | undefined) ?? null);
-      request.onerror = () => reject(request.error ?? new Error('Recent project could not be opened.'));
-    });
-  } finally {
-    database.close();
-  }
-}
-
-async function writeRecentProject(entry: RecentProjectEntry): Promise<void> {
-  const database = await openRecentProjectsDatabase();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(['projects', 'index'], 'readwrite');
-      const store = transaction.objectStore('projects');
-      store.put(entry);
-      const indexStore = transaction.objectStore('index');
-      indexStore.put({ id: entry.id, name: entry.name, thumbnail: entry.thumbnail, savedAt: entry.savedAt } satisfies RecentProjectSummary);
-      const getAll = indexStore.getAll();
-      getAll.onsuccess = () => {
-        const sorted = (getAll.result as RecentProjectSummary[]).sort((a, b) => b.savedAt - a.savedAt);
-        for (const stale of sorted.slice(MAX_RECENT_PROJECTS)) {
-          store.delete(stale.id);
-          indexStore.delete(stale.id);
-        }
-      };
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error ?? new Error('Recent project could not be saved.'));
-      transaction.onabort = () => reject(transaction.error ?? new Error('Recent project storage quota was exceeded.'));
-    });
-  } finally {
-    database.close();
-  }
 }
 
 function fileToProjectAsset(file: File): Promise<ProjectAsset> {
@@ -667,7 +583,7 @@ function isAutoFxProject(value: unknown): value is AutoFxProject {
   const video = project.video;
   const state = project.state;
   return project.format === 'autofx-project' && project.version === 1 &&
-    !!video && typeof video.name === 'string' && typeof video.type === 'string' && typeof video.dataUrl === 'string' && video.dataUrl.startsWith('data:') && Number.isFinite(video.duration) &&
+    !!video && typeof video.name === 'string' && typeof video.type === 'string' && typeof video.dataUrl === 'string' && Number.isFinite(video.duration) &&
     !!state && Array.isArray(state.segments) && Array.isArray(state.vfxMarks) && Array.isArray(state.motionTrackers) &&
     Array.isArray(state.trackedPositions) && Array.isArray(state.faceTrackers);
 }
@@ -946,7 +862,15 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaBinInputRef = useRef<HTMLInputElement | null>(null);
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
+  const relinkFileInputRef = useRef<HTMLInputElement | null>(null);
+  const relinkTargetIdRef = useRef<string | null>(null);
   const sourceFileRef = useRef<File | null>(null);
+  const videoPathRef = useRef<string>('');
+  const currentProjectIdRef = useRef<string>('');
+  const currentProjectNameRef = useRef<string>('');
+  const videoBlobDirtyRef = useRef<boolean>(false);
+  const isSavingPersistentRef = useRef<boolean>(false);
+  const persistProjectRef = useRef<((options?: { forceVideoBlob?: boolean; isManual?: boolean }) => Promise<void>) | null>(null);
   const videoUrlRef = useRef<string | null>(null);
   const audioFileRef = useRef<File | null>(null);
   const chromaBackgroundFileRef = useRef<File | null>(null);
@@ -1041,12 +965,19 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [language, setLanguage] = useState<'es' | 'en'>(() => window.localStorage.getItem('autofx-language') === 'en' ? 'en' : 'es');
   const [previewPlaybackQuality, setPreviewPlaybackQuality] = useState<'full' | 'half'>(() => window.localStorage.getItem('autofx-preview-quality') === 'half' ? 'half' : 'full');
-  const [autoSaveEnabled, setAutoSaveEnabled] = useState(() => window.localStorage.getItem('autofx-auto-save') === 'true');
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState(() => window.localStorage.getItem('autofx-auto-save') !== 'false');
   const [autoSaveAvailable, setAutoSaveAvailable] = useState(false);
   const [autoSaveTimestamp, setAutoSaveTimestamp] = useState<number | null>(null);
-  const [recentProjects, setRecentProjects] = useState<RecentProjectSummary[]>([]);
+  const [recentProjects, setRecentProjects] = useState<PersistentProjectSummary[]>([]);
   const [recentProjectsLoading, setRecentProjectsLoading] = useState(true);
+  const [missingVideoState, setMissingVideoState] = useState<{
+    projectId: string;
+    projectName: string;
+    previousVideoName: string;
+    project: AutoFxProject;
+  } | null>(null);
   const autoSaveSnapshotRef = useRef<AutoSaveSnapshot | null>(null);
+  const isElectronMode = isElectronProjectsAvailable();
   const [exportFrameRate, setExportFrameRate] = useState<ExportFrameRate>(30);
   const [exportQuality, setExportQuality] = useState<ExportQuality>('better');
   const [exportFileName, setExportFileName] = useState('autofx-export');
@@ -1269,9 +1200,18 @@ export default function App() {
     return () => { mounted = false; };
   }, []);
 
+  const refreshRecentProjects = useCallback(async () => {
+    try {
+      const entries = await listProjectsPersistent();
+      setRecentProjects(entries);
+    } catch {
+      // Keep current list on transient read failure.
+    }
+  }, []);
+
   useEffect(() => {
     let mounted = true;
-    void readRecentProjects().then((entries) => {
+    void listProjectsPersistent().then((entries) => {
       if (mounted) setRecentProjects(entries);
     }).catch(() => {}).finally(() => {
       if (mounted) setRecentProjectsLoading(false);
@@ -2431,7 +2371,7 @@ export default function App() {
     if (event.dataTransfer.files.length > 0) addMediaFiles(event.dataTransfer.files);
   };
 
-  const handleFile = useCallback((file: File, projectRestore: PendingProjectRestore | null = null) => {
+  const resetEditorForNewVideo = useCallback(() => {
     playbackActiveRef.current = false;
     playbackFrameTimestampRef.current = null;
     reverseSeekingRef.current = false;
@@ -2445,17 +2385,10 @@ export default function App() {
     subjectInferenceFrameRef.current = 0;
     lastSubjectInferenceTimeRef.current = null;
     motionEchoBufferRef.current = null;
-    addMediaFiles([file]);
     setExportError(null);
     setAutoEditMessage('');
     setProjectError(null);
-    pendingProjectRestoreRef.current = projectRestore;
-    sourceFileRef.current = file;
-    const url = URL.createObjectURL(file);
-    const previousVideoUrl = videoUrlRef.current;
-    videoUrlRef.current = url;
-    setVideoName(file.name);
-    setHasVideo(true);
+    setMissingVideoState(null);
     setActiveFilter('none');
     setActiveOverlay('none');
     setMuzzleRelightingEnabled(true);
@@ -2485,6 +2418,30 @@ export default function App() {
     latestPreKeyFrameRef.current = null;
     recalibrateTrackersRef.current = false;
     draggingMarkRef.current = null;
+  }, []);
+
+  const handleFile = useCallback((
+    file: File,
+    projectRestore: PendingProjectRestore | null = null,
+    options?: { videoPath?: string; preserveProjectId?: boolean },
+  ) => {
+    resetEditorForNewVideo();
+    addMediaFiles([file]);
+    const capturedPath = options?.videoPath ?? getElectronVideoPath(file);
+    videoPathRef.current = capturedPath;
+    videoBlobDirtyRef.current = true;
+    if (!projectRestore && !options?.preserveProjectId) {
+      const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '_') || 'project';
+      currentProjectIdRef.current = createProjectId(baseName);
+      currentProjectNameRef.current = baseName;
+    }
+    pendingProjectRestoreRef.current = projectRestore;
+    sourceFileRef.current = file;
+    const url = URL.createObjectURL(file);
+    const previousVideoUrl = videoUrlRef.current;
+    videoUrlRef.current = url;
+    setVideoName(file.name);
+    setHasVideo(true);
     requestAnimationFrame(() => {
       const video = videoRef.current;
       if (video) {
@@ -2492,9 +2449,60 @@ export default function App() {
         video.src = url;
         video.load();
       }
-      if (previousVideoUrl) URL.revokeObjectURL(previousVideoUrl);
+      if (previousVideoUrl && previousVideoUrl.startsWith('blob:')) URL.revokeObjectURL(previousVideoUrl);
     });
-  }, [addMediaFiles]);
+  }, [addMediaFiles, resetEditorForNewVideo]);
+
+  const handleMediaUrl = useCallback((
+    mediaUrl: string,
+    filePath: string,
+    name: string,
+    projectRestore: PendingProjectRestore | null = null,
+    options?: { preserveProjectId?: boolean },
+  ) => {
+    resetEditorForNewVideo();
+    sourceFileRef.current = null;
+    videoPathRef.current = filePath;
+    videoBlobDirtyRef.current = false;
+    if (!projectRestore && !options?.preserveProjectId) {
+      const baseName = name.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '_') || 'project';
+      currentProjectIdRef.current = createProjectId(baseName);
+      currentProjectNameRef.current = baseName;
+    }
+    pendingProjectRestoreRef.current = projectRestore;
+    const previousVideoUrl = videoUrlRef.current;
+    videoUrlRef.current = mediaUrl;
+    setVideoName(name);
+    setHasVideo(true);
+    requestAnimationFrame(() => {
+      const video = videoRef.current;
+      if (video) {
+        video.pause();
+        video.src = mediaUrl;
+        video.load();
+      }
+      if (previousVideoUrl && previousVideoUrl.startsWith('blob:')) URL.revokeObjectURL(previousVideoUrl);
+    });
+  }, [resetEditorForNewVideo]);
+
+  const handleVideoUploadClick = useCallback(async () => {
+    if (isElectronProjectsAvailable()) {
+      try {
+        const picked = await pickVideoElectron();
+        if (!picked) {
+          fileInputRef.current?.click();
+          return;
+        }
+        if (picked.canceled || !picked.filePath || !picked.mediaUrl) return;
+        handleMediaUrl(picked.mediaUrl, picked.filePath, picked.name);
+        return;
+      } catch {
+        fileInputRef.current?.click();
+        return;
+      }
+    }
+    fileInputRef.current?.click();
+  }, [handleMediaUrl]);
 
   const onFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -4547,115 +4555,184 @@ export default function App() {
     }
   };
 
+  const buildCurrentProjectJson = useCallback((videoMeta: ProjectAsset & { duration: number }, extras?: { audioAsset?: ProjectAsset; backgroundAsset?: ProjectAsset }): AutoFxProject => {
+    const savedMarks: SavedVfxMark[] = vfxMarks.map((mark): SavedVfxMark => {
+      const { telekinesis, ...markWithoutTelekinesis } = mark;
+      if (!telekinesis) return markWithoutTelekinesis;
+      const { sprite, ...savedTelekinesis } = telekinesis;
+      return { ...markWithoutTelekinesis, telekinesis: { ...savedTelekinesis, spriteDataUrl: sprite.toDataURL('image/png') } };
+    });
+    const pendingSource = pendingTelekinesis ? {
+      x: pendingTelekinesis.x,
+      y: pendingTelekinesis.y,
+      radius: pendingTelekinesis.radius,
+      time: pendingTelekinesis.time,
+      spriteDataUrl: pendingTelekinesis.sprite.toDataURL('image/png'),
+      ...(pendingTelekinesis.motionTemplate ? { motionTemplate: Array.from(pendingTelekinesis.motionTemplate) } : {}),
+    } : undefined;
+    return {
+      format: 'autofx-project',
+      version: 1,
+      video: videoMeta,
+      state: {
+        currentTime,
+        activeFilter,
+        activeOverlay,
+        shakeIntensity,
+        activeVfx,
+        activeWeapon,
+        activeBurstMode,
+        activeFiringAngle,
+        muzzleRelightingEnabled,
+        selectedMuzzlePresetId,
+        activeEyeVfxMode,
+        backgroundChanger,
+        qualityEnhancer,
+        ...(activeHollywoodPreset ? { activePresetId: activeHollywoodPreset.id } : {}),
+        projectAspectRatio,
+        motionTrackEnabled,
+        chromaEnabled,
+        chromaKeyColor,
+        chromaPreset,
+        chromaSimilarity,
+        chromaEdgeSmoothness,
+        chromaBackgroundName,
+        ...(extras?.backgroundAsset ? { chromaBackground: extras.backgroundAsset } : {}),
+        chromaEyedropperActive,
+        exportResolution,
+        exportFrameRate,
+        exportQuality,
+        exportFileName,
+        vfxMarks: savedMarks,
+        segments,
+        selectedSegmentId,
+        selectedAudioClipId,
+        selectedVfxMarkId,
+        audioTrack: audioTrack ? { ...audioTrack } : null,
+        ...(extras?.audioAsset ? { audio: extras.audioAsset } : {}),
+        motionTrackers: Array.from(motionTrackersRef.current, ([id, tracker]): AutoFxProject['state']['motionTrackers'][number] => {
+          const mark = marksRef.current.find((candidate) => candidate.id === id);
+          const position = mark?.vfx === 'objectRemoval'
+            ? mapRenderPointToVideo(tracker.x, tracker.y, renderTransformRef.current)
+            : { x: tracker.x, y: tracker.y };
+          return [id, { ...tracker, ...position, template: Array.from(tracker.template) }];
+        }),
+        trackedPositions: Array.from(trackedPositionsRef.current),
+        faceTrackers: Array.from(faceTrackersRef.current),
+        ...(pendingSource ? { pendingTelekinesis: pendingSource } : {}),
+      },
+    };
+  }, [
+    activeBurstMode, activeEyeVfxMode, activeFilter, activeFiringAngle, activeHollywoodPreset, activeOverlay,
+    activeVfx, activeWeapon, audioTrack, backgroundChanger, chromaBackgroundName, chromaEdgeSmoothness,
+    chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaPreset, chromaSimilarity, currentTime,
+    exportFileName, exportFrameRate, exportQuality, exportResolution, motionTrackEnabled, muzzleRelightingEnabled,
+    pendingTelekinesis, projectAspectRatio, qualityEnhancer, segments, selectedAudioClipId,
+    selectedMuzzlePresetId, selectedSegmentId, selectedVfxMarkId, shakeIntensity, vfxMarks,
+  ]);
+
+  const persistCurrentProject = useCallback(async (options?: { forceVideoBlob?: boolean; isManual?: boolean }) => {
+    const videoFile = sourceFileRef.current;
+    const videoPath = videoPathRef.current;
+    if ((!videoFile && !videoPath) || !hasVideo || isOpeningProject || isExporting) return;
+    if (isSavingPersistentRef.current && !options?.isManual) return;
+    isSavingPersistentRef.current = true;
+    try {
+      const baseName = (currentProjectNameRef.current || videoName.replace(/\.[^.]+$/, '')).replace(/[\\/:*?"<>|]/g, '_') || 'project';
+      if (!currentProjectIdRef.current) {
+        currentProjectIdRef.current = createProjectId(baseName);
+      }
+      currentProjectNameRef.current = baseName;
+
+      const project = buildCurrentProjectJson({
+        name: videoFile?.name || videoName || 'video.mp4',
+        type: videoFile?.type || 'video/mp4',
+        lastModified: videoFile?.lastModified || Date.now(),
+        dataUrl: '',
+        duration,
+      });
+
+      const thumbnail = captureVideoThumbnail(previewCanvasRef.current ?? canvasRef.current, videoRef.current);
+      const shouldWriteBlob = !!videoFile && (options?.forceVideoBlob || videoBlobDirtyRef.current);
+
+      const saved = await saveProjectPersistent({
+        id: currentProjectIdRef.current,
+        name: baseName,
+        thumbnail,
+        videoPath,
+        videoName: videoFile?.name || videoName,
+        videoType: videoFile?.type || 'video/mp4',
+        videoLastModified: videoFile?.lastModified || Date.now(),
+        duration,
+        project,
+        videoBlob: shouldWriteBlob ? videoFile : null,
+        audioBlob: audioFileRef.current ?? null,
+        audioName: audioFileRef.current?.name ?? '',
+        audioType: audioFileRef.current?.type ?? '',
+        chromaBackgroundBlob: chromaBackgroundFileRef.current ?? null,
+        chromaBackgroundName: chromaBackgroundFileRef.current?.name ?? '',
+        chromaBackgroundType: chromaBackgroundFileRef.current?.type ?? '',
+        skipVideoBlobUpdate: !shouldWriteBlob,
+      });
+      if (shouldWriteBlob) videoBlobDirtyRef.current = false;
+      setAutoSaveTimestamp(saved.savedAt);
+      setAutoSaveAvailable(false);
+      await refreshRecentProjects();
+
+      if (options?.isManual) {
+        const msg = saved.savedToDisk
+          ? (language === 'es'
+            ? `Proyecto guardado en Documentos/AutoFX Projects/${baseName}`
+            : `Project saved to Documents/AutoFX Projects/${baseName}`)
+          : (language === 'es'
+            ? `Proyecto "${baseName}" guardado en IndexedDB local`
+            : `Project "${baseName}" saved in local IndexedDB`);
+        setAutoEditToast(msg);
+        if (autoEditToastTimerRef.current !== null) window.clearTimeout(autoEditToastTimerRef.current);
+        autoEditToastTimerRef.current = window.setTimeout(() => setAutoEditToast(''), 3500);
+      }
+    } catch (error) {
+      if (options?.isManual) {
+        setProjectError(error instanceof Error ? `No se pudo guardar el proyecto: ${error.message}` : 'No se pudo guardar el proyecto.');
+      }
+    } finally {
+      isSavingPersistentRef.current = false;
+    }
+  }, [buildCurrentProjectJson, duration, hasVideo, isExporting, isOpeningProject, language, refreshRecentProjects, videoName]);
+
+  persistProjectRef.current = persistCurrentProject;
+
   const handleSaveProject = async () => {
     const videoFile = sourceFileRef.current;
-    if (!videoFile) return;
+    const videoPath = videoPathRef.current;
+    if (!videoFile && !videoPath) return;
     setIsSavingProject(true);
     setProjectError(null);
     try {
-      const [videoAsset, audioAsset, backgroundAsset] = await Promise.all([
-        fileToProjectAsset(videoFile),
-        audioFileRef.current ? fileToProjectAsset(audioFileRef.current) : Promise.resolve(undefined),
-        chromaBackgroundFileRef.current ? fileToProjectAsset(chromaBackgroundFileRef.current) : Promise.resolve(undefined),
-      ]);
-      const savedMarks: SavedVfxMark[] = vfxMarks.map((mark): SavedVfxMark => {
-        const { telekinesis, ...markWithoutTelekinesis } = mark;
-        if (!telekinesis) return markWithoutTelekinesis;
-        const { sprite, ...savedTelekinesis } = telekinesis;
-        return { ...markWithoutTelekinesis, telekinesis: { ...savedTelekinesis, spriteDataUrl: sprite.toDataURL('image/png') } };
-      });
-      const pendingSource = pendingTelekinesis ? {
-        x: pendingTelekinesis.x,
-        y: pendingTelekinesis.y,
-        radius: pendingTelekinesis.radius,
-        time: pendingTelekinesis.time,
-        spriteDataUrl: pendingTelekinesis.sprite.toDataURL('image/png'),
-        ...(pendingTelekinesis.motionTemplate ? { motionTemplate: Array.from(pendingTelekinesis.motionTemplate) } : {}),
-      } : undefined;
-      const project: AutoFxProject = {
-        format: 'autofx-project',
-        version: 1,
-        video: { ...videoAsset, duration },
-        state: {
-          currentTime,
-          activeFilter,
-          activeOverlay,
-          shakeIntensity,
-          activeVfx,
-          activeWeapon,
-          activeBurstMode,
-          activeFiringAngle,
-          muzzleRelightingEnabled,
-          selectedMuzzlePresetId,
-          activeEyeVfxMode,
-          backgroundChanger,
-          qualityEnhancer,
-          ...(activeHollywoodPreset ? { activePresetId: activeHollywoodPreset.id } : {}),
-          projectAspectRatio,
-          motionTrackEnabled,
-          chromaEnabled,
-          chromaKeyColor,
-          chromaPreset,
-          chromaSimilarity,
-          chromaEdgeSmoothness,
-          chromaBackgroundName,
-          ...(backgroundAsset ? { chromaBackground: backgroundAsset } : {}),
-          chromaEyedropperActive,
-          exportResolution,
-          exportFrameRate,
-          exportQuality,
-          exportFileName,
-          vfxMarks: savedMarks,
-          segments,
-          selectedSegmentId,
-          selectedAudioClipId,
-          selectedVfxMarkId,
-          audioTrack: audioTrack ? { ...audioTrack } : null,
-          ...(audioAsset ? { audio: audioAsset } : {}),
-          motionTrackers: Array.from(motionTrackersRef.current, ([id, tracker]): AutoFxProject['state']['motionTrackers'][number] => {
-            const mark = marksRef.current.find((candidate) => candidate.id === id);
-            const position = mark?.vfx === 'objectRemoval'
-              ? mapRenderPointToVideo(tracker.x, tracker.y, renderTransformRef.current)
-              : { x: tracker.x, y: tracker.y };
-            return [id, { ...tracker, ...position, template: Array.from(tracker.template) }];
-          }),
-          trackedPositions: Array.from(trackedPositionsRef.current),
-          faceTrackers: Array.from(faceTrackersRef.current),
-          ...(pendingSource ? { pendingTelekinesis: pendingSource } : {}),
-        },
-      };
-      const projectBlob = new Blob([JSON.stringify(project)], { type: 'application/json' });
-      const projectUrl = URL.createObjectURL(projectBlob);
-      const download = document.createElement('a');
-      const baseName = videoName.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '_') || 'project';
-      download.href = projectUrl;
-      download.download = `${baseName}.afx`;
-      document.body.appendChild(download);
-      download.click();
-      download.remove();
-      window.setTimeout(() => URL.revokeObjectURL(projectUrl), 1000);
-      let thumbnail = '';
-      try {
-        const thumbnailSource = previewCanvasRef.current ?? canvasRef.current;
-        if (thumbnailSource) thumbnail = thumbnailSource.toDataURL('image/jpeg', 0.72);
-      } catch {
-        thumbnail = '';
-      }
-      const savedAt = Date.now();
-      const recentEntry: RecentProjectEntry = {
-        id: `${savedAt}-${Math.random().toString(36).slice(2, 9)}`,
-        name: baseName,
-        thumbnail,
-        project,
-        savedAt,
-      };
-      try {
-        await writeRecentProject(recentEntry);
-        setRecentProjects(await readRecentProjects());
-      } catch (error) {
-        setProjectError(error instanceof Error
-          ? `El archivo .afx se descargó, pero no se pudo indexar en Proyectos Recientes: ${error.message}`
-          : 'El archivo .afx se descargó, pero no se pudo indexar en Proyectos Recientes.');
+      await persistCurrentProject({ forceVideoBlob: true, isManual: true });
+
+      // In browser/web mode, also provide an optional downloadable .afx archive backup.
+      if (!isElectronProjectsAvailable() && videoFile && videoFile.size <= 120 * 1024 * 1024) {
+        try {
+          const [videoAsset, audioAsset, backgroundAsset] = await Promise.all([
+            fileToProjectAsset(videoFile),
+            audioFileRef.current ? fileToProjectAsset(audioFileRef.current) : Promise.resolve(undefined),
+            chromaBackgroundFileRef.current ? fileToProjectAsset(chromaBackgroundFileRef.current) : Promise.resolve(undefined),
+          ]);
+          const exportProject = buildCurrentProjectJson({ ...videoAsset, duration }, { audioAsset, backgroundAsset });
+          const projectBlob = new Blob([JSON.stringify(exportProject)], { type: 'application/json' });
+          const projectUrl = URL.createObjectURL(projectBlob);
+          const download = document.createElement('a');
+          const baseName = (currentProjectNameRef.current || videoName.replace(/\.[^.]+$/, '')).replace(/[\\/:*?"<>|]/g, '_') || 'project';
+          download.href = projectUrl;
+          download.download = `${baseName}.afx`;
+          document.body.appendChild(download);
+          download.click();
+          download.remove();
+          window.setTimeout(() => URL.revokeObjectURL(projectUrl), 1000);
+        } catch {
+          // Persistent IndexedDB copy already succeeded.
+        }
       }
     } catch (error) {
       setProjectError(error instanceof Error ? `No se pudo guardar el proyecto: ${error.message}` : 'No se pudo guardar el proyecto.');
@@ -4974,72 +5051,14 @@ export default function App() {
       setTitlePlacementArmed(false);
     }
   };
-  const autoSaveTimeBucket = Math.floor(currentTime / 5);
-  const autoSaveClock = isPlaying ? autoSaveTimeBucket : currentTime;
-
+  // Automatic persistent save every 10 seconds to Electron disk / IndexedDB.
   useEffect(() => {
-    if (!autoSaveEnabled || !hasVideo || isOpeningProject || isExporting) return;
-    const timer = window.setTimeout(() => {
-      const video = sourceFileRef.current;
-      if (!video) return;
-      const savedMarks: SavedVfxMark[] = vfxMarks.map((mark) => {
-        const { telekinesis, ...base } = mark;
-        return telekinesis
-          ? { ...base, telekinesis: { ...(({ sprite: _sprite, ...rest }) => rest)(telekinesis), spriteDataUrl: telekinesis.sprite.toDataURL('image/png') } }
-          : base;
-      });
-      const pendingSource = pendingTelekinesis ? {
-        x: pendingTelekinesis.x,
-        y: pendingTelekinesis.y,
-        radius: pendingTelekinesis.radius,
-        time: pendingTelekinesis.time,
-        spriteDataUrl: pendingTelekinesis.sprite.toDataURL('image/png'),
-        ...(pendingTelekinesis.motionTemplate ? { motionTemplate: Array.from(pendingTelekinesis.motionTemplate) } : {}),
-      } : undefined;
-      const project: AutoFxProject = {
-        format: 'autofx-project',
-        version: 1,
-        video: { name: video.name, type: video.type, lastModified: video.lastModified, dataUrl: '', duration },
-        state: {
-          currentTime, activeFilter, activeOverlay, shakeIntensity, activeVfx, activeWeapon, activeBurstMode, activeFiringAngle, muzzleRelightingEnabled,
-          ...(activeHollywoodPreset ? { activePresetId: activeHollywoodPreset.id } : {}),
-          projectAspectRatio, motionTrackEnabled, chromaEnabled, chromaKeyColor, chromaPreset,
-          chromaSimilarity, chromaEdgeSmoothness, chromaBackgroundName, chromaEyedropperActive,
-          exportResolution, exportFrameRate, exportQuality, exportFileName, vfxMarks: savedMarks,
-          segments, selectedSegmentId, selectedAudioClipId, selectedVfxMarkId, audioTrack: audioTrack ? { ...audioTrack } : null,
-          motionTrackers: Array.from(motionTrackersRef.current, ([id, tracker]) => {
-            const mark = marksRef.current.find((candidate) => candidate.id === id);
-            const position = mark?.vfx === 'objectRemoval'
-              ? mapRenderPointToVideo(tracker.x, tracker.y, renderTransformRef.current)
-              : { x: tracker.x, y: tracker.y };
-            return [id, { ...tracker, ...position, template: Array.from(tracker.template) }];
-          }),
-          trackedPositions: Array.from(trackedPositionsRef.current),
-          faceTrackers: Array.from(faceTrackersRef.current),
-          ...(pendingSource ? { pendingTelekinesis: pendingSource } : {}),
-        },
-      };
-      const snapshot: AutoSaveSnapshot = {
-        project,
-        video,
-        audio: audioFileRef.current,
-        chromaBackground: chromaBackgroundFileRef.current,
-        savedAt: Date.now(),
-      };
-      void writeAutoSave(snapshot).then(() => {
-        autoSaveSnapshotRef.current = snapshot;
-        setAutoSaveAvailable(true);
-        setAutoSaveTimestamp(snapshot.savedAt);
-      }).catch(() => {});
-    }, 1200);
-    return () => window.clearTimeout(timer);
-  }, [
-    activeBurstMode, activeFilter, activeFiringAngle, activeOverlay, activeVfx, activeWeapon, audioTrack, autoSaveEnabled, muzzleRelightingEnabled,
-    autoSaveClock, chromaBackgroundName, chromaEdgeSmoothness, chromaEnabled, chromaEyedropperActive,
-    chromaKeyColor, chromaPreset, chromaSimilarity, duration, exportFileName, exportFrameRate,
-    exportQuality, exportResolution, hasVideo, isExporting, isOpeningProject, motionTrackEnabled, pendingTelekinesis,
-    projectAspectRatio, segments, selectedAudioClipId, selectedSegmentId, selectedVfxMarkId, shakeIntensity, vfxMarks,
-  ]);
+    if (!autoSaveEnabled || !hasVideo || isOpeningProject || isExporting || missingVideoState) return;
+    const intervalId = window.setInterval(() => {
+      void persistProjectRef.current?.({ forceVideoBlob: false, isManual: false });
+    }, 10_000);
+    return () => window.clearInterval(intervalId);
+  }, [autoSaveEnabled, hasVideo, isExporting, isOpeningProject, missingVideoState]);
 
   const restoreAutoSave = () => {
     const snapshot = autoSaveSnapshotRef.current;
@@ -5056,32 +5075,178 @@ export default function App() {
     handleFile(snapshot.video, pendingProjectRestoreRef.current);
   };
 
-  const restoreRecentProject = async (summary: RecentProjectSummary) => {
+  const handleDeleteRecentProject = async (summary: PersistentProjectSummary) => {
+    try {
+      await deleteProjectPersistent(summary.id);
+      if (currentProjectIdRef.current === summary.id) {
+        currentProjectIdRef.current = '';
+        currentProjectNameRef.current = '';
+      }
+      if (missingVideoState?.projectId === summary.id) {
+        setMissingVideoState(null);
+      }
+      await refreshRecentProjects();
+    } catch (error) {
+      setProjectError(error instanceof Error ? `No se pudo eliminar el proyecto: ${error.message}` : 'No se pudo eliminar el proyecto.');
+    }
+  };
+
+  const restoreRecentProject = async (summary: PersistentProjectSummary) => {
     setProjectError(null);
     setIsOpeningProject(true);
     setIsAspectRatioModalOpen(false);
     try {
-      const entry = await readRecentProject(summary.id);
-      if (!entry) throw new Error('El proyecto reciente ya no está disponible.');
-      const [video, audio, chromaBackground] = await Promise.all([
-        projectAssetToFile(entry.project.video),
-        entry.project.state.audio ? projectAssetToFile(entry.project.state.audio) : Promise.resolve(null),
-        entry.project.state.chromaBackground ? projectAssetToFile(entry.project.state.chromaBackground) : Promise.resolve(null),
-      ]);
+      const record = await loadProjectPersistent<AutoFxProject>(summary.id);
+      if (!record || !record.project) throw new Error('El proyecto guardado ya no está disponible.');
+
+      currentProjectIdRef.current = record.id;
+      currentProjectNameRef.current = record.name;
+
+      const audio = record.audioBlob
+        ? new File([record.audioBlob], record.audioName || 'audio.mp3', { type: record.audioType || record.audioBlob.type || 'audio/mpeg' })
+        : (record.project.state.audio?.dataUrl?.startsWith('data:') ? await projectAssetToFile(record.project.state.audio) : null);
+      const chromaBackground = record.chromaBackgroundBlob
+        ? new File([record.chromaBackgroundBlob], record.chromaBackgroundName || 'background.png', { type: record.chromaBackgroundType || record.chromaBackgroundBlob.type || 'image/png' })
+        : (record.project.state.chromaBackground?.dataUrl?.startsWith('data:') ? await projectAssetToFile(record.project.state.chromaBackground) : null);
+
       removeAudioTrack();
       handleChromaBackgroundClear();
-      const pending: PendingProjectRestore = {
-        project: entry.project,
-        video,
-        audio,
-        chromaBackground,
-      };
-      pendingProjectRestoreRef.current = pending;
-      handleFile(video, pending);
+
+      // 1) Electron disk video path exists and is readable via autofx-media://
+      if (record.mediaUrl && record.videoPath) {
+        const pending: PendingProjectRestore = {
+          project: record.project,
+          video: null,
+          audio,
+          chromaBackground,
+        };
+        pendingProjectRestoreRef.current = pending;
+        handleMediaUrl(record.mediaUrl, record.videoPath, record.videoName || record.project.video.name, pending, { preserveProjectId: true });
+        return;
+      }
+
+      // 2) Web / IndexedDB raw video Blob exists
+      if (record.videoBlob) {
+        const videoFile = new File(
+          [record.videoBlob],
+          record.videoName || record.project.video.name || 'video.mp4',
+          { type: record.videoType || record.videoBlob.type || 'video/mp4', lastModified: record.videoLastModified || Date.now() },
+        );
+        const pending: PendingProjectRestore = {
+          project: record.project,
+          video: videoFile,
+          audio,
+          chromaBackground,
+        };
+        pendingProjectRestoreRef.current = pending;
+        handleFile(videoFile, pending, { videoPath: record.videoPath, preserveProjectId: true });
+        return;
+      }
+
+      // 3) Legacy embedded base64 dataUrl fallback
+      if (record.project.video?.dataUrl?.startsWith('data:')) {
+        const videoFile = await projectAssetToFile(record.project.video);
+        const pending: PendingProjectRestore = {
+          project: record.project,
+          video: videoFile,
+          audio,
+          chromaBackground,
+        };
+        pendingProjectRestoreRef.current = pending;
+        handleFile(videoFile, pending, { videoPath: record.videoPath, preserveProjectId: true });
+        return;
+      }
+
+      // 4) Video file was moved or deleted on disk — preserve all project VFX/timeline/tracking data and offer relink!
+      setMissingVideoState({
+        projectId: record.id,
+        projectName: record.name,
+        previousVideoName: record.videoName || record.project.video.name || 'video.mp4',
+        project: record.project,
+      });
+      setIsOpeningProject(false);
     } catch (error) {
       setIsOpeningProject(false);
       setProjectError(error instanceof Error ? `No se pudo abrir el proyecto reciente: ${error.message}` : 'No se pudo abrir el proyecto reciente.');
     }
+  };
+
+  const applyRelinkedVideo = async (
+    targetProjectId: string,
+    payload: { mediaUrl?: string; videoPath: string; file?: File; name: string },
+  ) => {
+    setIsOpeningProject(true);
+    setProjectError(null);
+    try {
+      const updated = await relinkProjectVideoPersistent(targetProjectId, {
+        videoPath: payload.videoPath,
+        videoName: payload.name,
+        videoBlob: payload.file ?? null,
+        videoType: payload.file?.type || 'video/mp4',
+        videoLastModified: payload.file?.lastModified || Date.now(),
+      });
+      const record = updated ?? (await loadProjectPersistent<AutoFxProject>(targetProjectId));
+      if (!record || !record.project) throw new Error('No se encontró el proyecto para revincular.');
+
+      const project = record.project as AutoFxProject;
+      currentProjectIdRef.current = record.id;
+      currentProjectNameRef.current = record.name;
+
+      const audio = record.audioBlob
+        ? new File([record.audioBlob], record.audioName || 'audio.mp3', { type: record.audioType || record.audioBlob.type || 'audio/mpeg' })
+        : null;
+      const chromaBackground = record.chromaBackgroundBlob
+        ? new File([record.chromaBackgroundBlob], record.chromaBackgroundName || 'background.png', { type: record.chromaBackgroundType || record.chromaBackgroundBlob.type || 'image/png' })
+        : null;
+
+      setMissingVideoState(null);
+      await refreshRecentProjects();
+
+      const pending: PendingProjectRestore = {
+        project: {
+          ...project,
+          video: { ...project.video, name: payload.name },
+        },
+        video: payload.file ?? null,
+        audio,
+        chromaBackground,
+      };
+      pendingProjectRestoreRef.current = pending;
+
+      if (payload.mediaUrl && payload.videoPath) {
+        handleMediaUrl(payload.mediaUrl, payload.videoPath, payload.name, pending, { preserveProjectId: true });
+      } else if (payload.file) {
+        handleFile(payload.file, pending, { videoPath: payload.videoPath, preserveProjectId: true });
+      }
+      setAutoEditToast(language === 'es' ? 'Video relocalizado y proyecto restaurado con todos tus efectos.' : 'Video relinked and project restored with all effects.');
+      if (autoEditToastTimerRef.current !== null) window.clearTimeout(autoEditToastTimerRef.current);
+      autoEditToastTimerRef.current = window.setTimeout(() => setAutoEditToast(''), 3500);
+    } catch (error) {
+      setIsOpeningProject(false);
+      setProjectError(error instanceof Error ? `No se pudo relocalizar el video: ${error.message}` : 'No se pudo relocalizar el video.');
+    }
+  };
+
+  const handleRelinkVideoClick = async (targetProjectId?: string) => {
+    const id = targetProjectId || missingVideoState?.projectId || currentProjectIdRef.current;
+    if (!id) return;
+    relinkTargetIdRef.current = id;
+    if (isElectronProjectsAvailable()) {
+      try {
+        const picked = await pickVideoElectron();
+        if (picked && !picked.canceled && picked.filePath && picked.mediaUrl) {
+          await applyRelinkedVideo(id, {
+            mediaUrl: picked.mediaUrl,
+            videoPath: picked.filePath,
+            name: picked.name,
+          });
+        }
+        return;
+      } catch {
+        // Fallback to standard file input below.
+      }
+    }
+    relinkFileInputRef.current?.click();
   };
 
   const estimatedExportBytes = ((EXPORT_QUALITY_BITRATES[exportQuality] + 256_000) * editDuration) / 8;
@@ -5095,7 +5260,7 @@ export default function App() {
   return (
     <div className="flex h-full flex-col bg-night-950 font-body">
       <Header
-        onUploadClick={() => fileInputRef.current?.click()}
+        onUploadClick={() => void handleVideoUploadClick()}
         onFormatClick={() => setIsAspectRatioModalOpen(true)}
         onSettingsClick={() => setIsSettingsOpen(true)}
         language={language}
@@ -5146,10 +5311,53 @@ export default function App() {
           event.target.value = '';
         }}
       />
+      <input
+        ref={relinkFileInputRef}
+        type="file"
+        accept="video/mp4,video/webm,video/quicktime,video/*"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          const targetId = relinkTargetIdRef.current;
+          if (file && targetId) {
+            void applyRelinkedVideo(targetId, {
+              videoPath: getElectronVideoPath(file),
+              file,
+              name: file.name,
+            });
+          }
+          event.target.value = '';
+        }}
+      />
       {projectError && (
         <p role="alert" className="border-b border-red-500/30 bg-red-950/50 px-4 py-2 text-center text-xs text-red-300">
           {projectError}
         </p>
+      )}
+      {missingVideoState && (
+        <div role="alert" className="flex flex-wrap items-center justify-center gap-3 border-b border-amber-500/40 bg-amber-950/60 px-4 py-2.5 text-xs text-amber-100">
+          <AlertTriangle className="h-4 w-4 flex-shrink-0 text-amber-300" />
+          <span>
+            {language === 'es'
+              ? `El video “${missingVideoState.previousVideoName}” del proyecto “${missingVideoState.projectName}” fue movido o eliminado. Tus efectos, cortes y tracking siguen intactos.`
+              : `Video “${missingVideoState.previousVideoName}” for project “${missingVideoState.projectName}” was moved or deleted. Your VFX, cuts and tracking are intact.`}
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleRelinkVideoClick(missingVideoState.projectId)}
+            className="rounded-md border border-amber-400/60 bg-amber-500/20 px-3 py-1 font-semibold text-amber-50 transition hover:bg-amber-500/35"
+          >
+            {language === 'es' ? 'Relocalizar video' : 'Relink video'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMissingVideoState(null)}
+            aria-label={language === 'es' ? 'Cerrar aviso' : 'Dismiss'}
+            className="rounded p-1 text-amber-300/70 hover:bg-white/10 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       )}
       {autoSaveAvailable && (
         <div className="flex items-center justify-center gap-3 border-b border-neon-cyan/20 bg-neon-cyan/5 px-4 py-2 text-xs text-cyan-100">
@@ -5527,7 +5735,20 @@ export default function App() {
                 <button type="button" onClick={toggleFullscreen} title={language === 'es' ? 'Salir de pantalla completa (Esc)' : 'Exit fullscreen (Esc)'} className="rounded-lg px-3 py-2 text-xs font-medium text-white/80 transition hover:bg-white/15 hover:text-white">{language === 'es' ? 'Salir' : 'Exit'}</button>
               </div>}
             </div>
-            {!hasVideo && <UploadZone onUploadClick={() => fileInputRef.current?.click()} fileName={null} />}
+            {!hasVideo && (
+              <UploadZone
+                onUploadClick={() => void handleVideoUploadClick()}
+                fileName={null}
+                recentProjects={recentProjects}
+                recentProjectsLoading={recentProjectsLoading}
+                onOpenRecentProject={(entry) => void restoreRecentProject(entry)}
+                onDeleteRecentProject={(entry) => void handleDeleteRecentProject(entry)}
+                onRelinkRecentProject={(entry) => void handleRelinkVideoClick(entry.id)}
+                isOpeningProject={isOpeningProject}
+                language={language}
+                isElectron={isElectronMode}
+              />
+            )}
             {isExporting && (
               <div className="absolute left-1/2 top-4 -translate-x-1/2 rounded-full border border-neon-pink/50 bg-night-900/90 px-4 py-1.5 text-xs font-medium text-neon-pink">
                 <span className="animate-pulse-rec mr-2 inline-block h-2 w-2 rounded-full bg-neon-pink align-middle" />
@@ -5641,7 +5862,7 @@ export default function App() {
               <label className="block"><span className="mb-1.5 block text-xs font-semibold uppercase tracking-widest text-gray-400">{language === 'es' ? 'Idioma de interfaz' : 'UI language'}</span><select value={language} onChange={(event) => setLanguage(event.target.value as 'es' | 'en')} className="w-full rounded-md border border-night-600 bg-night-800 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan"><option value="es">Español</option><option value="en">English</option></select></label>
               <label className="block"><span className="mb-1.5 block text-xs font-semibold uppercase tracking-widest text-gray-400">{language === 'es' ? 'Calidad de reproducción de vista previa' : 'Preview playback quality'}</span><select value={previewPlaybackQuality} onChange={(event) => setPreviewPlaybackQuality(event.target.value as 'full' | 'half')} className="w-full rounded-md border border-night-600 bg-night-800 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan"><option value="full">{language === 'es' ? 'Completa' : 'Full'}</option><option value="half">{language === 'es' ? 'Media (más fluida)' : 'Half (smoother)'}</option></select><span className="mt-1 block text-[11px] text-gray-500">{language === 'es' ? 'La vista previa se muestra a media resolución; la exportación conserva la resolución elegida.' : 'The preview is displayed at half resolution; exports keep their selected resolution.'}</span></label>
               <label className="block"><span className="mb-1.5 block text-xs font-semibold uppercase tracking-widest text-gray-400">{language === 'es' ? 'Resolución de exportación predeterminada' : 'Default export resolution'}</span><select value={exportResolution} onChange={(event) => setExportResolution(event.target.value as ExportResolution)} className="w-full rounded-md border border-night-600 bg-night-800 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan"><option value="720p">720p</option><option value="1080p">1080p Full HD</option><option value="4k">4K Ultra HD · 3840 × 2160</option></select></label>
-              <label className="flex cursor-pointer items-center justify-between rounded-lg border border-night-700 bg-night-850 px-4 py-3"><span><span className="block text-sm font-medium text-white">{language === 'es' ? 'Guardado automático' : 'Auto-save'}</span><span className="mt-0.5 block text-[11px] text-gray-500">{language === 'es' ? 'Guarda el proyecto localmente y permite recuperarlo al volver.' : 'Saves the project locally and offers recovery when you return.'}</span></span><input type="checkbox" checked={autoSaveEnabled} onChange={(event) => setAutoSaveEnabled(event.target.checked)} className="h-4 w-4 accent-cyan-400"/></label>
+              <label className="flex cursor-pointer items-center justify-between rounded-lg border border-night-700 bg-night-850 px-4 py-3"><span><span className="block text-sm font-medium text-white">{language === 'es' ? 'Guardado automático (cada 10 s)' : 'Auto-save (every 10 s)'}</span><span className="mt-0.5 block text-[11px] text-gray-500">{isElectronMode ? (language === 'es' ? 'Guarda automáticamente en Documentos/AutoFX Projects/ e IndexedDB.' : 'Saves automatically to Documents/AutoFX Projects/ and IndexedDB.') : (language === 'es' ? 'Guarda automáticamente el proyecto y el video en IndexedDB.' : 'Saves project and video automatically in IndexedDB.')}</span></span><input type="checkbox" checked={autoSaveEnabled} onChange={(event) => setAutoSaveEnabled(event.target.checked)} className="h-4 w-4 accent-cyan-400"/></label>
               <div className="flex justify-end border-t border-night-700 pt-4"><button type="button" onClick={() => setIsSettingsOpen(false)} className="rounded-lg bg-gradient-to-r from-neon-purple to-neon-blue px-4 py-2 text-sm font-semibold text-white">{language === 'es' ? 'Listo' : 'Done'}</button></div>
             </div>
           </section>
@@ -5685,21 +5906,52 @@ export default function App() {
               ) : recentProjects.length > 0 ? (
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                   {recentProjects.map((entry) => (
-                    <button
+                    <div
                       key={entry.id}
-                      type="button"
-                      onClick={() => restoreRecentProject(entry)}
-                      disabled={isOpeningProject}
-                      className="group flex min-w-0 items-center gap-3 rounded-lg border border-night-700 bg-night-850 p-2 text-left transition hover:border-neon-cyan/60 hover:bg-night-800 disabled:cursor-wait disabled:opacity-60"
+                      className="group flex min-w-0 flex-col gap-2 rounded-lg border border-night-700 bg-night-850 p-2 text-left transition hover:border-neon-cyan/60 hover:bg-night-800"
                     >
-                      <span className="flex h-14 w-24 flex-shrink-0 items-center justify-center overflow-hidden rounded-md bg-night-950">
-                        {entry.thumbnail ? <img src={entry.thumbnail} alt="" loading="lazy" className="h-full w-full object-cover" /> : <ImageIcon className="h-5 w-5 text-gray-600" />}
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-xs font-semibold text-gray-100 group-hover:text-cyan-100">{entry.name}</span>
-                        <span className="mt-1 block text-[10px] text-gray-500">{new Date(entry.savedAt).toLocaleDateString(language === 'es' ? 'es' : 'en')} · {new Date(entry.savedAt).toLocaleTimeString(language === 'es' ? 'es' : 'en', { hour: '2-digit', minute: '2-digit' })}</span>
-                      </span>
-                    </button>
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span className="relative flex h-12 w-20 flex-shrink-0 items-center justify-center overflow-hidden rounded-md bg-night-950">
+                          {entry.thumbnail ? <img src={entry.thumbnail} alt="" loading="lazy" className="h-full w-full object-cover" /> : <ImageIcon className="h-5 w-5 text-gray-600" />}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-xs font-semibold text-gray-100">{entry.name}</span>
+                          <span className="mt-0.5 block text-[10px] text-gray-500">{new Date(entry.savedAt).toLocaleDateString(language === 'es' ? 'es' : 'en')} · {new Date(entry.savedAt).toLocaleTimeString(language === 'es' ? 'es' : 'en', { hour: '2-digit', minute: '2-digit' })}</span>
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {entry.videoMissing ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleRelinkVideoClick(entry.id)}
+                            disabled={isOpeningProject}
+                            className="flex flex-1 items-center justify-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-100 transition hover:bg-amber-500/25"
+                          >
+                            <AlertTriangle className="h-3 w-3" />
+                            {language === 'es' ? 'Relocalizar video' : 'Relink video'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void restoreRecentProject(entry)}
+                            disabled={isOpeningProject}
+                            className="flex flex-1 items-center justify-center gap-1 rounded bg-neon-purple/70 px-2 py-1 text-[10px] font-semibold text-white transition hover:bg-neon-purple"
+                          >
+                            <Play className="h-3 w-3" />
+                            {language === 'es' ? 'Continuar Editando' : 'Continue Editing'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteRecentProject(entry)}
+                          disabled={isOpeningProject}
+                          aria-label={language === 'es' ? `Eliminar ${entry.name}` : `Delete ${entry.name}`}
+                          className="rounded border border-night-600 p-1 text-gray-500 transition hover:border-red-500/50 hover:bg-red-950/40 hover:text-red-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
                   ))}
                 </div>
               ) : (

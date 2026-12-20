@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('autoFxUpdater', {
   onUpdateReady(callback) {
@@ -28,5 +28,33 @@ contextBridge.exposeInMainWorld('autoFxWindow', {
   },
   close() {
     return ipcRenderer.invoke('autofx:window-close');
+  },
+});
+
+contextBridge.exposeInMainWorld('autoFxProjects', {
+  saveProject(payload) {
+    return ipcRenderer.invoke('save-project', payload);
+  },
+  listProjects() {
+    return ipcRenderer.invoke('list-projects');
+  },
+  loadProject(id) {
+    return ipcRenderer.invoke('load-project', id);
+  },
+  deleteProject(id) {
+    return ipcRenderer.invoke('delete-project', id);
+  },
+  openVideoDialog() {
+    return ipcRenderer.invoke('open-video-dialog');
+  },
+  getPathForFile(file) {
+    try {
+      return webUtils && typeof webUtils.getPathForFile === 'function' ? webUtils.getPathForFile(file) : '';
+    } catch {
+      return '';
+    }
+  },
+  buildMediaUrl(filePath) {
+    return filePath ? `autofx-media://local/?path=${encodeURIComponent(filePath)}` : '';
   },
 });
