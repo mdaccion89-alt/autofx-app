@@ -900,12 +900,7 @@ export function initMochaOpenCvSession(
         };
       }
       gray.delete();
-      return {
-        session: null,
-        pointCount: pts.length,
-        engine: 'opencv',
-        error: `Solo se encontraron ${pts.length} puntos con textura dentro del cuadro. Dibuja el cuadro sobre una zona con más contraste (costuras, pliegues o bordes).`,
-      };
+      // Fall through to the pure-JS corner detector for low-contrast fabrics/walls
     } catch {
       gray.delete();
       // Fall through cleanly to JS fallback if OpenCV WASM throws unexpectedly

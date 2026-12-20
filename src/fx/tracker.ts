@@ -574,7 +574,7 @@ export async function generateSmartMotionTrack(options: SmartMotionTrackingOptio
     const image = await seekAndCaptureVideoFrame(video, sampleTime, captureFrame, signal);
     assertNotAborted(signal);
 
-    detectorTimestamp = Math.max(performance.now(), detectorTimestamp + 1);
+    detectorTimestamp = Math.max(Math.floor(performance.now()), detectorTimestamp + 1);
     let poseLandmarks: TrackerPoint[] = [];
     let faceLandmarks: TrackerPoint[] = [];
     if (poseLandmarker) {
@@ -593,7 +593,8 @@ export async function generateSmartMotionTrack(options: SmartMotionTrackingOptio
     }
     if (faceLandmarker) {
       try {
-        const faceResult = faceLandmarker.detectForVideo(video, detectorTimestamp + 0.25);
+        detectorTimestamp = Math.max(Math.floor(performance.now()), detectorTimestamp + 1);
+        const faceResult = faceLandmarker.detectForVideo(video, detectorTimestamp);
         faceLandmarks = mapFaceLandmarks(faceResult.faceLandmarks[0], mapLandmark);
       } catch (error) {
         throw new AutoVfxPipelineError(
