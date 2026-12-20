@@ -78,6 +78,12 @@ import {
   type CinemaCompositorState,
 } from './fx/cinemaCompositor';
 import {
+  DEFAULT_CINEMA_PACKS,
+  normalizeCinemaPacks,
+  type CinemaPackId,
+  type CinemaPacksState,
+} from './fx/cinemaPacks';
+import {
   captureVideoThumbnail,
   createProjectId,
   deleteProjectPersistent,
@@ -101,6 +107,7 @@ import {
   setMediaElementAudioVolume,
   applyStudioAudioSettings,
   DEFAULT_STUDIO_AUDIO_SETTINGS,
+  normalizeStudioAudioSettings,
   STUDIO_AUDIO_PRESETS,
   type StudioAudioEngineId,
   type StudioAudioPresetId,
@@ -470,6 +477,8 @@ interface AutoFxProject {
     activeEyeVfxMode?: EyeVfxMode;
     backgroundChanger?: BackgroundChangerSettings;
     qualityEnhancer?: QualityEnhancerSettings;
+    cinemaPacks?: CinemaPacksState;
+    studioAudioSettings?: StudioAudioSettings;
     projectAspectRatio?: ProjectAspectRatio;
     motionTrackEnabled: boolean;
     chromaEnabled: boolean;
@@ -858,6 +867,8 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewStageRef = useRef<HTMLDivElement | null>(null);
+  const canvasAspectRef = useRef<{ w: number; h: number }>({ w: 1280, h: 720 });
+  const [previewDisplaySize, setPreviewDisplaySize] = useState<{ width: number; height: number } | null>(null);
   const renderTransformRef = useRef(new DOMMatrix());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaBinInputRef = useRef<HTMLInputElement | null>(null);
@@ -1018,6 +1029,7 @@ export default function App() {
   const [activeEyeVfxMode, setActiveEyeVfxMode] = useState<EyeVfxMode>('fire');
   const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
   const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
+  const [cinemaPacks, setCinemaPacks] = useState<CinemaPacksState>(() => normalizeCinemaPacks(DEFAULT_CINEMA_PACKS));
   const [motionTrackEnabled, setMotionTrackEnabled] = useState(false);
   const [chromaEnabled, setChromaEnabled] = useState(false);
   const [chromaKeyColor, setChromaKeyColor] = useState('#00ff00');
@@ -1038,19 +1050,9 @@ export default function App() {
   const [studioAudioSettings, setStudioAudioSettingsState] = useState<StudioAudioSettings>(() => {
     try {
       const saved = JSON.parse(window.localStorage.getItem('autofx-studio-audio') || 'null') as Partial<StudioAudioSettings> | null;
-      if (!saved) return { ...DEFAULT_STUDIO_AUDIO_SETTINGS };
-      const preset: StudioAudioPresetId = saved.preset === 'cinema' || saved.preset === 'dialogue' || saved.preset === 'clean' || saved.preset === 'custom'
-        ? saved.preset
-        : 'custom';
-      return {
-        preset,
-        denoise: typeof saved.denoise === 'boolean' ? saved.denoise : DEFAULT_STUDIO_AUDIO_SETTINGS.denoise,
-        voiceEq: typeof saved.voiceEq === 'boolean' ? saved.voiceEq : DEFAULT_STUDIO_AUDIO_SETTINGS.voiceEq,
-        deEsserCompressor: typeof saved.deEsserCompressor === 'boolean' ? saved.deEsserCompressor : DEFAULT_STUDIO_AUDIO_SETTINGS.deEsserCompressor,
-        masteringLimiter: typeof saved.masteringLimiter === 'boolean' ? saved.masteringLimiter : DEFAULT_STUDIO_AUDIO_SETTINGS.masteringLimiter,
-      };
+      return normalizeStudioAudioSettings(saved);
     } catch {
-      return { ...DEFAULT_STUDIO_AUDIO_SETTINGS };
+      return normalizeStudioAudioSettings(DEFAULT_STUDIO_AUDIO_SETTINGS);
     }
   });
   const [audioTrack, setAudioTrack] = useState<TimelineAudioTrack | null>(null);
@@ -1117,6 +1119,37 @@ export default function App() {
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, []);
+
+  const recomputePreviewDisplaySize = useCallback((sourceW?: number, sourceH?: number) => {
+    const stage = previewStageRef.current;
+    if (!stage) return;
+    const w = sourceW ?? canvasAspectRef.current.w;
+    const h = sourceH ?? canvasAspectRef.current.h;
+    if (w <= 0 || h <= 0) return;
+    const padX = isFullscreen ? 48 : 8;
+    const padY = isFullscreen ? 48 : 8;
+    const availW = Math.max(120, stage.clientWidth - padX);
+    const availH = Math.max(90, stage.clientHeight - padY);
+    const ratio = w / h;
+    let displayW = availW;
+    let displayH = displayW / ratio;
+    if (displayH > availH) {
+      displayH = availH;
+      displayW = displayH * ratio;
+    }
+    const nextW = Math.floor(displayW);
+    const nextH = Math.floor(displayH);
+    setPreviewDisplaySize((prev) => (prev && prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
+  }, [isFullscreen]);
+
+  useEffect(() => {
+    const stage = previewStageRef.current;
+    if (!stage) return;
+    recomputePreviewDisplaySize();
+    const observer = new ResizeObserver(() => recomputePreviewDisplaySize());
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, [isMediaBinCollapsed, isFullscreen, hasVideo, recomputePreviewDisplaySize]);
 
   useEffect(() => {
     window.localStorage.setItem('autofx-language', language);
@@ -1242,6 +1275,8 @@ export default function App() {
   backgroundChangerRef.current = backgroundChanger;
   const qualityEnhancerRef = useRef<QualityEnhancerSettings>(qualityEnhancer);
   qualityEnhancerRef.current = qualityEnhancer;
+  const cinemaPacksRef = useRef<CinemaPacksState>(cinemaPacks);
+  cinemaPacksRef.current = cinemaPacks;
   const poseLandmarksRef = useRef<ArmPosePoint[][]>([]);
   const lastPoseInferenceTimeRef = useRef(Number.NaN);
   const poseInferenceFrameRef = useRef(0);
@@ -1955,7 +1990,7 @@ export default function App() {
         trackingFrame = { image, time };
         latestTrackingFrameRef.current = trackingFrame;
 
-        if (activeSurfaceMarks.length > 0) {
+        if (activeSurfaceMarks.length > 0 && cinemaPacksRef.current.mochaPowerMesh.enabled) {
           const pyramid = createSurfaceLumaPyramid(image);
           for (const mark of activeSurfaceMarks) {
             let anchor = mark.surfaceTrack ?? opticalSurfaceAnchorsRef.current.get(mark.id);
@@ -2203,6 +2238,7 @@ export default function App() {
         backgroundChanger: backgroundChangerRef.current,
         backgroundMedia: chromaBackgroundMediaRef.current,
         qualityEnhancer: qualityEnhancerRef.current,
+        cinemaPacks: cinemaPacksRef.current,
         invalidate: () => { renderDirtyRef.current = true; },
       });
       const exportState = exportStateRef.current;
@@ -2215,6 +2251,10 @@ export default function App() {
         if (preview.width !== previewWidth || preview.height !== previewHeight) {
           preview.width = previewWidth;
           preview.height = previewHeight;
+        }
+        if (canvasAspectRef.current.w !== w || canvasAspectRef.current.h !== h) {
+          canvasAspectRef.current = { w, h };
+          recomputePreviewDisplaySize(w, h);
         }
         const previewContext = preview.getContext('2d');
         if (previewContext) {
@@ -2840,9 +2880,28 @@ export default function App() {
     setStudioAudioSettingsState((current) => ({ ...current, [engine]: enabled, preset: 'custom' }));
   };
 
+  const changeStudioAudioStrength = (engine: StudioAudioEngineId, strength: number) => {
+    const safeStrength = Math.max(0, Math.min(1, strength));
+    setStudioAudioSettingsState((current) => ({
+      ...current,
+      [engine]: true,
+      strengths: { ...current.strengths, [engine]: safeStrength },
+      preset: 'custom',
+    }));
+  };
+
+  const enableAllStudioAudioPacks = () => {
+    setStudioAudioSettingsState(normalizeStudioAudioSettings(DEFAULT_STUDIO_AUDIO_SETTINGS));
+  };
+
   const changeStudioAudioPreset = (preset: StudioAudioPresetId) => {
     if (preset === 'custom') return;
-    setStudioAudioSettingsState({ preset, ...STUDIO_AUDIO_PRESETS[preset] });
+    const presetConfig = STUDIO_AUDIO_PRESETS[preset];
+    setStudioAudioSettingsState({
+      preset,
+      ...presetConfig,
+      strengths: { ...presetConfig.strengths },
+    });
   };
 
   const changeAudioOffset = (startOffset: number) => {
@@ -3294,7 +3353,7 @@ export default function App() {
       const normalizedX = Math.max(0, Math.min(canvas.width, cx));
       const normalizedY = Math.max(0, Math.min(canvas.height, cy));
       const initialScale = pngOverlay ? Math.min(1, 280 / Math.max(pngOverlay.width, pngOverlay.height)) : 1;
-      const shouldSurfaceTrack = isOpticalSurfaceTrackableVfx(activeVfx);
+      const shouldSurfaceTrack = cinemaPacksRef.current.mochaPowerMesh.enabled && isOpticalSurfaceTrackableVfx(activeVfx);
       const shouldMotionTrack = (!shouldSurfaceTrack && automaticEffectIntegration && isMotionTrackableVfx(activeVfx))
         || (activeVfx === 'objectRemoval' && motionTrackEnabled && isMotionTrackableVfx(activeVfx));
       let trackingFrame = (chromaEnabledRef.current || chromaEyedropperActiveRef.current)
@@ -4497,6 +4556,10 @@ export default function App() {
       setActiveEyeVfxMode(state.activeEyeVfxMode ?? 'fire');
       setBackgroundChanger(state.backgroundChanger ? { ...DEFAULT_BACKGROUND_CHANGER, ...state.backgroundChanger } : DEFAULT_BACKGROUND_CHANGER);
       setQualityEnhancer(state.qualityEnhancer ? { ...DEFAULT_QUALITY_ENHANCER, ...state.qualityEnhancer } : DEFAULT_QUALITY_ENHANCER);
+      setCinemaPacks(normalizeCinemaPacks(state.cinemaPacks));
+      if (state.studioAudioSettings) {
+        setStudioAudioSettingsState(normalizeStudioAudioSettings(state.studioAudioSettings));
+      }
       setActiveHollywoodPreset(getHollywoodVfxPreset(state.activePresetId) ?? null);
       setProjectAspectRatio(state.projectAspectRatio ?? '16:9');
       setHasSelectedProjectFormat(true);
@@ -4607,6 +4670,8 @@ export default function App() {
         activeEyeVfxMode,
         backgroundChanger,
         qualityEnhancer,
+        cinemaPacks,
+        studioAudioSettings,
         ...(activeHollywoodPreset ? { activePresetId: activeHollywoodPreset.id } : {}),
         projectAspectRatio,
         motionTrackEnabled,
@@ -4644,10 +4709,10 @@ export default function App() {
   }, [
     activeBurstMode, activeEyeVfxMode, activeFilter, activeFiringAngle, activeHollywoodPreset, activeOverlay,
     activeVfx, activeWeapon, audioTrack, backgroundChanger, chromaBackgroundName, chromaEdgeSmoothness,
-    chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaPreset, chromaSimilarity, currentTime,
+    chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaPreset, chromaSimilarity, cinemaPacks, currentTime,
     exportFileName, exportFrameRate, exportQuality, exportResolution, motionTrackEnabled, muzzleRelightingEnabled,
     pendingTelekinesis, projectAspectRatio, qualityEnhancer, segments, selectedAudioClipId,
-    selectedMuzzlePresetId, selectedSegmentId, selectedVfxMarkId, shakeIntensity, vfxMarks,
+    selectedMuzzlePresetId, selectedSegmentId, selectedVfxMarkId, shakeIntensity, studioAudioSettings, vfxMarks,
   ]);
 
   const persistCurrentProject = useCallback(async (options?: { forceVideoBlob?: boolean; isManual?: boolean }) => {
@@ -5387,7 +5452,7 @@ export default function App() {
 
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <section className={`flex w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 transition-all md:h-full md:border-b-0 md:border-r ${isMediaBinCollapsed ? 'h-10 md:w-12' : 'h-56 md:w-[28rem] xl:w-[32rem]'}`} aria-label="Pestañas de espacio de trabajo">
+        <section className={`flex w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 transition-all md:h-full md:border-b-0 md:border-r ${isMediaBinCollapsed ? 'h-10 md:w-11' : 'h-56 md:w-[20.5rem] lg:w-[22.5rem] xl:w-[24.5rem]'}`} aria-label="Pestañas de espacio de trabajo">
           {isMediaBinCollapsed ? (
             <button type="button" onClick={() => setIsMediaBinCollapsed(false)} aria-expanded={false} aria-label="Expandir panel del espacio de trabajo" title="Expandir panel" className="flex h-full w-full items-center justify-center text-gray-400 transition hover:bg-night-800 hover:text-white">
               <ChevronRight className="h-4 w-4" />
@@ -5538,6 +5603,18 @@ export default function App() {
             setQualityEnhancer((prev) => ({ ...prev, ...patch }));
             renderDirtyRef.current = true;
           }}
+          cinemaPacks={cinemaPacks}
+          onCinemaPackChange={(id: CinemaPackId, patch) => {
+            setCinemaPacks((prev) => ({
+              ...prev,
+              [id]: { ...prev[id], ...patch },
+            }));
+            renderDirtyRef.current = true;
+          }}
+          onEnableAllCinemaPacks={() => {
+            setCinemaPacks(normalizeCinemaPacks(DEFAULT_CINEMA_PACKS));
+            renderDirtyRef.current = true;
+          }}
           motionTrackEnabled={motionTrackEnabled}
           automaticEffectIntegration={automaticEffectIntegration}
           muzzleRelightingEnabled={muzzleRelightingEnabled}
@@ -5599,6 +5676,8 @@ export default function App() {
           onChromaBackgroundSelect={handleChromaBackgroundSelect}
           onChromaBackgroundClear={handleChromaBackgroundClear}
           onStudioAudioEngineChange={changeStudioAudioEngine}
+          onStudioAudioStrengthChange={changeStudioAudioStrength}
+          onEnableAllStudioAudioPacks={enableAllStudioAudioPacks}
           onStudioAudioPresetChange={changeStudioAudioPreset}
           objectRemovalMode={objectRemovalMode}
           objectRemovalBrushSize={objectRemovalBrushSize}
@@ -5710,7 +5789,7 @@ export default function App() {
         </section>
 
         <main className="flex min-h-0 flex-1 flex-col">
-          <div className="bg-editor-grid relative flex min-h-0 flex-1 items-center justify-center p-2 md:p-4">
+          <div className="bg-editor-grid relative flex min-h-0 flex-1 items-center justify-center p-1 md:p-1.5">
             {/* Elemento de video oculto: alimenta el canvas */}
             <video ref={videoRef} src="" className="hidden" playsInline crossOrigin="anonymous" />
             <canvas
@@ -5751,14 +5830,34 @@ export default function App() {
                   if (isAutoEditing || isExporting) return;
                   if (activeVfx && activeVfx !== 'objectRemoval' && activeVfx !== 'title') addVfxMark(e.clientX, e.clientY);
                 }}
+                style={previewDisplaySize ? { width: `${previewDisplaySize.width}px`, height: `${previewDisplaySize.height}px` } : undefined}
                 className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
                   hasVideo ? 'block' : 'hidden'
                 } touch-none ${objectRemovalDraft || titlePlacementArmed ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
               />
               {isPreviewDragOver && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-black/45 text-sm font-semibold text-cyan-100">Suelta para cargar en la vista previa</div>}
-              <button type="button" onClick={toggleFullscreen} disabled={!hasVideo} title={language === 'es' ? 'Pantalla Completa (F)' : 'Fullscreen (F)'} aria-label={language === 'es' ? 'Pantalla Completa' : 'Fullscreen'} className="absolute right-3 top-3 z-20 flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-2 text-xs text-white/80 backdrop-blur transition hover:border-white/40 hover:bg-black/80 hover:text-white disabled:hidden">
-                {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}<kbd className="text-[9px] text-white/50">F</kbd>
-              </button>
+              {!isFullscreen && (
+                <div className="absolute right-3 top-2.5 z-20 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setIsMediaBinCollapsed((prev) => !prev)}
+                    title={isMediaBinCollapsed ? (language === 'es' ? 'Mostrar panel lateral' : 'Show side panel') : (language === 'es' ? 'Ampliar pantalla de edición' : 'Expand preview stage')}
+                    aria-label={isMediaBinCollapsed ? (language === 'es' ? 'Mostrar panel lateral' : 'Show side panel') : (language === 'es' ? 'Ampliar pantalla de edición' : 'Expand preview stage')}
+                    className="flex items-center gap-1 rounded-md border border-white/15 bg-black/60 px-2 py-1.5 text-[11px] font-medium text-white/85 backdrop-blur transition hover:border-cyan-400/50 hover:bg-black/80 hover:text-white"
+                  >
+                    {isMediaBinCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
+                    <span className="hidden sm:inline">{isMediaBinCollapsed ? (language === 'es' ? 'Panel' : 'Panel') : (language === 'es' ? 'Ampliar' : 'Expand')}</span>
+                  </button>
+                  <button type="button" onClick={toggleFullscreen} disabled={!hasVideo} title={language === 'es' ? 'Pantalla Completa (F)' : 'Fullscreen (F)'} aria-label={language === 'es' ? 'Pantalla Completa' : 'Fullscreen'} className="flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2 py-1.5 text-xs text-white/85 backdrop-blur transition hover:border-white/40 hover:bg-black/80 hover:text-white disabled:hidden">
+                    <Maximize2 className="h-3.5 w-3.5" /><kbd className="text-[9px] text-white/50">F</kbd>
+                  </button>
+                </div>
+              )}
+              {isFullscreen && (
+                <button type="button" onClick={toggleFullscreen} disabled={!hasVideo} title={language === 'es' ? 'Salir de Pantalla Completa (F)' : 'Exit Fullscreen (F)'} aria-label={language === 'es' ? 'Salir de Pantalla Completa' : 'Exit Fullscreen'} className="absolute right-3 top-3 z-20 flex items-center gap-1.5 rounded-md border border-white/15 bg-black/60 px-2.5 py-2 text-xs text-white/80 backdrop-blur transition hover:border-white/40 hover:bg-black/80 hover:text-white disabled:hidden">
+                  <Minimize2 className="h-4 w-4" /><kbd className="text-[9px] text-white/50">F</kbd>
+                </button>
+              )}
               {isFullscreen && <div className="absolute bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-white/15 bg-black/65 p-2.5 text-white shadow-xl backdrop-blur-md">
                 <button type="button" onClick={() => stepFrame(-1)} title={language === 'es' ? 'Fotograma anterior (←)' : 'Previous frame (←)'} className="rounded-lg p-2 text-white/80 transition hover:bg-white/15 hover:text-white"><StepBack className="h-4 w-4"/></button>
                 <button type="button" onClick={togglePlay} title={language === 'es' ? 'Reproducir / Pausar (Espacio)' : 'Play / Pause (Space)'} className="rounded-lg bg-white/15 p-2.5 transition hover:bg-white/25">{isPlaying ? <Pause className="h-5 w-5"/> : <Play className="h-5 w-5"/>}</button>

@@ -4,7 +4,8 @@ import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definiti
 import { ARTERIAL_BLOOD_WOUND_PRESETS, EYE_VFX_MODES, FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type EyeVfxMode, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
 import { MUZZLE_CATEGORIES, filterMuzzlePresets, type MuzzleCategory, type MuzzlePreset500 } from '../fx/muzzlePresets';
 import { QUALITY_PRESETS, VIRTUAL_SCENES, type BackgroundChangerSettings, type QualityEnhancerSettings, type QualityPresetId, type VirtualSceneId } from '../fx/postProcessor';
-import { playMuzzleCategorySound, type StudioAudioEngineId, type StudioAudioPresetId, type StudioAudioSettings, type WeaponBurstMode, type WeaponId } from '../fx/sound';
+import { CINEMA_PACK_CATALOG, type CinemaPackId, type CinemaPackMeta, type CinemaPackSettings, type CinemaPacksState } from '../fx/cinemaPacks';
+import { playMuzzleCategorySound, STUDIO_AUDIO_PACK_CATALOG, type StudioAudioEngineId, type StudioAudioPackMeta, type StudioAudioPresetId, type StudioAudioSettings, type WeaponBurstMode, type WeaponId } from '../fx/sound';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
@@ -57,6 +58,8 @@ interface EffectsPanelProps {
   onChromaBackgroundSelect: (file: File) => void;
   onChromaBackgroundClear: () => void;
   onStudioAudioEngineChange: (engine: StudioAudioEngineId, enabled: boolean) => void;
+  onStudioAudioStrengthChange: (engine: StudioAudioEngineId, strength: number) => void;
+  onEnableAllStudioAudioPacks: () => void;
   onStudioAudioPresetChange: (preset: StudioAudioPresetId) => void;
   onAutoEdit: () => void;
   titlePlacementArmed: boolean;
@@ -93,6 +96,9 @@ interface EffectsPanelProps {
   onBackgroundChangerChange: (patch: Partial<BackgroundChangerSettings>) => void;
   qualityEnhancer: QualityEnhancerSettings;
   onQualityEnhancerChange: (patch: Partial<QualityEnhancerSettings>) => void;
+  cinemaPacks: CinemaPacksState;
+  onCinemaPackChange: (id: CinemaPackId, patch: Partial<CinemaPackSettings>) => void;
+  onEnableAllCinemaPacks: () => void;
 }
 
 export type EffectsPanelTab = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio';
@@ -164,6 +170,8 @@ export default function EffectsPanel({
   onChromaBackgroundSelect,
   onChromaBackgroundClear,
   onStudioAudioEngineChange,
+  onStudioAudioStrengthChange,
+  onEnableAllStudioAudioPacks,
   onStudioAudioPresetChange,
   onAutoEdit,
   titlePlacementArmed,
@@ -200,6 +208,9 @@ export default function EffectsPanel({
   onBackgroundChangerChange,
   qualityEnhancer,
   onQualityEnhancerChange,
+  cinemaPacks,
+  onCinemaPackChange,
+  onEnableAllCinemaPacks,
 }: EffectsPanelProps) {
   const tab = activeTab;
   const pngOverlayInputRef = useRef<HTMLInputElement | null>(null);
@@ -358,6 +369,90 @@ export default function EffectsPanel({
         )}
         {tab === 'auto' && (
           <>
+            <section className="space-y-2.5 rounded-lg border border-cyan-400/35 bg-gradient-to-br from-cyan-950/35 via-night-900 to-night-950 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-widest text-cyan-200">
+                    <Sparkles className="h-3.5 w-3.5 flex-shrink-0" /> Packs de Cine Offline · 6
+                  </h3>
+                  <p className="mt-0.5 text-[10px] text-cyan-100/70">
+                    Incluidos y activos por defecto sin internet ({CINEMA_PACK_CATALOG.filter((p) => cinemaPacks[p.id].enabled).length}/6 activos)
+                  </p>
+                </div>
+                {CINEMA_PACK_CATALOG.some((p) => !cinemaPacks[p.id].enabled) && (
+                  <button
+                    type="button"
+                    onClick={onEnableAllCinemaPacks}
+                    className="flex-shrink-0 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+                  >
+                    Activar 6
+                  </button>
+                )}
+              </div>
+              <div className="space-y-2">
+                {CINEMA_PACK_CATALOG.map((pack) => {
+                  const cfg = cinemaPacks[pack.id];
+                  const accentStyles: Record<CinemaPackMeta['accent'], { border: string; badge: string; switchOn: string; slider: string; title: string }> = {
+                    cyan: { border: 'border-cyan-400/45 bg-cyan-500/10', badge: 'bg-cyan-500/20 text-cyan-100', switchOn: 'bg-cyan-400/90', slider: 'accent-cyan-400', title: 'text-cyan-100' },
+                    amber: { border: 'border-amber-400/45 bg-amber-500/10', badge: 'bg-amber-500/20 text-amber-100', switchOn: 'bg-amber-400/90', slider: 'accent-amber-400', title: 'text-amber-100' },
+                    emerald: { border: 'border-emerald-400/45 bg-emerald-500/10', badge: 'bg-emerald-500/20 text-emerald-100', switchOn: 'bg-emerald-400/90', slider: 'accent-emerald-400', title: 'text-emerald-100' },
+                    orange: { border: 'border-orange-400/45 bg-orange-500/10', badge: 'bg-orange-500/20 text-orange-100', switchOn: 'bg-orange-400/90', slider: 'accent-orange-400', title: 'text-orange-100' },
+                    violet: { border: 'border-violet-400/45 bg-violet-500/10', badge: 'bg-violet-500/20 text-violet-100', switchOn: 'bg-violet-400/90', slider: 'accent-violet-400', title: 'text-violet-100' },
+                    pink: { border: 'border-pink-400/45 bg-pink-500/10', badge: 'bg-pink-500/20 text-pink-100', switchOn: 'bg-pink-400/90', slider: 'accent-pink-400', title: 'text-pink-100' },
+                  };
+                  const style = accentStyles[pack.accent];
+                  return (
+                    <div
+                      key={pack.id}
+                      className={`rounded-md border p-2.5 transition ${
+                        cfg.enabled ? style.border : 'border-night-700 bg-night-900/60 opacity-75'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`text-xs font-semibold ${cfg.enabled ? style.title : 'text-gray-300'}`}>
+                              {pack.name}
+                            </span>
+                            <span className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${cfg.enabled ? style.badge : 'bg-night-800 text-gray-400'}`}>
+                              {cfg.enabled ? 'Activo · Offline' : 'Pausado'}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[10px] font-medium text-gray-400">{pack.inspiredBy}</p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={cfg.enabled}
+                          aria-label={`${cfg.enabled ? 'Desactivar' : 'Activar'} ${pack.name}`}
+                          onClick={() => onCinemaPackChange(pack.id, { enabled: !cfg.enabled })}
+                          className={`relative mt-0.5 h-5 w-9 flex-shrink-0 rounded-full transition ${cfg.enabled ? style.switchOn : 'bg-night-600'}`}
+                        >
+                          <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${cfg.enabled ? 'translate-x-4' : 'translate-x-0.5'}`} />
+                        </button>
+                      </div>
+                      <p className="mt-1.5 text-[10px] leading-relaxed text-gray-300/90">{pack.description}</p>
+                      <label className="mt-2 block">
+                        <span className="mb-1 flex items-center justify-between text-[9px] text-gray-400">
+                          <span>{pack.category}</span>
+                          <span className="font-mono tabular-nums text-gray-200">{Math.round(cfg.strength * 100)}%</span>
+                        </span>
+                        <input
+                          type="range"
+                          min="0"
+                          max="1"
+                          step="0.02"
+                          value={cfg.strength}
+                          onChange={(e) => onCinemaPackChange(pack.id, { enabled: true, strength: Number(e.target.value) })}
+                          aria-label={`Intensidad de ${pack.name}`}
+                          className={`w-full ${style.slider}`}
+                        />
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
             <section className="rounded-lg border border-neon-violet/40 bg-gradient-to-br from-neon-purple/15 to-neon-blue/10 p-3">
               <div className="flex min-w-0 gap-2">
                 <button
@@ -691,13 +786,28 @@ export default function EffectsPanel({
 
         {tab === 'audio' && (
           <section className="space-y-3">
-            <div className="rounded-lg border border-emerald-400/25 bg-gradient-to-br from-emerald-400/10 to-neon-cyan/5 p-3">
+            <div className="rounded-lg border border-emerald-400/30 bg-gradient-to-br from-emerald-400/10 to-neon-cyan/5 p-3">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold uppercase tracking-widest text-emerald-200">Studio Audio</h3>
-                <span className="rounded-full border border-emerald-300/20 bg-emerald-300/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-emerald-200">Live</span>
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-widest text-emerald-200">Packs de Audio y Voz · 6</h3>
+                  <p className="mt-0.5 text-[10px] text-emerald-100/70">
+                    Incluidos y activos offline ({STUDIO_AUDIO_PACK_CATALOG.filter((p) => studioAudioSettings[p.id]).length}/6 activos)
+                  </p>
+                </div>
+                {STUDIO_AUDIO_PACK_CATALOG.some((p) => !studioAudioSettings[p.id]) ? (
+                  <button
+                    type="button"
+                    onClick={onEnableAllStudioAudioPacks}
+                    className="flex-shrink-0 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+                  >
+                    Activar 6
+                  </button>
+                ) : (
+                  <span className="rounded-full border border-emerald-300/25 bg-emerald-300/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-emerald-200">Live · Offline</span>
+                )}
               </div>
-              <p className="mt-1.5 text-[11px] leading-relaxed text-gray-400">
-                {language === 'es' ? 'Procesamiento en tiempo real para reproducción y exportación.' : 'Real-time processing for playback and video exports.'}
+              <p className="mt-1.5 text-[10px] leading-relaxed text-gray-400">
+                {language === 'es' ? 'Procesamiento real para reproducción y exportación de video sin depender de internet.' : 'Real-time offline processing for playback and video exports.'}
               </p>
             </div>
 
@@ -719,50 +829,68 @@ export default function EffectsPanel({
             </label>
 
             <div className="space-y-2">
-              {([
-                {
-                  id: 'denoise',
-                  enabled: studioAudioSettings.denoise,
-                  title: 'Denoise & Noise Gate',
-                  detail: language === 'es' ? 'Limpieza de Ruido · filtro pasa-altos 85 Hz y puerta dinámica' : '85 Hz rumble cut with adaptive noise gate',
-                },
-                {
-                  id: 'voiceEq',
-                  enabled: studioAudioSettings.voiceEq,
-                  title: 'Cinema Voice EQ',
-                  detail: language === 'es' ? 'Voz de Película · cuerpo, claridad y brillo' : 'Warmth, presence, and air for dialogue',
-                },
-                {
-                  id: 'deEsserCompressor',
-                  enabled: studioAudioSettings.deEsserCompressor,
-                  title: 'De-Esser & Optical Compressor',
-                  detail: language === 'es' ? 'Control de sibilancia a 6.5 kHz y compresor óptico 4:1' : '6.5 kHz sibilance control and 4:1 vocal compression',
-                },
-                {
-                  id: 'masteringLimiter',
-                  enabled: studioAudioSettings.masteringLimiter,
-                  title: 'Cinema Mastering Limiter',
-                  detail: language === 'es' ? 'Limitador de Cine · −1 dBFS con saturación armónica' : '−1 dBFS ceiling with harmonic warmth',
-                },
-              ] as const).map((engine) => (
-                <div key={engine.id} className="flex items-center gap-3 rounded-lg border border-night-700 bg-night-800/60 px-3 py-2.5">
-                  <span className={`h-2 w-2 flex-shrink-0 rounded-full ${engine.enabled ? 'bg-emerald-300 shadow-[0_0_10px_rgba(110,231,183,0.75)]' : 'bg-gray-600'}`} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-[11px] font-semibold leading-snug text-gray-100">{engine.title}</span>
-                    <span className="mt-0.5 block text-[9px] leading-relaxed text-gray-500">{engine.detail}</span>
-                  </span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={engine.enabled}
-                    aria-label={engine.title}
-                    onClick={() => onStudioAudioEngineChange(engine.id, !engine.enabled)}
-                    className={`relative h-5 w-9 flex-shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 ${engine.enabled ? 'bg-emerald-400/70' : 'bg-night-600'}`}
+              {STUDIO_AUDIO_PACK_CATALOG.map((pack) => {
+                const enabled = studioAudioSettings[pack.id];
+                const strength = studioAudioSettings.strengths?.[pack.id] ?? pack.defaultStrength;
+                const accentStyles: Record<StudioAudioPackMeta['accent'], { border: string; badge: string; switchOn: string; slider: string; title: string }> = {
+                  emerald: { border: 'border-emerald-400/45 bg-emerald-500/10', badge: 'bg-emerald-500/20 text-emerald-100', switchOn: 'bg-emerald-400/90', slider: 'accent-emerald-400', title: 'text-emerald-100' },
+                  cyan: { border: 'border-cyan-400/45 bg-cyan-500/10', badge: 'bg-cyan-500/20 text-cyan-100', switchOn: 'bg-cyan-400/90', slider: 'accent-cyan-400', title: 'text-cyan-100' },
+                  amber: { border: 'border-amber-400/45 bg-amber-500/10', badge: 'bg-amber-500/20 text-amber-100', switchOn: 'bg-amber-400/90', slider: 'accent-amber-400', title: 'text-amber-100' },
+                  violet: { border: 'border-violet-400/45 bg-violet-500/10', badge: 'bg-violet-500/20 text-violet-100', switchOn: 'bg-violet-400/90', slider: 'accent-violet-400', title: 'text-violet-100' },
+                  pink: { border: 'border-pink-400/45 bg-pink-500/10', badge: 'bg-pink-500/20 text-pink-100', switchOn: 'bg-pink-400/90', slider: 'accent-pink-400', title: 'text-pink-100' },
+                  orange: { border: 'border-orange-400/45 bg-orange-500/10', badge: 'bg-orange-500/20 text-orange-100', switchOn: 'bg-orange-400/90', slider: 'accent-orange-400', title: 'text-orange-100' },
+                };
+                const style = accentStyles[pack.accent];
+                return (
+                  <div
+                    key={pack.id}
+                    className={`rounded-md border p-2.5 transition ${
+                      enabled ? style.border : 'border-night-700 bg-night-900/60 opacity-75'
+                    }`}
                   >
-                    <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${engine.enabled ? 'translate-x-4' : 'translate-x-0.5'}`} />
-                  </button>
-                </div>
-              ))}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`text-xs font-semibold ${enabled ? style.title : 'text-gray-300'}`}>
+                            {pack.name}
+                          </span>
+                          <span className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${enabled ? style.badge : 'bg-night-800 text-gray-400'}`}>
+                            {enabled ? 'Activo · Offline' : 'Pausado'}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[10px] font-medium text-gray-400">{pack.inspiredBy}</p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={enabled}
+                        aria-label={`${enabled ? 'Desactivar' : 'Activar'} ${pack.name}`}
+                        onClick={() => onStudioAudioEngineChange(pack.id, !enabled)}
+                        className={`relative mt-0.5 h-5 w-9 flex-shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 ${enabled ? style.switchOn : 'bg-night-600'}`}
+                      >
+                        <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${enabled ? 'translate-x-4' : 'translate-x-0.5'}`} />
+                      </button>
+                    </div>
+                    <p className="mt-1.5 text-[10px] leading-relaxed text-gray-300/90">{pack.description}</p>
+                    <label className="mt-2 block">
+                      <span className="mb-1 flex items-center justify-between text-[9px] text-gray-400">
+                        <span>{pack.category}</span>
+                        <span className="font-mono tabular-nums text-gray-200">{Math.round(strength * 100)}%</span>
+                      </span>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.02"
+                        value={strength}
+                        onChange={(e) => onStudioAudioStrengthChange(pack.id, Number(e.target.value))}
+                        aria-label={`Intensidad de ${pack.name}`}
+                        className={`w-full ${style.slider}`}
+                      />
+                    </label>
+                  </div>
+                );
+              })}
             </div>
           </section>
         )}

@@ -32,10 +32,10 @@ export default function Header({
   onRestartAndUpdate,
 }: HeaderProps) {
   return (
-    <header className="electron-titlebar flex items-center justify-between gap-4 border-b border-night-700 bg-night-900/80 px-4 py-3 backdrop-blur-md md:px-6">
-      <div className="flex items-center gap-3">
-        <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-neon-purple to-neon-blue shadow-neon-sm">
-          <Clapperboard className="h-5 w-5 text-white" />
+    <header className="electron-titlebar flex items-center justify-between gap-4 border-b border-night-700 bg-night-900/80 px-4 py-2 backdrop-blur-md md:px-5">
+      <div className="flex items-center gap-2.5">
+        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-neon-purple to-neon-blue shadow-neon-sm">
+          <Clapperboard className="h-4.5 w-4.5 text-white" />
         </div>
         <div>
           <div className="flex items-baseline gap-2">

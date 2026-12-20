@@ -32,6 +32,16 @@ import {
   type PostProcessorState,
   type QualityEnhancerSettings,
 } from './postProcessor';
+import {
+  applyBlenderZDepthPass,
+  applyLocalAiStackPass,
+  applyNukeCopyCatPass,
+  applyResolveMagicDepthPass,
+  createCinemaPackBuffers,
+  DEFAULT_CINEMA_PACKS,
+  type CinemaPackRuntimeBuffers,
+  type CinemaPacksState,
+} from './cinemaPacks';
 
 export interface CinemaCompositorState {
   baseFrameCanvas: HTMLCanvasElement;
@@ -43,6 +53,7 @@ export interface CinemaCompositorState {
   depthEstimator: DepthEstimatorState;
   rotoscope: RotoscopeOcclusionState;
   postProcessor: PostProcessorState;
+  packBuffers: CinemaPackRuntimeBuffers;
   width: number;
   height: number;
 }
@@ -69,6 +80,7 @@ export interface CinemaCompositeFrameOptions {
   backgroundChanger?: BackgroundChangerSettings;
   backgroundMedia?: HTMLImageElement | HTMLVideoElement | null;
   qualityEnhancer?: QualityEnhancerSettings;
+  cinemaPacks?: CinemaPacksState;
   invalidate?: () => void;
 }
 
@@ -104,6 +116,7 @@ export function createCinemaCompositorState(width = 1280, height = 720): CinemaC
     depthEstimator: createDepthEstimatorState(),
     rotoscope: createRotoscopeOcclusionState(width, height),
     postProcessor: createPostProcessorState(width, height),
+    packBuffers: createCinemaPackBuffers(width, height),
     width,
     height,
   };
@@ -187,6 +200,7 @@ function applyInteractiveRelightingAndLightWrap(
   height: number,
   velocities?: ReadonlyMap<number, { x: number; y: number }>,
   surfaceTargets?: ReadonlyMap<number, VfxSurfaceTarget>,
+  houdiniBoost = 1,
 ): void {
   const lightMarks: Array<{ x: number; y: number; color: string; radius: number; intensity: number; mode: 'fire' | 'energy' | 'blood'; instantFlash?: boolean }> = [];
   for (const mark of activeMarks) {
@@ -202,8 +216,8 @@ function applyInteractiveRelightingAndLightWrap(
       x: lightX,
       y: lightY,
       color: spec.color,
-      radius: spec.radius * (1 + speedBoost * 0.35),
-      intensity: Math.min(0.9, spec.intensity * (1 + speedBoost)),
+      radius: spec.radius * (1 + speedBoost * 0.35) * (0.85 + 0.15 * houdiniBoost),
+      intensity: Math.min(0.95, spec.intensity * (1 + speedBoost) * houdiniBoost),
       mode: spec.mode,
       instantFlash: spec.instantFlash,
     });
@@ -283,6 +297,7 @@ function applyAtmosphericHalationPass(
   width: number,
   height: number,
   surfaceTargets?: ReadonlyMap<number, VfxSurfaceTarget>,
+  houdiniBoost = 1,
 ): void {
   const emissives = activeMarks.filter((m) => FIRE_GLOW_IDS.has(m.vfx) || ENERGY_GLOW_IDS.has(m.vfx) || SMOKE_IDS.has(m.vfx));
   if (emissives.length === 0 || !state.emissiveGlowCtx) return;
@@ -301,10 +316,10 @@ function applyAtmosphericHalationPass(
     const surface = surfaceTargets?.get(mark.id);
     const gx = surface?.x ?? transform.x;
     const gy = surface?.y ?? transform.y;
-    const radius = spec.radius * 0.85;
+    const radius = spec.radius * 0.85 * (0.88 + 0.12 * houdiniBoost);
     const grad = gctx.createRadialGradient(gx, gy, 0, gx, gy, radius);
-    grad.addColorStop(0, `rgba(${spec.color}, ${spec.intensity * 0.42})`);
-    grad.addColorStop(0.5, `rgba(${spec.color}, ${spec.intensity * 0.14})`);
+    grad.addColorStop(0, `rgba(${spec.color}, ${Math.min(0.95, spec.intensity * 0.42 * houdiniBoost)})`);
+    grad.addColorStop(0.5, `rgba(${spec.color}, ${Math.min(0.65, spec.intensity * 0.14 * houdiniBoost)})`);
     grad.addColorStop(1, `rgba(${spec.color}, 0)`);
     gctx.fillStyle = grad;
     gctx.beginPath();
@@ -318,7 +333,7 @@ function applyAtmosphericHalationPass(
   targetCtx.setTransform(1, 0, 0, 1, 0, 0);
   targetCtx.filter = 'blur(20px)';
   targetCtx.globalCompositeOperation = 'lighter';
-  targetCtx.globalAlpha = 0.36;
+  targetCtx.globalAlpha = Math.min(0.62, 0.36 * houdiniBoost);
   targetCtx.drawImage(state.emissiveGlowCanvas, 0, 0);
   targetCtx.filter = 'none';
   targetCtx.restore();
@@ -360,15 +375,29 @@ export function renderCinemaCompositeFrame(
     backgroundChanger,
     backgroundMedia,
     qualityEnhancer,
+    cinemaPacks = DEFAULT_CINEMA_PACKS,
     invalidate,
   } = options;
+
+  const resolvePack = cinemaPacks.resolveMagicDepth;
+  const nukePack = cinemaPacks.nukeCopyCat;
+  const mochaPack = cinemaPacks.mochaPowerMesh;
+  const houdiniPack = cinemaPacks.houdiniProcedural;
+  const blenderPack = cinemaPacks.blenderZDepth;
+  const localAiPack = cinemaPacks.localAiStack;
+  const houdiniBoost = houdiniPack.enabled ? 1 + houdiniPack.strength * 0.52 : 1;
+  const packSurfaceTargets = mochaPack.enabled ? surfaceTargets : undefined;
 
   ensureCanvasSize(state.baseFrameCanvas, width, height);
   ensureCanvasSize(state.emissiveGlowCanvas, width, height);
   ensureCanvasSize(state.lightWrapCanvas, width, height);
 
-  // Step 3: Build feathered rotoscope matte when MediaPipe mask is active
-  const featheredMatte = buildFeatheredSubjectMatte(state.rotoscope, subjectMask, width, height, backgroundChanger?.enabled ? Math.max(1, backgroundChanger.edgeFeather) : 3);
+  // Step 3: Build feathered rotoscope matte (enhanced automatically by Resolve & SAM 2 packs)
+  const baseFeather = backgroundChanger?.enabled ? Math.max(1, backgroundChanger.edgeFeather) : 3;
+  const matteFeather = resolvePack.enabled || localAiPack.enabled
+    ? Math.max(1.5, baseFeather * (localAiPack.enabled ? 1.12 : 1))
+    : baseFeather;
+  const featheredMatte = buildFeatheredSubjectMatte(state.rotoscope, subjectMask, width, height, matteFeather);
 
   // Step 3a: Optional Background Changer (virtual scene or custom image/video + automatic Light Wrap)
   if (backgroundChanger?.enabled && featheredMatte) {
@@ -384,8 +413,33 @@ export function renderCinemaCompositeFrame(
     );
   }
 
+  // Step 2: Estimate per-frame depth field whenever marks or depth-driven cinema packs are active
   const activeMarks = getActiveMarks(marks, videoTime);
+  const needsDepth = activeMarks.length > 0 || resolvePack.enabled || blenderPack.enabled;
+  const depthEstimate = needsDepth
+    ? estimateDepthMap(
+        state.depthEstimator,
+        width,
+        height,
+        videoTime,
+        subjectMask,
+        faceLandmarks,
+      )
+    : null;
+
   if (activeMarks.length === 0 && !pendingTelekinesis) {
+    if (resolvePack.enabled) {
+      applyResolveMagicDepthPass(state.packBuffers, ctx, depthEstimate, featheredMatte, resolvePack.strength, width, height);
+    }
+    if (blenderPack.enabled) {
+      applyBlenderZDepthPass(ctx, activeMarks, depthEstimate, packSurfaceTargets, videoTime, blenderPack.strength, width, height);
+    }
+    if (nukePack.enabled) {
+      applyNukeCopyCatPass(state.packBuffers, ctx, nukePack.strength, width, height);
+    }
+    if (localAiPack.enabled) {
+      applyLocalAiStackPass(state.packBuffers, ctx, localAiPack.strength, width, height);
+    }
     if (qualityEnhancer?.enabled) {
       applyQualityEnhancer(state.postProcessor, ctx, qualityEnhancer, width, height, videoTime);
     }
@@ -425,15 +479,7 @@ export function renderCinemaCompositeFrame(
     state.baseFrameCtx.restore();
   }
 
-  // Step 2: Estimate per-frame depth field
-  const depthEstimate = estimateDepthMap(
-    state.depthEstimator,
-    width,
-    height,
-    videoTime,
-    subjectMask,
-    faceLandmarks,
-  );
+  // Depth field already computed above for unified pack + occlusion passes
 
   // Partition marks into background-plane (behind actor) and midground/foreground-plane
   const backgroundMarks: VfxMark[] = [];
@@ -513,11 +559,25 @@ export function renderCinemaCompositeFrame(
 
   // Step 5: Interactive flickering skin lighting (color-dodge) & edge light wrap locked to tracked targets
   if (automaticEffectIntegration !== false) {
-    applyInteractiveRelightingAndLightWrap(state, ctx, activeMarks, featheredMatte, videoTime, width, height, velocities, surfaceTargets);
+    applyInteractiveRelightingAndLightWrap(state, ctx, activeMarks, featheredMatte, videoTime, width, height, velocities, packSurfaceTargets, houdiniBoost);
   }
 
   // Step 6: Atmospheric halation / soft lens scatter locked to tracked targets
-  applyAtmosphericHalationPass(state, ctx, activeMarks, videoTime, width, height, surfaceTargets);
+  applyAtmosphericHalationPass(state, ctx, activeMarks, videoTime, width, height, packSurfaceTargets, houdiniBoost);
+
+  // Step 6a: 6 Independent Offline Cinema Engine Packs (active by default)
+  if (blenderPack.enabled) {
+    applyBlenderZDepthPass(ctx, activeMarks, depthEstimate, packSurfaceTargets, videoTime, blenderPack.strength, width, height);
+  }
+  if (resolvePack.enabled) {
+    applyResolveMagicDepthPass(state.packBuffers, ctx, depthEstimate, featheredMatte, resolvePack.strength, width, height);
+  }
+  if (nukePack.enabled) {
+    applyNukeCopyCatPass(state.packBuffers, ctx, nukePack.strength, width, height);
+  }
+  if (localAiPack.enabled) {
+    applyLocalAiStackPass(state.packBuffers, ctx, localAiPack.strength, width, height);
+  }
 
   // Step 6b: Post-processing Quality Enhancer (sharpen, denoise, contrast, auto-grade, film grain)
   if (qualityEnhancer?.enabled) {
