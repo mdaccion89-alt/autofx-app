@@ -480,9 +480,10 @@ export function renderCinemaCompositeFrame(
     return;
   }
 
-  // Capture clean source frame for optical invisibility refraction / background separation
+  // Capture clean source frame for optical invisibility refraction & true surface lighting sampling
   const hasCloak = activeMarks.some((m) => m.vfx === 'opticalInvisibility');
-  if (hasCloak && state.baseFrameCtx) {
+  const needsCleanSource = hasCloak || activeMarks.some((m) => BLOOD_IDS.has(m.vfx) || m.vfx === 'bulletHole');
+  if (needsCleanSource && state.baseFrameCtx) {
     state.baseFrameCtx.save();
     state.baseFrameCtx.setTransform(1, 0, 0, 1, 0, 0);
     state.baseFrameCtx.clearRect(0, 0, width, height);
@@ -566,7 +567,7 @@ export function renderCinemaCompositeFrame(
     motionEchoBuffer,
     faceLandmarks,
     poseLandmarks,
-    sourceFrameCanvas: hasCloak ? state.baseFrameCanvas : null,
+    sourceFrameCanvas: needsCleanSource ? state.baseFrameCanvas : null,
     muzzleRelightingEnabled,
     skipMochaIds,
     invalidate,

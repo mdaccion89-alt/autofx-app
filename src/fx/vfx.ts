@@ -1261,14 +1261,33 @@ export function resolveBodyVfxAnchor(
     const u = Math.max(0, Math.min(1, anchor.torsoUv.u));
     const v = Math.max(0, Math.min(1, anchor.torsoUv.v));
     const position = torsoQuadPoint(currentTorso, u, v);
+    const affine = torsoAffineBetween(anchor.initialTorsoCorners, currentTorso, u, v);
+    let fallbackRotation = 0;
+    let fallbackScale = 1;
+    if (!affine) {
+      const initTopDx = anchor.initialTorsoCorners[1].x - anchor.initialTorsoCorners[0].x;
+      const initTopDy = anchor.initialTorsoCorners[1].y - anchor.initialTorsoCorners[0].y;
+      const curTopDx = currentTorso[1].x - currentTorso[0].x;
+      const curTopDy = currentTorso[1].y - currentTorso[0].y;
+      const initH = Math.hypot(
+        (anchor.initialTorsoCorners[2].x + anchor.initialTorsoCorners[3].x) * 0.5 - (anchor.initialTorsoCorners[0].x + anchor.initialTorsoCorners[1].x) * 0.5,
+        (anchor.initialTorsoCorners[2].y + anchor.initialTorsoCorners[3].y) * 0.5 - (anchor.initialTorsoCorners[0].y + anchor.initialTorsoCorners[1].y) * 0.5,
+      );
+      const curH = Math.hypot(
+        (currentTorso[2].x + currentTorso[3].x) * 0.5 - (currentTorso[0].x + currentTorso[1].x) * 0.5,
+        (currentTorso[2].y + currentTorso[3].y) * 0.5 - (currentTorso[0].y + currentTorso[1].y) * 0.5,
+      );
+      fallbackRotation = Math.atan2(curTopDy, curTopDx) - Math.atan2(initTopDy, initTopDx);
+      fallbackScale = Math.max(0.45, Math.min(2.2, curH / Math.max(1, initH)));
+    }
     return {
       x: position.x,
       y: position.y,
-      rotation: 0,
-      scale: 1,
+      rotation: fallbackRotation,
+      scale: fallbackScale,
       poseCenterX: center.x,
       poseCenterY: center.y,
-      affine: torsoAffineBetween(anchor.initialTorsoCorners, currentTorso, u, v),
+      affine,
       horizontal: isPoseHorizontal(landmarks),
     };
   }
@@ -1331,7 +1350,8 @@ export function smoothPoseLandmarks(
       const oldPoint = oldPose[pointIndex];
       if (!oldPoint) return { ...point };
       const movement = Math.hypot(point.x - oldPoint.x, point.y - oldPoint.y);
-      const adaptiveAlpha = movement > 36 ? Math.max(alpha, 0.68) : alpha;
+      // Eliminate rubbery lag: lock directly when moving, damp only tiny sub-pixel jitter
+      const adaptiveAlpha = movement > 10 ? 1 : movement > 3 ? Math.max(alpha, 0.86) : Math.max(alpha, 0.72);
       return {
         ...point,
         x: oldPoint.x + (point.x - oldPoint.x) * adaptiveAlpha,
@@ -5003,48 +5023,54 @@ function drawAtmosphereAction(
 
 function drawWeldedBodyBurst(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget: number): number {
   if (elapsed < 0 || elapsed >= 0.15 || particleBudget <= 0) return 0;
-  const burstX = mark.burstX ?? mark.x;
-  const burstY = mark.burstY ?? mark.y;
+  // Compute TRUE transformed screen position BEFORE resetting the transform so the burst stays welded to the moving body!
+  const screenOrigin = new DOMPoint(mark.x, mark.y).matrixTransform(ctx.getTransform());
+  const burstX = screenOrigin.x;
+  const burstY = screenOrigin.y;
   const age = Math.max(0, Math.min(1, elapsed / 0.15));
   const fade = 1 - age;
   const mistCount = Math.min(12, particleBudget);
   const dropletCount = Math.min(18, particleBudget - mistCount);
-  const gravity = 720;
+  const gravity = 760;
   ctx.save();
-  // Airborne particles leave the skeletal transform at launch and move in screen space.
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.globalCompositeOperation = 'lighter';
+  // Subtle dark aerosol mist (no bright neon additive glow)
+  ctx.globalCompositeOperation = 'source-over';
   for (let index = 0; index < mistCount; index += 1) {
     const seed = mark.id * 191 + index * 29;
-    const angle = index / Math.max(1, mistCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.24;
-    const distance = (180 + rnd(seed + 3) * 440) * elapsed;
+    const angle = index / Math.max(1, mistCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.45;
+    const distance = (95 + rnd(seed + 3) * 320) * elapsed;
     const x = burstX + Math.cos(angle) * distance;
-    const y = burstY + Math.sin(angle) * distance - 18 * elapsed;
-    ctx.fillStyle = `rgba(176, ${10 + Math.round(rnd(seed + 11) * 28)}, ${22 + Math.round(rnd(seed + 13) * 22)}, ${fade * 0.38})`;
+    const y = burstY + Math.sin(angle) * distance - 12 * elapsed;
+    const puffR = (4 + rnd(seed + 7) * 9) * (0.4 + age * 0.9);
+    const mistGrad = ctx.createRadialGradient(x, y, 0.2, x, y, puffR);
+    mistGrad.addColorStop(0, `rgba(62, 5, 10, ${fade * 0.34})`);
+    mistGrad.addColorStop(1, 'rgba(30, 3, 6, 0)');
+    ctx.fillStyle = mistGrad;
     ctx.beginPath();
-    ctx.arc(x, y, 0.55 + rnd(seed + 7) * 1.3, 0, Math.PI * 2);
+    ctx.arc(x, y, puffR, 0, Math.PI * 2);
     ctx.fill();
   }
-  ctx.globalCompositeOperation = 'source-over';
+  // Sharp dark ballistic droplets
   for (let index = 0; index < dropletCount; index += 1) {
     const seed = mark.id * 313 + index * 37;
-    const angle = index / Math.max(1, dropletCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.3;
-    const speed = 220 + rnd(seed + 2) * 560;
+    const angle = index / Math.max(1, dropletCount) * Math.PI * 2 + (rnd(seed) - 0.5) * 0.38;
+    const speed = 180 + rnd(seed + 2) * 520;
     const vx = Math.cos(angle) * speed;
-    const vy = Math.sin(angle) * speed - 34;
+    const vy = Math.sin(angle) * speed - 28;
     const x = burstX + vx * elapsed;
     const y = burstY + vy * elapsed + 0.5 * gravity * elapsed * elapsed;
-    const radius = 0.8 + rnd(seed + 9) * 2.5;
-    const priorTime = Math.max(0, elapsed - 0.035);
-    ctx.strokeStyle = `rgba(112, 3, 20, ${fade * 0.72})`;
-    ctx.lineWidth = Math.max(0.7, radius * 0.7);
+    const radius = 0.7 + rnd(seed + 9) * 2.1;
+    const priorTime = Math.max(0, elapsed - 0.028);
+    ctx.strokeStyle = `rgba(56, 2, 10, ${fade * 0.78})`;
+    ctx.lineWidth = Math.max(0.6, radius * 0.65);
     ctx.beginPath();
     ctx.moveTo(burstX + vx * priorTime, burstY + vy * priorTime + 0.5 * gravity * priorTime * priorTime);
     ctx.lineTo(x, y);
     ctx.stroke();
-    ctx.fillStyle = `rgba(${72 + Math.round(rnd(seed + 13) * 52)}, 2, 15, ${fade * 0.96})`;
+    ctx.fillStyle = `rgba(${34 + Math.round(rnd(seed + 13) * 38)}, 2, 7, ${fade * 0.94})`;
     ctx.beginPath();
-    ctx.ellipse(x, y, radius * 1.3, radius * 0.82, angle + Math.PI / 2, 0, Math.PI * 2);
+    ctx.ellipse(x, y, radius * 1.35, radius * 0.75, angle, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
@@ -5054,52 +5080,64 @@ function drawWeldedBodyBurst(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
 function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 40): number {
   if (elapsed < 0.15) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
   const seed = getMarkSeed(mark, 401);
-  const stainWidth = 34 + rnd(seed + 1) * 12;
-  const stainHeight = 23 + rnd(seed + 2) * 10;
+  const stainWidth = 28 + rnd(seed + 1) * 10;
+  const stainHeight = 20 + rnd(seed + 2) * 9;
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
 
-  const stain = ctx.createRadialGradient(mark.x - 2, mark.y - 3, 1, mark.x, mark.y + 3, stainWidth * 1.35);
-  stain.addColorStop(0, 'rgba(91, 3, 18, 0.92)');
-  stain.addColorStop(0.48, 'rgba(78, 3, 16, 0.83)');
-  stain.addColorStop(0.82, 'rgba(104, 7, 22, 0.52)');
-  stain.addColorStop(1, 'rgba(65, 2, 13, 0)');
-  ctx.fillStyle = stain;
-  traceFractalEllipse(ctx, mark.x, mark.y + 3, stainWidth * 1.3, stainHeight * 1.45, seed + 13, 0.21, 56, 0.08);
+  // Soft outer capillary wicking halo (irregular, feathered into fabric)
+  const wick = ctx.createRadialGradient(mark.x, mark.y + 4, 2, mark.x, mark.y + 4, stainWidth * 1.48);
+  wick.addColorStop(0, 'rgba(38, 2, 6, 0.94)');
+  wick.addColorStop(0.45, 'rgba(62, 3, 10, 0.78)');
+  wick.addColorStop(0.76, 'rgba(46, 2, 8, 0.34)');
+  wick.addColorStop(1, 'rgba(28, 1, 4, 0)');
+  ctx.fillStyle = wick;
+  traceFractalEllipse(ctx, mark.x, mark.y + 3, stainWidth * 1.42, stainHeight * 1.48, seed + 13, 0.34, 68, 0.08);
   ctx.fill();
 
-  ctx.fillStyle = 'rgba(77, 2, 16, 0.9)';
-  traceFractalEllipse(ctx, mark.x, mark.y, stainWidth, stainHeight, seed + 31, 0.28, 64);
+  // Primary soaked stain mass with organic jagged edge
+  const bodyGrad = ctx.createRadialGradient(mark.x - 1, mark.y - 1, 1, mark.x, mark.y + 1, stainWidth * 0.96);
+  bodyGrad.addColorStop(0, 'rgba(18, 1, 3, 0.98)');
+  bodyGrad.addColorStop(0.48, 'rgba(58, 2, 9, 0.92)');
+  bodyGrad.addColorStop(0.84, 'rgba(74, 4, 12, 0.72)');
+  bodyGrad.addColorStop(1, 'rgba(36, 2, 6, 0)');
+  ctx.fillStyle = bodyGrad;
+  traceFractalEllipse(ctx, mark.x, mark.y, stainWidth * 0.92, stainHeight * 0.88, seed + 31, 0.42, 72);
   ctx.fill();
 
-  // A few deterministic runs and satellites are part of the stain, not independent particles.
-  ctx.strokeStyle = 'rgba(83, 3, 18, 0.88)';
+  // Natural gravity-led fabric wicking runs (mostly downward!)
   ctx.lineCap = 'round';
-  for (let index = 0; index < 5; index += 1) {
-    const angle = -Math.PI * 0.38 + index * Math.PI * 0.19 + (rnd(seed + index * 13) - 0.5) * 0.12;
-    const length = 9 + rnd(seed + index * 19) * 17;
-    ctx.lineWidth = 1.4 + rnd(seed + index * 23) * 3.1;
+  for (let index = 0; index < 7; index += 1) {
+    const angle = Math.PI * 0.25 + (index / 6) * Math.PI * 0.5 + (rnd(seed + index * 13) - 0.5) * 0.22;
+    const length = 7 + rnd(seed + index * 19) * 20;
+    const startX = mark.x + Math.cos(angle) * stainWidth * 0.46;
+    const startY = mark.y + Math.sin(angle) * stainHeight * 0.42;
+    const endX = startX + Math.cos(angle) * length * 0.55 + (rnd(seed + index * 29) - 0.5) * 5;
+    const endY = startY + Math.abs(Math.sin(angle)) * length;
+    ctx.strokeStyle = `rgba(38, 2, 7, ${0.65 + rnd(seed + index * 7) * 0.25})`;
+    ctx.lineWidth = 1.0 + rnd(seed + index * 23) * 2.4;
     ctx.beginPath();
-    ctx.moveTo(mark.x + Math.cos(angle) * stainWidth * 0.62, mark.y + Math.sin(angle) * stainHeight * 0.48);
+    ctx.moveTo(startX, startY);
     ctx.quadraticCurveTo(
-      mark.x + Math.cos(angle) * (stainWidth + length * 0.2),
-      mark.y + Math.sin(angle) * (stainHeight + length * 0.2),
-      mark.x + Math.cos(angle) * (stainWidth + length),
-      mark.y + Math.sin(angle) * (stainHeight + length),
+      (startX + endX) * 0.5 + (rnd(seed + index * 37) - 0.5) * 3,
+      (startY + endY) * 0.5,
+      endX,
+      endY,
     );
     ctx.stroke();
   }
 
-  ctx.fillStyle = 'rgba(94, 5, 20, 0.76)';
-  for (let index = 0; index < 9; index += 1) {
+  // Fine satellite spatter specks around stain perimeter
+  for (let index = 0; index < 14; index += 1) {
     const angle = rnd(seed + index * 31) * Math.PI * 2;
-    const distance = stainWidth * (0.72 + rnd(seed + index * 37) * 0.78);
-    const radius = 1.2 + rnd(seed + index * 41) * 3.6;
+    const distance = stainWidth * (0.68 + rnd(seed + index * 37) * 0.72);
+    const radius = 0.6 + rnd(seed + index * 41) * 2.2;
+    ctx.fillStyle = `rgba(${28 + Math.round(rnd(seed + index * 43) * 34)}, 2, 7, ${0.48 + rnd(seed + index * 47) * 0.36})`;
     ctx.beginPath();
     ctx.ellipse(
       mark.x + Math.cos(angle) * distance,
-      mark.y + Math.sin(angle) * distance * 0.72,
-      radius * 1.25,
+      mark.y + Math.sin(angle) * distance * 0.82,
+      radius * 1.15,
       radius * 0.72,
       angle,
       0,
@@ -5108,14 +5146,9 @@ function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
     ctx.fill();
   }
 
-  ctx.globalCompositeOperation = 'multiply';
-  ctx.fillStyle = 'rgba(42, 2, 10, 0.48)';
-  traceFractalEllipse(ctx, mark.x, mark.y, 8, 5.2, seed + 47, 0.3, 36, -0.14);
-  ctx.fill();
-  ctx.globalCompositeOperation = 'screen';
-  ctx.fillStyle = 'rgba(255, 186, 190, 0.56)';
-  ctx.beginPath();
-  ctx.ellipse(mark.x - 8, mark.y - 8, 7, 1.4, -0.22, 0, Math.PI * 2);
+  // Deep dark coagulated center cavity (NO pink sticker oval!)
+  ctx.fillStyle = 'rgba(10, 1, 2, 0.96)';
+  traceFractalEllipse(ctx, mark.x, mark.y, 5.2, 3.8, seed + 47, 0.42, 40, -0.14);
   ctx.fill();
   ctx.restore();
   return 0;
@@ -5123,67 +5156,60 @@ function drawWeldedBodyBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elaps
 
 function drawSquibHit(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, particleBudget = 24): number {
   if (elapsed < 0.15) return drawWeldedBodyBurst(ctx, mark, elapsed, particleBudget);
-  const stainX = 28;
-  const stainY = 19;
-  const stainAlpha = 0.9;
+  const seed = getMarkSeed(mark, 709);
+  const stainX = 24 + rnd(seed + 1) * 8;
+  const stainY = 18 + rnd(seed + 2) * 7;
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
 
-  const diffuse = ctx.createRadialGradient(mark.x, mark.y, 1, mark.x, mark.y, stainX * 1.9);
-  diffuse.addColorStop(0, `rgba(48, 3, 10, ${0.55 * stainAlpha})`);
-  diffuse.addColorStop(0.54, `rgba(113, 4, 20, ${0.38 * stainAlpha})`);
-  diffuse.addColorStop(1, 'rgba(64, 0, 10, 0)');
-  ctx.fillStyle = diffuse;
-  traceFractalEllipse(ctx, mark.x, mark.y + stainY * 0.18, stainX * 1.9, stainY * 1.65, mark.id * 67 + 3, 0.17, 64, 0.12);
+  // Charred gunpowder/soot contact ring around fabric tear
+  const soot = ctx.createRadialGradient(mark.x, mark.y, 1, mark.x, mark.y, stainX * 1.55);
+  soot.addColorStop(0, 'rgba(6, 3, 4, 0.88)');
+  soot.addColorStop(0.42, 'rgba(28, 3, 7, 0.72)');
+  soot.addColorStop(0.75, 'rgba(42, 2, 7, 0.28)');
+  soot.addColorStop(1, 'rgba(20, 1, 3, 0)');
+  ctx.fillStyle = soot;
+  traceFractalEllipse(ctx, mark.x, mark.y + 2, stainX * 1.52, stainY * 1.48, seed + 3, 0.36, 64, 0.12);
   ctx.fill();
 
-  ctx.fillStyle = `rgba(85, 2, 17, ${stainAlpha})`;
-  traceFractalEllipse(ctx, mark.x, mark.y, stainX, stainY, mark.id * 23 + 19, 0.34, 60);
+  // Deep arterial soak core (dark realistic blood, not bright candy red)
+  const core = ctx.createRadialGradient(mark.x, mark.y, 1, mark.x, mark.y + 1, stainX);
+  core.addColorStop(0, 'rgba(12, 1, 2, 0.99)');
+  core.addColorStop(0.32, 'rgba(46, 2, 8, 0.95)');
+  core.addColorStop(0.68, 'rgba(72, 3, 11, 0.82)');
+  core.addColorStop(1, 'rgba(38, 1, 5, 0)');
+  ctx.fillStyle = core;
+  traceFractalEllipse(ctx, mark.x, mark.y, stainX, stainY, seed + 19, 0.44, 68);
   ctx.fill();
 
-  const wetCenter = ctx.createRadialGradient(mark.x - stainX * 0.18, mark.y - stainY * 0.16, 0, mark.x, mark.y, stainX * 1.06);
-  wetCenter.addColorStop(0, 'rgba(161, 18, 38, 0.88)');
-  wetCenter.addColorStop(0.42, 'rgba(103, 3, 19, 0.84)');
-  wetCenter.addColorStop(0.76, 'rgba(48, 1, 10, 0.94)');
-  wetCenter.addColorStop(1, 'rgba(30, 1, 5, 0.9)');
-  ctx.fillStyle = wetCenter;
-  traceFractalEllipse(ctx, mark.x, mark.y, Math.max(3, stainX * 0.82), Math.max(2.5, stainY * 0.8), mark.id * 23 + 31, 0.22, 48, -0.16);
-  ctx.fill();
+  // Short downward fabric drips
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 5; i += 1) {
+    const dx = (i - 2) * 5.2 + (rnd(seed + i * 11) - 0.5) * 3;
+    const len = 8 + rnd(seed + i * 17) * 18;
+    ctx.strokeStyle = `rgba(34, 2, 6, ${0.72 + rnd(seed + i * 23) * 0.22})`;
+    ctx.lineWidth = 0.9 + rnd(seed + i * 29) * 1.8;
+    ctx.beginPath();
+    ctx.moveTo(mark.x + dx, mark.y + stainY * 0.24);
+    ctx.lineTo(mark.x + dx + (rnd(seed + i * 31) - 0.5) * 2.5, mark.y + stainY * 0.24 + len);
+    ctx.stroke();
+  }
 
-  // Torn cloth fibers around the dark entry point.
-  ctx.fillStyle = 'rgba(19, 7, 9, 0.98)';
-  ctx.strokeStyle = 'rgba(207, 139, 124, 0.72)';
-  ctx.lineWidth = 1.4;
-  traceFractalEllipse(ctx, mark.x, mark.y, 7.4, 5.3, mark.id * 31 + 7, 0.45, 38);
+  // Ragged torn cloth entry cavity with subtle frayed dark threads (NO cartoon pink oval)
+  ctx.fillStyle = 'rgba(4, 2, 3, 0.99)';
+  traceFractalEllipse(ctx, mark.x, mark.y, 6.2, 4.4, seed + 7, 0.52, 42);
   ctx.fill();
-  ctx.stroke();
-
-  const cavity = ctx.createRadialGradient(mark.x - 0.8, mark.y - 0.7, 0.4, mark.x, mark.y, 5.2);
-  cavity.addColorStop(0, 'rgba(2, 2, 3, 1)');
-  cavity.addColorStop(0.58, 'rgba(7, 4, 6, 0.98)');
-  cavity.addColorStop(0.82, 'rgba(41, 8, 15, 0.96)');
-  cavity.addColorStop(1, 'rgba(5, 3, 4, 0.98)');
-  ctx.fillStyle = cavity;
-  traceFractalEllipse(ctx, mark.x, mark.y, 3.6, 2.4, mark.id * 31 + 53, 0.34, 34, -0.12);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(244, 176, 153, 0.72)';
-  ctx.lineWidth = 0.9;
-  ctx.beginPath();
-  ctx.moveTo(mark.x - 8, mark.y - 2);
-  ctx.lineTo(mark.x - 11, mark.y - 5);
-  ctx.moveTo(mark.x + 6, mark.y + 2);
-  ctx.lineTo(mark.x + 10, mark.y + 4);
-  ctx.moveTo(mark.x + 1, mark.y - 6);
-  ctx.lineTo(mark.x + 3, mark.y - 9);
-  ctx.stroke();
-
-  ctx.save();
-  ctx.globalCompositeOperation = 'screen';
-  ctx.fillStyle = 'rgba(255, 174, 156, 0.34)';
-  ctx.beginPath();
-  ctx.ellipse(mark.x - stainX * 0.22, mark.y - stainY * 0.24, Math.max(1, stainX * 0.22), Math.max(0.8, stainY * 0.1), -0.2, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
+  ctx.strokeStyle = 'rgba(84, 52, 48, 0.45)';
+  ctx.lineWidth = 0.85;
+  for (let i = 0; i < 7; i += 1) {
+    const a = (i / 7) * Math.PI * 2 + rnd(seed + i * 41) * 0.45;
+    const r0 = 3.8;
+    const r1 = 6.8 + rnd(seed + i * 43) * 3.8;
+    ctx.beginPath();
+    ctx.moveTo(mark.x + Math.cos(a) * r0, mark.y + Math.sin(a) * r0 * 0.72);
+    ctx.lineTo(mark.x + Math.cos(a) * r1, mark.y + Math.sin(a) * r1 * 0.72);
+    ctx.stroke();
+  }
   ctx.restore();
   return 0;
 }
@@ -6393,15 +6419,25 @@ interface SurfaceLightingSample {
   highlightY: number;
 }
 
-function sampleSurfaceLighting(ctx: CanvasRenderingContext2D, x: number, y: number): SurfaceLightingSample | undefined {
-  const centerX = Math.round(x);
-  const centerY = Math.round(y);
-  const left = Math.max(0, Math.min(ctx.canvas.width - 1, centerX - 4));
-  const top = Math.max(0, Math.min(ctx.canvas.height - 1, centerY - 4));
-  const sampleWidth = Math.max(1, Math.min(9, ctx.canvas.width - left));
-  const sampleHeight = Math.max(1, Math.min(9, ctx.canvas.height - top));
+function sampleSurfaceLighting(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  sourceFrameCanvas?: HTMLCanvasElement | null,
+): SurfaceLightingSample | undefined {
+  // Transform local mark point into TRUE screen coordinates (getImageData ignores canvas transform!)
+  const screenPoint = new DOMPoint(x, y).matrixTransform(ctx.getTransform());
+  const sampleCanvas = sourceFrameCanvas ?? ctx.canvas;
+  const sampleCtx = sourceFrameCanvas ? sourceFrameCanvas.getContext('2d') : ctx;
+  if (!sampleCtx) return undefined;
+  const centerX = Math.round(screenPoint.x);
+  const centerY = Math.round(screenPoint.y);
+  const left = Math.max(0, Math.min(sampleCanvas.width - 1, centerX - 6));
+  const top = Math.max(0, Math.min(sampleCanvas.height - 1, centerY - 6));
+  const sampleWidth = Math.max(1, Math.min(13, sampleCanvas.width - left));
+  const sampleHeight = Math.max(1, Math.min(13, sampleCanvas.height - top));
   try {
-    const pixels = ctx.getImageData(left, top, sampleWidth, sampleHeight).data;
+    const pixels = sampleCtx.getImageData(left, top, sampleWidth, sampleHeight).data;
     let red = 0;
     let green = 0;
     let blue = 0;
@@ -6557,6 +6593,7 @@ function drawCachedSurfaceWound(
   realisticBlend: boolean,
   particleBudget = 30,
   velocity: { x: number; y: number } = { x: 0, y: 0 },
+  sourceFrameCanvas?: HTMLCanvasElement | null,
 ): number {
   const hasInitialBurst = mark.vfx === 'blood' || mark.vfx === 'squibHit';
   if (hasInitialBurst && elapsed < 0.15) {
@@ -6566,75 +6603,60 @@ function drawCachedSurfaceWound(
   prepareStaticSurfaceWound(mark, width, height);
   const wound = staticSurfaceWoundBitmaps.get(mark.id);
   if (!wound) return 0;
-  const lighting = realisticBlend ? sampleSurfaceLighting(ctx, mark.x, mark.y) : undefined;
+  const lighting = realisticBlend ? sampleSurfaceLighting(ctx, mark.x, mark.y, sourceFrameCanvas) : undefined;
   const speed = Math.hypot(velocity.x, velocity.y);
-  const blurStep = speed > 20 ? Math.min(wound.extent * 0.16, speed / 30) : 0;
+  const blurStep = speed > 28 ? Math.min(wound.extent * 0.14, speed / 34) : 0;
+  const isDarkSurface = (lighting?.luminance ?? 0.45) < 0.28;
   ctx.save();
   if (blurStep > 0) {
-    ctx.filter = `blur(${Math.min(2.4, blurStep * 0.18)}px)`;
-    ctx.globalCompositeOperation = realisticBlend ? 'multiply' : 'source-over';
-    for (let index = 3; index >= 1; index -= 1) {
-      const trailAlpha = realisticBlend ? 0.085 / index : 0.12 / index;
-      ctx.globalAlpha = trailAlpha;
+    ctx.filter = `blur(${Math.min(2.0, blurStep * 0.16)}px)`;
+    ctx.globalCompositeOperation = realisticBlend && !isDarkSurface ? 'multiply' : 'source-over';
+    for (let index = 2; index >= 1; index -= 1) {
+      ctx.globalAlpha = 0.08 / index;
       ctx.drawImage(
         wound.canvas,
-        mark.x - wound.extent - velocity.x / 30 * index,
-        mark.y - wound.extent - velocity.y / 30 * index,
+        mark.x - wound.extent - velocity.x / 36 * index,
+        mark.y - wound.extent - velocity.y / 36 * index,
         wound.extent * 2,
         wound.extent * 2,
       );
     }
     ctx.filter = 'none';
   }
-  ctx.globalCompositeOperation = realisticBlend ? 'multiply' : 'source-over';
-  ctx.globalAlpha = realisticBlend
-    ? 0.72 + (lighting ? (1 - lighting.luminance) * 0.22 : 0)
-    : 1;
-  // Subtle organic edge displacement strips so blood/bullet holes conform to skin/cloth texture
-  const strips = mark.vfx === 'blood' || mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' || mark.vfx === 'bulletHole' ? 8 : 1;
-  const drawDisplacedWound = () => {
-    if (strips <= 1) {
-      ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
-      return;
-    }
-    const sourceStep = wound.canvas.height / strips;
-    const destStep = (wound.extent * 2) / strips;
-    const seed = mark.id * 13.7;
-    for (let s = 0; s < strips; s += 1) {
-      const wave = Math.sin(s * 1.15 + seed) * 1.15 + Math.cos(s * 2.1 + seed * 0.7) * 0.55;
-      ctx.drawImage(
-        wound.canvas,
-        0,
-        s * sourceStep,
-        wound.canvas.width,
-        sourceStep + 0.5,
-        mark.x - wound.extent + wave,
-        mark.y - wound.extent + s * destStep,
-        wound.extent * 2,
-        destStep + 0.5,
-      );
-    }
-  };
-  drawDisplacedWound();
+  // Crisp, single-piece surface-integrated composite (no wobbly jelly strips or pink sticker glow!)
   if (realisticBlend) {
-    // Inner depth contact shadow so craters and clots sit inside surface pores/fabric
-    ctx.globalCompositeOperation = 'multiply';
-    ctx.globalAlpha = 0.28;
-    ctx.filter = 'blur(1.4px)';
-    ctx.drawImage(wound.canvas, mark.x - wound.extent + 0.8, mark.y - wound.extent + 1, wound.extent * 2, wound.extent * 2);
-    ctx.filter = 'none';
-
-    ctx.globalCompositeOperation = 'soft-light';
-    ctx.globalAlpha = lighting ? 0.22 + (1 - lighting.luminance) * 0.12 : 0.26;
-    drawDisplacedWound();
-    ctx.globalCompositeOperation = 'overlay';
-    ctx.globalAlpha = lighting ? 0.24 + lighting.highlight * 0.16 : 0.24;
-    drawDisplacedWound();
-    if (lighting && lighting.highlight > 0.08) {
-      ctx.globalCompositeOperation = 'screen';
-      ctx.globalAlpha = Math.min(0.14, lighting.highlight * 0.18);
-      drawDisplacedWound();
+    if (isDarkSurface) {
+      // On dark clothes/shadows: subtle dark crimson absorption so wound reads naturally without vanishing
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 0.78;
+      ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.globalAlpha = 0.35;
+      ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+    } else {
+      // On skin/light fabric: true multiply soak lets underlying cloth folds & skin pores show right through!
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.globalAlpha = 0.88;
+      ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 0.34;
+      ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
     }
+    // Tiny scene-matched wet catchlight along real light direction (never a static pink oval)
+    if (lighting && lighting.highlight > 0.06 && (mark.vfx === 'blood' || mark.vfx === 'squibHit' || mark.vfx === 'arterialPump' || mark.vfx === 'faceWound')) {
+      const lx = mark.x + Math.max(-6, Math.min(6, lighting.highlightX));
+      const ly = mark.y + Math.max(-5, Math.min(5, lighting.highlightY));
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = Math.min(0.16, lighting.highlight * 0.24);
+      ctx.fillStyle = `rgb(${Math.min(255, Math.round(lighting.red * 0.9 + 30))}, ${Math.min(255, Math.round(lighting.green * 0.65 + 14))}, ${Math.min(255, Math.round(lighting.blue * 0.6 + 14))})`;
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, 4.2, 1.4, -0.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.drawImage(wound.canvas, mark.x - wound.extent, mark.y - wound.extent, wound.extent * 2, wound.extent * 2);
   }
   ctx.restore();
   return 0;
@@ -7144,7 +7166,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         }
         break;
       case 'bulletHole':
-        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0, velocity);
+        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0, velocity, sourceFrameCanvas);
         break;
       case 'teleport':
         if (e <= 1) drawTeleport(ctx, m.x, m.y, e, width, height);
@@ -7166,11 +7188,11 @@ export function drawVfxMarks(frame: VfxFrame): void {
         drawTelekinesis(ctx, m, e);
         break;
       case 'blood': {
-        bloodParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, bloodParticleBudget, velocity);
+        bloodParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, bloodParticleBudget, velocity, sourceFrameCanvas);
         break;
       }
       case 'arterialPump': {
-        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget), velocity);
+        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget), velocity, sourceFrameCanvas);
         const screenOrigin = new DOMPoint(m.x, m.y).matrixTransform(ctx.getTransform());
         const screenFloor = new DOMPoint(m.floorX ?? m.x, m.floorY ?? height * 0.84).matrixTransform(ctx.getTransform());
         ctx.save();
@@ -7194,7 +7216,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         drawPngOverlay(ctx, m, velocity, realisticBlend, frame.invalidate);
         break;
       case 'squibHit':
-        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget), velocity);
+        squibParticleBudget -= drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, Math.min(24, squibParticleBudget), velocity, sourceFrameCanvas);
         break;
       case 'zombieEyes':
       {
@@ -7209,7 +7231,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'greenVeins':
       case 'faceWound':
         ctx.translate(m.faceOffsetX ?? 0, m.faceOffsetY ?? 0);
-        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0, velocity);
+        drawCachedSurfaceWound(ctx, m, rawElapsed, width, height, realisticBlend, 0, velocity, sourceFrameCanvas);
         break;
       case 'energyBlade':
         if (e <= 2.8) drawEnergyBlade(ctx, m, e);

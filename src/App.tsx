@@ -1781,7 +1781,7 @@ export default function App() {
             z: pt.z,
             visibility: pt.visibility,
           })));
-          bodyPoseLandmarksRef.current = smoothPoseLandmarks(bodyPoseLandmarksRef.current, pixelPoses, 0.52);
+          bodyPoseLandmarksRef.current = smoothPoseLandmarks(bodyPoseLandmarksRef.current, pixelPoses, 0.86);
         } catch {
           // Keep last valid pose frame on transient decode errors
         }
@@ -2136,7 +2136,7 @@ export default function App() {
         }
       }
 
-      const activeSurfaceMarks = marksRef.current.filter((mark) => !mark.mochaTrack && !mark.bodyAnchor && !hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)
+      const activeSurfaceMarks = marksRef.current.filter((mark) => !mark.mochaTrack && !hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)
         && time >= mark.time
         && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY));
       const surfaceTargets = new Map<number, VfxSurfaceTarget>();
@@ -2145,7 +2145,7 @@ export default function App() {
         if (target) surfaceTargets.set(mark.id, target);
       }
       const shouldTrack = !autoTrackBusyRef.current && marksRef.current.some(
-        (mark) => !mark.mochaTrack && !mark.bodyAnchor && (usesMotionTracking(mark) || (!hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)))
+        (mark) => !mark.mochaTrack && (usesMotionTracking(mark) || (!hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)))
           && time >= mark.time
           && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY),
       );
@@ -2340,6 +2340,7 @@ export default function App() {
 
       const bodyTargets = new Map<number, BodyVfxTarget>();
       if (bodyPoseLandmarksRef.current.length > 0) {
+        const hybridSnapLimit = Math.max(22, Math.min(w, h) * 0.048);
         for (const mark of frameMarks) {
           if (!mark.bodyAnchor || mark.mochaTrack || hasVfxMotionKeyframes(mark) || time < mark.time) continue;
           let tracker = bodyTrackersRef.current.get(mark.id);
@@ -2352,7 +2353,23 @@ export default function App() {
           tracker.centerX = pose.centerX;
           tracker.centerY = pose.centerY;
           const resolved = resolveBodyVfxAnchor(pose.landmarks, mark.bodyAnchor);
-          if (resolved) bodyTargets.set(mark.id, resolved);
+          if (!resolved) continue;
+          // Hybrid AI-Body + Optical-Pixel Lock: if the local shirt/skin patch tracker is high-confidence
+          // and stays close to the AI skeleton anchor, snap tightly to the real fabric/skin pixels (kills breathing drift & lag!)
+          const surface = surfaceTargets.get(mark.id);
+          if (surface && surface.confidence >= 0.58) {
+            const dist = Math.hypot(surface.x - resolved.x, surface.y - resolved.y);
+            if (dist <= hybridSnapLimit) {
+              const weight = 0.78 * Math.min(1, (surface.confidence - 0.5) / 0.35);
+              bodyTargets.set(mark.id, {
+                ...resolved,
+                x: resolved.x + (surface.x - resolved.x) * weight,
+                y: resolved.y + (surface.y - resolved.y) * weight,
+              });
+              continue;
+            }
+          }
+          bodyTargets.set(mark.id, resolved);
         }
       }
 
@@ -3884,7 +3901,7 @@ export default function App() {
           bodyAnchor = createBodyVfxAnchor(bodyPoseLandmarksRef.current, normalizedX, normalizedY, canvas.width, canvas.height) ?? undefined;
         }
       }
-      const surfaceTrack = shouldSurfaceTrack && !bodyAnchor && trackingFrame
+      const surfaceTrack = shouldSurfaceTrack && trackingFrame
         ? createOpticalSurfaceAnchor(trackingFrame, normalizedX, normalizedY, activeVfx) ?? undefined
         : undefined;
       const maxRemaining = Math.max(0.2, duration - placementTime);
