@@ -18,6 +18,7 @@ import {
   createInitialOpticalSurfaceState,
   createOpticalSurfaceAnchor,
   createSurfaceLumaPyramid,
+  drawVfxMarks,
   prepareStaticSurfaceWound,
   retainStaticSurfaceWounds,
   captureMotionEchoFrame,
@@ -70,7 +71,24 @@ import {
   type BackgroundChangerSettings,
   type QualityEnhancerSettings,
 } from './fx/postProcessor';
-import { playMuzzleCategorySound } from './fx/sound';
+import { playActionPack50Sound, playMuzzleCategorySound } from './fx/sound';
+import {
+  disposeMochaSession,
+  getLoadedOpenCv,
+  initMochaOpenCvSession,
+  interpolateMochaQuad,
+  loadOpenCvFromCdn,
+  orderQuadCorners,
+  quadBounds,
+  stepMochaOpenCvSession,
+  warpEffectCanvasByQuad,
+  warpEffectFallbackQuad,
+  type MochaOpenCvSession,
+  type MochaPoint,
+  type MochaQuad,
+  type MochaTrackRecord,
+} from './fx/mochaOpenCvTracker';
+import type { ActionPack50Preset } from './fx/actionPack50';
 import { bakeOcclusionMasks, generateSmartMotionTrack } from './fx/tracker';
 import {
   createCinemaCompositorState,
@@ -1026,6 +1044,24 @@ export default function App() {
   const [activeFiringAngle, setActiveFiringAngle] = useState<FiringAngle>('right');
   const [activeHollywoodPreset, setActiveHollywoodPreset] = useState<HollywoodVfxPreset | null>(null);
   const [selectedMuzzlePresetId, setSelectedMuzzlePresetId] = useState<string | null>(null);
+  const [selectedAction50Preset, setSelectedAction50Preset] = useState<ActionPack50Preset | null>(null);
+  const selectedAction50Ref = useRef<ActionPack50Preset | null>(null);
+  selectedAction50Ref.current = selectedAction50Preset;
+  const [mochaOpenCvStatus, setMochaOpenCvStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(() => (getLoadedOpenCv() ? 'ready' : 'idle'));
+  const [mochaDrawMode, setMochaDrawMode] = useState(false);
+  const [mochaDraftCorners, setMochaDraftCorners] = useState<MochaPoint[]>([]);
+  const [mochaTrackingMarkId, setMochaTrackingMarkId] = useState<number | null>(null);
+  const [mochaStatusMessage, setMochaStatusMessage] = useState('');
+  const mochaDrawModeRef = useRef(false);
+  mochaDrawModeRef.current = mochaDrawMode;
+  const mochaDraftCornersRef = useRef<MochaPoint[]>([]);
+  mochaDraftCornersRef.current = mochaDraftCorners;
+  const mochaCursorPointRef = useRef<MochaPoint | null>(null);
+  const mochaTrackingMarkIdRef = useRef<number | null>(null);
+  mochaTrackingMarkIdRef.current = mochaTrackingMarkId;
+  const mochaSessionsRef = useRef<Map<number, MochaOpenCvSession>>(new Map());
+  const mochaEffectCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const mochaWarpCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [activeEyeVfxMode, setActiveEyeVfxMode] = useState<EyeVfxMode>('fire');
   const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
   const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
@@ -1966,7 +2002,95 @@ export default function App() {
         ctx.restore();
       }
 
-      const activeSurfaceMarks = marksRef.current.filter((mark) => !hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)
+      const captureCleanCanvas = (): HTMLCanvasElement | null => {
+        if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
+        let cleanCanvas = cleanVideoCanvasRef.current;
+        if (!cleanCanvas) {
+          cleanCanvas = document.createElement('canvas');
+          cleanVideoCanvasRef.current = cleanCanvas;
+        }
+        if (cleanCanvas.width !== w || cleanCanvas.height !== h) {
+          cleanCanvas.width = w;
+          cleanCanvas.height = h;
+        }
+        const cleanCtx = cleanCanvas.getContext('2d');
+        if (!cleanCtx) return null;
+        cleanCtx.setTransform(1, 0, 0, 1, 0, 0);
+        cleanCtx.clearRect(0, 0, w, h);
+        cleanCtx.drawImage(video, 0, 0, w, h);
+        return cleanCanvas;
+      };
+
+      // Step Mocha Pro OpenCV.js planar tracking synced with requestAnimationFrame (clean video frame, zero shake/zoom/VFX)
+      const activeMochaId = mochaTrackingMarkIdRef.current;
+      if (activeMochaId !== null && !isExportingRef.current) {
+        const cv = getLoadedOpenCv();
+        const session = mochaSessionsRef.current.get(activeMochaId);
+        const cleanCanvas = captureCleanCanvas();
+        if (cv && session && cleanCanvas && Math.abs(time - session.lastTime) >= 0.008) {
+          const step = stepMochaOpenCvSession(cv, cleanCanvas, session, time);
+          if (step.lost) {
+            video.pause();
+            setIsPlaying(false);
+            disposeMochaSession(session);
+            mochaSessionsRef.current.delete(activeMochaId);
+            mochaTrackingMarkIdRef.current = null;
+            setMochaTrackingMarkId(null);
+            setMochaStatusMessage(step.reason ?? 'Se perdieron los puntos de tracking. Vuelve a dibujar el cuadro.');
+            setVfxMarks((previous) => previous.map((candidate) => (
+              candidate.id === activeMochaId && candidate.mochaTrack
+                ? {
+                    ...candidate,
+                    mochaTrack: {
+                      ...candidate.mochaTrack,
+                      status: 'lost',
+                      trackedPoints: step.trackedPoints,
+                      lostReason: step.reason ?? 'Puntos perdidos',
+                    },
+                  }
+                : candidate
+            )));
+            renderDirtyRef.current = true;
+          } else {
+            const newKf = {
+              time,
+              quad: step.quad.map((p) => ({ x: p.x, y: p.y })) as MochaQuad,
+              trackedPoints: step.trackedPoints,
+            };
+            const liveMark = marksRef.current.find((candidate) => candidate.id === activeMochaId);
+            if (liveMark?.mochaTrack) {
+              const filtered = liveMark.mochaTrack.keyframes.filter((kf) => Math.abs(kf.time - time) >= 0.015);
+              filtered.push(newKf);
+              filtered.sort((a, b) => a.time - b.time);
+              liveMark.mochaTrack = {
+                ...liveMark.mochaTrack,
+                status: 'tracking',
+                trackedPoints: step.trackedPoints,
+                lostReason: undefined,
+                keyframes: filtered,
+              };
+            }
+            setVfxMarks((previous) => previous.map((candidate) => {
+              if (candidate.id !== activeMochaId || !candidate.mochaTrack) return candidate;
+              const filtered = candidate.mochaTrack.keyframes.filter((kf) => Math.abs(kf.time - time) >= 0.015);
+              filtered.push(newKf);
+              filtered.sort((a, b) => a.time - b.time);
+              return {
+                ...candidate,
+                mochaTrack: {
+                  ...candidate.mochaTrack,
+                  status: 'tracking',
+                  trackedPoints: step.trackedPoints,
+                  lostReason: undefined,
+                  keyframes: filtered,
+                },
+              };
+            }));
+          }
+        }
+      }
+
+      const activeSurfaceMarks = marksRef.current.filter((mark) => !mark.mochaTrack && !hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)
         && time >= mark.time
         && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY));
       const surfaceTargets = new Map<number, VfxSurfaceTarget>();
@@ -1975,7 +2099,7 @@ export default function App() {
         if (target) surfaceTargets.set(mark.id, target);
       }
       const shouldTrack = !autoTrackBusyRef.current && marksRef.current.some(
-        (mark) => (usesMotionTracking(mark) || (!hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)))
+        (mark) => !mark.mochaTrack && (usesMotionTracking(mark) || (!hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)))
           && time >= mark.time
           && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY),
       );
@@ -1984,9 +2108,14 @@ export default function App() {
         !mark.surfaceTrack && !opticalSurfaceAnchorsRef.current.has(mark.id)
         || !opticalSurfaceTrackersRef.current.has(mark.id));
       if (shouldTrack && ((!trackingFrame || trackingFrame.time !== time) || hasUninitializedSurface)) {
-        const image = chromaActive && latestPreKeyFrameRef.current?.time === time
-          ? latestPreKeyFrameRef.current.image
-          : ctx.getImageData(0, 0, w, h);
+        // Always capture from the clean raw <video> frame so camera shake, recoil, zoom, LUTs, and VFX never poison tracking!
+        const cleanCanvas = captureCleanCanvas();
+        const cleanCtx = cleanCanvas?.getContext('2d') ?? null;
+        const image = cleanCtx
+          ? cleanCtx.getImageData(0, 0, w, h)
+          : chromaActive && latestPreKeyFrameRef.current?.time === time
+            ? latestPreKeyFrameRef.current.image
+            : ctx.getImageData(0, 0, w, h);
         trackingFrame = { image, time };
         latestTrackingFrameRef.current = trackingFrame;
 
@@ -2194,6 +2323,9 @@ export default function App() {
         }
       }
 
+      const mochaMarks = frameMarks.filter((mark) => !!mark.mochaTrack);
+      const skipMochaIds = mochaMarks.length > 0 ? new Set(mochaMarks.map((mark) => mark.id)) : undefined;
+
       cinemaCompositorRef.current ??= createCinemaCompositorState(w, h);
       renderCinemaCompositeFrame(cinemaCompositorRef.current, {
         ctx,
@@ -2239,8 +2371,74 @@ export default function App() {
         backgroundMedia: chromaBackgroundMediaRef.current,
         qualityEnhancer: qualityEnhancerRef.current,
         cinemaPacks: cinemaPacksRef.current,
+        skipMochaIds,
         invalidate: () => { renderDirtyRef.current = true; },
       });
+
+      // Composite OpenCV.js Mocha Pro warpPerspective effects on top of the frame (used for BOTH live preview AND video export!)
+      if (mochaMarks.length > 0) {
+        let effectCanvas = mochaEffectCanvasRef.current;
+        if (!effectCanvas) {
+          effectCanvas = document.createElement('canvas');
+          mochaEffectCanvasRef.current = effectCanvas;
+        }
+        if (effectCanvas.width !== w || effectCanvas.height !== h) {
+          effectCanvas.width = w;
+          effectCanvas.height = h;
+        }
+        let warpCanvas = mochaWarpCanvasRef.current;
+        if (!warpCanvas) {
+          warpCanvas = document.createElement('canvas');
+          mochaWarpCanvasRef.current = warpCanvas;
+        }
+        if (warpCanvas.width !== w || warpCanvas.height !== h) {
+          warpCanvas.width = w;
+          warpCanvas.height = h;
+        }
+        const effectCtx = effectCanvas.getContext('2d');
+        const cv = getLoadedOpenCv();
+        if (effectCtx) {
+          for (const mark of mochaMarks) {
+            const record = mark.mochaTrack;
+            if (!record) continue;
+            const rawElapsed = time - mark.time;
+            const maxDur = mark.duration ?? Number.POSITIVE_INFINITY;
+            if (rawElapsed < 0 || rawElapsed > maxDur) continue;
+            const bounds = quadBounds(record.initialQuad);
+            const centeredMark: VfxMark = {
+              ...mark,
+              x: bounds.cx,
+              y: bounds.cy,
+              mochaTrack: undefined,
+            };
+            effectCtx.setTransform(1, 0, 0, 1, 0, 0);
+            effectCtx.clearRect(0, 0, w, h);
+            drawVfxMarks({
+              ctx: effectCtx,
+              width: w,
+              height: h,
+              marks: [centeredMark],
+              videoTime: time,
+              showSelection: false,
+              automaticEffectIntegration: automaticEffectIntegrationRef.current,
+              subjectMask: subjectMaskCanvasRef.current,
+              faceLandmarks: faceLandmarksRef.current,
+              poseLandmarks: poseLandmarksRef.current,
+              muzzleRelightingEnabled: muzzleRelightingEnabledRef.current,
+            });
+            const dstQuad = interpolateMochaQuad(record, time);
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            if (cv && warpEffectCanvasByQuad(cv, effectCanvas, warpCanvas, record.initialQuad, dstQuad)) {
+              ctx.drawImage(warpCanvas, 0, 0, w, h);
+            } else {
+              warpEffectFallbackQuad(ctx, effectCanvas, record.initialQuad, dstQuad);
+            }
+            ctx.restore();
+          }
+        }
+      }
+
       const exportState = exportStateRef.current;
       if (exportState) drawExportFrame(canvas, exportState.canvas);
       const preview = previewCanvasRef.current;
@@ -2303,6 +2501,74 @@ export default function App() {
             previewContext.lineWidth = 2;
             previewContext.stroke();
             previewContext.restore();
+          }
+
+          // Preview-only Mocha Pro 4-corner planar quad overlay (never baked into exported video)
+          if (!isExportingRef.current) {
+            const drawQuadOverlay = (
+              quad: MochaPoint[],
+              color: string,
+              fillColor: string,
+              dashed: boolean,
+              labelPrefix?: string,
+            ) => {
+              if (quad.length === 0) return;
+              previewContext.save();
+              previewContext.scale(previewScale, previewScale);
+              previewContext.strokeStyle = color;
+              previewContext.fillStyle = fillColor;
+              previewContext.lineWidth = 2;
+              if (dashed) previewContext.setLineDash([7, 5]);
+              previewContext.beginPath();
+              previewContext.moveTo(quad[0]!.x, quad[0]!.y);
+              for (let i = 1; i < quad.length; i += 1) {
+                previewContext.lineTo(quad[i]!.x, quad[i]!.y);
+              }
+              if (quad.length === 4) {
+                previewContext.closePath();
+                previewContext.fill();
+              } else if (quad.length < 4 && mochaCursorPointRef.current) {
+                previewContext.lineTo(mochaCursorPointRef.current.x, mochaCursorPointRef.current.y);
+              }
+              previewContext.stroke();
+              previewContext.setLineDash([]);
+              const cornerNames = ['TL', 'TR', 'BR', 'BL'];
+              quad.forEach((pt, idx) => {
+                previewContext.beginPath();
+                previewContext.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
+                previewContext.fillStyle = '#0f172a';
+                previewContext.fill();
+                previewContext.lineWidth = 2;
+                previewContext.strokeStyle = color;
+                previewContext.stroke();
+                previewContext.font = 'bold 10px ui-monospace, SFMono-Regular, monospace';
+                previewContext.fillStyle = '#ffffff';
+                previewContext.fillText(labelPrefix ?? cornerNames[idx] ?? `${idx + 1}`, pt.x + 9, pt.y - 7);
+              });
+              previewContext.restore();
+            };
+
+            if (mochaDrawModeRef.current) {
+              drawQuadOverlay(
+                mochaDraftCornersRef.current,
+                '#22d3ee',
+                'rgba(34, 211, 238, 0.14)',
+                true,
+              );
+            } else {
+              const selId = selectedVfxMarkIdRef.current;
+              const selMark = selId !== null ? marksRef.current.find((m) => m.id === selId) : undefined;
+              if (selMark?.mochaTrack) {
+                const liveQuad = interpolateMochaQuad(selMark.mochaTrack, time);
+                const isLost = selMark.mochaTrack.status === 'lost';
+                drawQuadOverlay(
+                  liveQuad,
+                  isLost ? '#f59e0b' : '#a78bfa',
+                  isLost ? 'rgba(245, 158, 11, 0.12)' : 'rgba(167, 139, 250, 0.10)',
+                  isLost,
+                );
+              }
+            }
           }
         }
       }
@@ -3352,7 +3618,12 @@ export default function App() {
       const cy = ((y - rect.top) / rect.height) * canvas.height;
       const normalizedX = Math.max(0, Math.min(canvas.width, cx));
       const normalizedY = Math.max(0, Math.min(canvas.height, cy));
-      const initialScale = pngOverlay ? Math.min(1, 280 / Math.max(pngOverlay.width, pngOverlay.height)) : 1;
+      const active50 = selectedAction50Ref.current;
+      const initialScale = pngOverlay
+        ? Math.min(1, 280 / Math.max(pngOverlay.width, pngOverlay.height))
+        : active50 && active50.vfx === activeVfx
+          ? active50.scale
+          : 1;
       const shouldSurfaceTrack = cinemaPacksRef.current.mochaPowerMesh.enabled && isOpticalSurfaceTrackableVfx(activeVfx);
       const shouldMotionTrack = (!shouldSurfaceTrack && automaticEffectIntegration && isMotionTrackableVfx(activeVfx))
         || (activeVfx === 'objectRemoval' && motionTrackEnabled && isMotionTrackableVfx(activeVfx));
@@ -3421,7 +3692,10 @@ export default function App() {
       const surfaceTrack = shouldSurfaceTrack && trackingFrame
         ? createOpticalSurfaceAnchor(trackingFrame, normalizedX, normalizedY, activeVfx) ?? undefined
         : undefined;
-      const markDuration = getVfxDefaultDuration(activeVfx, Math.max(0.2, duration - placementTime));
+      const maxRemaining = Math.max(0.2, duration - placementTime);
+      const markDuration = active50 && active50.vfx === activeVfx
+        ? Math.min(maxRemaining, active50.duration)
+        : getVfxDefaultDuration(activeVfx, maxRemaining);
       const mark: VfxMark = {
         id: ++vfxIdCounter.current,
         vfx: activeVfx,
@@ -3499,7 +3773,10 @@ export default function App() {
         });
         trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
       }
-      if (mark.vfx === 'muzzle' && mark.muzzlePresetId) {
+      if (selectedAction50Ref.current && selectedAction50Ref.current.vfx === mark.vfx) {
+        const a50 = selectedAction50Ref.current;
+        playActionPack50Sound({ soundType: a50.soundType, weapon: a50.weapon, burstMode: a50.burstMode, seed: a50.seed, tag: a50.tag });
+      } else if (mark.vfx === 'muzzle' && mark.muzzlePresetId) {
         const mp = getMuzzlePresetById(mark.muzzlePresetId);
         if (mp) playMuzzleCategorySound(mp.category, mp.weapon, mp.seed, mark.burstMode);
         else playVfxSound(mark.vfx, mark.weapon, activeHollywoodPreset?.seed ?? 0, activeHollywoodPreset?.family ?? '', mark.burstMode);
@@ -3517,6 +3794,13 @@ export default function App() {
   );
 
   const clearVfxMarks = () => {
+    mochaSessionsRef.current.forEach((session) => disposeMochaSession(session));
+    mochaSessionsRef.current.clear();
+    mochaTrackingMarkIdRef.current = null;
+    setMochaTrackingMarkId(null);
+    setMochaDrawMode(false);
+    setMochaDraftCorners([]);
+    setMochaStatusMessage('');
     setVfxMarks([]);
     setSelectedVfxMarkId(null);
     setPendingKeyframePathMarkId(null);
@@ -3529,6 +3813,215 @@ export default function App() {
     opticalSurfaceTrackersRef.current.clear();
     surfaceTargetsRef.current.clear();
   };
+
+  const ensureMochaOpenCvLoaded = useCallback(async () => {
+    const existing = getLoadedOpenCv();
+    if (existing) {
+      setMochaOpenCvStatus('ready');
+      return existing;
+    }
+    setMochaOpenCvStatus('loading');
+    setMochaStatusMessage('Cargando OpenCV.js desde CDN para planar tracking...');
+    try {
+      const cv = await loadOpenCvFromCdn();
+      setMochaOpenCvStatus('ready');
+      return cv;
+    } catch (err) {
+      setMochaOpenCvStatus('error');
+      setMochaStatusMessage(err instanceof Error ? err.message : 'No se pudo cargar OpenCV.js desde CDN.');
+      return null;
+    }
+  }, []);
+
+  const captureCleanFrameCanvasNow = useCallback((): HTMLCanvasElement | null => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
+    let cleanCanvas = cleanVideoCanvasRef.current;
+    if (!cleanCanvas) {
+      cleanCanvas = document.createElement('canvas');
+      cleanVideoCanvasRef.current = cleanCanvas;
+    }
+    if (cleanCanvas.width !== canvas.width || cleanCanvas.height !== canvas.height) {
+      cleanCanvas.width = canvas.width;
+      cleanCanvas.height = canvas.height;
+    }
+    const cleanCtx = cleanCanvas.getContext('2d');
+    if (!cleanCtx) return null;
+    cleanCtx.setTransform(1, 0, 0, 1, 0, 0);
+    cleanCtx.clearRect(0, 0, canvas.width, canvas.height);
+    cleanCtx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return cleanCanvas;
+  }, []);
+
+  const startMochaDrawQuad = useCallback(() => {
+    if (selectedVfxMarkIdRef.current === null) return;
+    const video = videoRef.current;
+    if (video) {
+      video.pause();
+      setIsPlaying(false);
+    }
+    setMochaDraftCorners([]);
+    setMochaDrawMode(true);
+    setMochaStatusMessage('Haz clic en 4 esquinas sobre la superficie (ej. pecho) para crear el plano.');
+    void ensureMochaOpenCvLoaded();
+    renderDirtyRef.current = true;
+  }, [ensureMochaOpenCvLoaded]);
+
+  const cancelMochaDrawQuad = useCallback(() => {
+    setMochaDrawMode(false);
+    setMochaDraftCorners([]);
+    mochaCursorPointRef.current = null;
+    setMochaStatusMessage('');
+    renderDirtyRef.current = true;
+  }, []);
+
+  const handleMochaCanvasCornerClick = useCallback(async (clientX: number, clientY: number): Promise<boolean> => {
+    if (!mochaDrawModeRef.current) return false;
+    const selectedId = selectedVfxMarkIdRef.current;
+    const video = videoRef.current;
+    if (selectedId === null || !video) return false;
+    const point = canvasPoint(clientX, clientY);
+    if (!point) return true;
+    const nextCorners = [...mochaDraftCornersRef.current, point];
+    setMochaDraftCorners(nextCorners);
+    renderDirtyRef.current = true;
+    if (nextCorners.length < 4) {
+      setMochaStatusMessage(`Esquina ${nextCorners.length}/4 colocada. Faltan ${4 - nextCorners.length}.`);
+      return true;
+    }
+
+    setMochaDrawMode(false);
+    setMochaDraftCorners([]);
+    mochaCursorPointRef.current = null;
+    const ordered = orderQuadCorners(nextCorners);
+    const bounds = quadBounds(ordered);
+    const anchorTime = video.currentTime;
+    const cleanCanvas = captureCleanFrameCanvasNow();
+    const cv = await ensureMochaOpenCvLoaded();
+    if (!cv || !cleanCanvas) {
+      setMochaStatusMessage('No se pudo inicializar el plano: verifica OpenCV.js CDN y que el video tenga un frame cargado.');
+      return true;
+    }
+    const prevSession = mochaSessionsRef.current.get(selectedId);
+    if (prevSession) disposeMochaSession(prevSession);
+    const init = initMochaOpenCvSession(cv, cleanCanvas, ordered, anchorTime);
+    if (!init.session) {
+      setMochaStatusMessage(init.error ?? 'No se encontraron suficientes puntos dentro del cuadro.');
+      return true;
+    }
+    mochaSessionsRef.current.set(selectedId, init.session);
+    const record: MochaTrackRecord = {
+      initialQuad: ordered,
+      anchorTime,
+      status: 'ready',
+      trackedPoints: init.pointCount,
+      keyframes: [{ time: anchorTime, quad: ordered, trackedPoints: init.pointCount }],
+    };
+    setVfxMarks((previous) => previous.map((candidate) => (
+      candidate.id === selectedId
+        ? {
+            ...candidate,
+            x: bounds.cx,
+            y: bounds.cy,
+            mochaTrack: record,
+          }
+        : candidate
+    )));
+    setMochaStatusMessage(`Plano listo con ${init.pointCount} puntos (goodFeaturesToTrack). Pulsa Track.`);
+    renderDirtyRef.current = true;
+    return true;
+  }, [captureCleanFrameCanvasNow, ensureMochaOpenCvLoaded]);
+
+  const startMochaTrack = useCallback(async () => {
+    const selectedId = selectedVfxMarkIdRef.current;
+    const video = videoRef.current;
+    if (selectedId === null || !video) return;
+    const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
+    if (!mark?.mochaTrack) return;
+    const cv = await ensureMochaOpenCvLoaded();
+    if (!cv) return;
+    const cleanCanvas = captureCleanFrameCanvasNow();
+    if (!cleanCanvas) return;
+
+    let session = mochaSessionsRef.current.get(selectedId);
+    if (!session || Math.abs(session.lastTime - video.currentTime) > 0.12) {
+      if (session) disposeMochaSession(session);
+      const baseQuad = interpolateMochaQuad(mark.mochaTrack, video.currentTime);
+      const init = initMochaOpenCvSession(cv, cleanCanvas, baseQuad, video.currentTime);
+      if (!init.session) {
+        setMochaStatusMessage(init.error ?? 'No se encontraron puntos suficientes para rastrear.');
+        setVfxMarks((previous) => previous.map((candidate) => (
+          candidate.id === selectedId && candidate.mochaTrack
+            ? { ...candidate, mochaTrack: { ...candidate.mochaTrack, status: 'lost', trackedPoints: init.pointCount, lostReason: init.error } }
+            : candidate
+        )));
+        return;
+      }
+      session = init.session;
+      mochaSessionsRef.current.set(selectedId, session);
+    }
+
+    mochaTrackingMarkIdRef.current = selectedId;
+    setMochaTrackingMarkId(selectedId);
+    setMochaStatusMessage(`Tracking Mocha activo (${session.prevPts.length} puntos LK · RANSAC)...`);
+    setVfxMarks((previous) => previous.map((candidate) => (
+      candidate.id === selectedId && candidate.mochaTrack
+        ? { ...candidate, mochaTrack: { ...candidate.mochaTrack, status: 'tracking', lostReason: undefined } }
+        : candidate
+    )));
+    try {
+      await video.play();
+      setIsPlaying(true);
+    } catch {
+      setMochaStatusMessage('Reproduce el video manualmente o pulsa Play para avanzar el tracking.');
+    }
+    renderDirtyRef.current = true;
+  }, [captureCleanFrameCanvasNow, ensureMochaOpenCvLoaded]);
+
+  const stopMochaTrack = useCallback(() => {
+    const activeId = mochaTrackingMarkIdRef.current;
+    const video = videoRef.current;
+    if (video) {
+      video.pause();
+      setIsPlaying(false);
+    }
+    if (activeId !== null) {
+      const session = mochaSessionsRef.current.get(activeId);
+      if (session) {
+        disposeMochaSession(session);
+        mochaSessionsRef.current.delete(activeId);
+      }
+      setVfxMarks((previous) => previous.map((candidate) => (
+        candidate.id === activeId && candidate.mochaTrack
+          ? { ...candidate, mochaTrack: { ...candidate.mochaTrack, status: 'paused' } }
+          : candidate
+      )));
+      setMochaStatusMessage('Tracking detenido. Keyframes guardados para vista previa y exportación.');
+    }
+    mochaTrackingMarkIdRef.current = null;
+    setMochaTrackingMarkId(null);
+    renderDirtyRef.current = true;
+  }, []);
+
+  const clearMochaTrack = useCallback(() => {
+    const selectedId = selectedVfxMarkIdRef.current;
+    if (selectedId === null) return;
+    const session = mochaSessionsRef.current.get(selectedId);
+    if (session) {
+      disposeMochaSession(session);
+      mochaSessionsRef.current.delete(selectedId);
+    }
+    if (mochaTrackingMarkIdRef.current === selectedId) {
+      mochaTrackingMarkIdRef.current = null;
+      setMochaTrackingMarkId(null);
+    }
+    setVfxMarks((previous) => previous.map((candidate) => (
+      candidate.id === selectedId ? { ...candidate, mochaTrack: undefined } : candidate
+    )));
+    setMochaStatusMessage('');
+    renderDirtyRef.current = true;
+  }, []);
 
   const canvasPoint = (clientX: number, clientY: number): { x: number; y: number } | null => {
     const canvas = canvasRef.current;
@@ -4158,6 +4651,7 @@ export default function App() {
   };
 
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (mochaDrawModeRef.current) return;
     if (titlePlacementArmedRef.current) {
       if (isAutoEditing || isExporting || event.button !== 0) return;
       const point = canvasPointWithoutCamera(event.clientX, event.clientY);
@@ -4226,6 +4720,11 @@ export default function App() {
   };
 
   const handleCanvasPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (mochaDrawModeRef.current) {
+      mochaCursorPointRef.current = canvasPoint(event.clientX, event.clientY);
+      renderDirtyRef.current = true;
+      return;
+    }
     const draft = objectRemovalDraftRef.current;
     if (!draft || draft.pointerId !== event.pointerId) {
       updateMarkDrag(event);
@@ -5584,6 +6083,7 @@ export default function App() {
           onMuzzlePresetSelect={(preset: MuzzlePreset500 | null) => {
             setSelectedMuzzlePresetId(preset?.id ?? null);
             if (preset) {
+              setSelectedAction50Preset(null);
               setActiveHollywoodPreset(null);
               setActiveVfx('muzzle');
               setActiveWeapon(preset.weapon);
@@ -5615,6 +6115,40 @@ export default function App() {
             setCinemaPacks(normalizeCinemaPacks(DEFAULT_CINEMA_PACKS));
             renderDirtyRef.current = true;
           }}
+          selectedAction50Id={selectedAction50Preset?.id ?? null}
+          onAction50Select={(preset) => {
+            setSelectedAction50Preset(preset);
+            if (preset) {
+              setActiveHollywoodPreset(null);
+              setSelectedMuzzlePresetId(null);
+              setActiveVfx(preset.vfx);
+              if (preset.weapon) setActiveWeapon(preset.weapon);
+              if (preset.burstMode) setActiveBurstMode(preset.burstMode);
+              if (preset.firingAngle) setActiveFiringAngle(preset.firingAngle);
+              setAutomaticEffectIntegration(true);
+              playActionPack50Sound({
+                soundType: preset.soundType,
+                weapon: preset.weapon,
+                burstMode: preset.burstMode,
+                seed: preset.seed,
+                tag: preset.tag,
+              });
+            }
+          }}
+          mochaOpenCvStatus={mochaOpenCvStatus}
+          mochaDrawMode={mochaDrawMode}
+          mochaDraftCornerCount={mochaDraftCorners.length}
+          mochaIsTracking={mochaTrackingMarkId !== null && mochaTrackingMarkId === selectedVfxMarkId}
+          mochaIsLost={vfxMarks.find((m) => m.id === selectedVfxMarkId)?.mochaTrack?.status === 'lost'}
+          mochaHasQuad={!!vfxMarks.find((m) => m.id === selectedVfxMarkId)?.mochaTrack}
+          mochaTrackedPoints={vfxMarks.find((m) => m.id === selectedVfxMarkId)?.mochaTrack?.trackedPoints ?? 0}
+          mochaKeyframeCount={vfxMarks.find((m) => m.id === selectedVfxMarkId)?.mochaTrack?.keyframes.length ?? 0}
+          mochaStatusMessage={mochaStatusMessage}
+          onMochaStartDraw={startMochaDrawQuad}
+          onMochaCancelDraw={cancelMochaDrawQuad}
+          onMochaTrack={() => void startMochaTrack()}
+          onMochaStop={stopMochaTrack}
+          onMochaClearTrack={clearMochaTrack}
           motionTrackEnabled={motionTrackEnabled}
           automaticEffectIntegration={automaticEffectIntegration}
           muzzleRelightingEnabled={muzzleRelightingEnabled}
@@ -5648,6 +6182,7 @@ export default function App() {
           onPresetSelect={(preset) => {
             pendingKeyframePathRef.current = null;
             setPendingKeyframePathMarkId(null);
+            setSelectedAction50Preset(null);
             setActiveHollywoodPreset(preset);
             if (preset) {
               setAutomaticEffectIntegration(true);
@@ -5771,6 +6306,7 @@ export default function App() {
             setTitlePlacementArmed(false);
             setActiveVfx(id);
             setActiveHollywoodPreset(null);
+            setSelectedAction50Preset(null);
             if (id !== null) {
               setAutomaticEffectIntegration(true);
               setSelectedSegmentId(null);
@@ -5822,6 +6358,10 @@ export default function App() {
                     suppressCanvasClickRef.current = false;
                     return;
                   }
+                  if (mochaDrawModeRef.current) {
+                    void handleMochaCanvasCornerClick(e.clientX, e.clientY);
+                    return;
+                  }
                   if (applyPendingKeyframePathDestination(e.clientX, e.clientY)) return;
                   if (chromaEyedropperActive) {
                     handleCanvasColorSample(e.clientX, e.clientY);
@@ -5833,7 +6373,7 @@ export default function App() {
                 style={previewDisplaySize ? { width: `${previewDisplaySize.width}px`, height: `${previewDisplaySize.height}px` } : undefined}
                 className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
                   hasVideo ? 'block' : 'hidden'
-                } touch-none ${objectRemovalDraft || titlePlacementArmed ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
+                } touch-none ${mochaDrawMode || objectRemovalDraft || titlePlacementArmed ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
               />
               {isPreviewDragOver && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-black/45 text-sm font-semibold text-cyan-100">Suelta para cargar en la vista previa</div>}
               {!isFullscreen && (

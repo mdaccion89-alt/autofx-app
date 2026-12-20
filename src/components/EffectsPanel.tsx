@@ -5,7 +5,8 @@ import { ARTERIAL_BLOOD_WOUND_PRESETS, EYE_VFX_MODES, FIRING_ANGLES, HOLLYWOOD_V
 import { MUZZLE_CATEGORIES, filterMuzzlePresets, type MuzzleCategory, type MuzzlePreset500 } from '../fx/muzzlePresets';
 import { QUALITY_PRESETS, VIRTUAL_SCENES, type BackgroundChangerSettings, type QualityEnhancerSettings, type QualityPresetId, type VirtualSceneId } from '../fx/postProcessor';
 import { CINEMA_PACK_CATALOG, type CinemaPackId, type CinemaPackMeta, type CinemaPackSettings, type CinemaPacksState } from '../fx/cinemaPacks';
-import { playMuzzleCategorySound, STUDIO_AUDIO_PACK_CATALOG, type StudioAudioEngineId, type StudioAudioPackMeta, type StudioAudioPresetId, type StudioAudioSettings, type WeaponBurstMode, type WeaponId } from '../fx/sound';
+import { playActionPack50Sound, playMuzzleCategorySound, STUDIO_AUDIO_PACK_CATALOG, type StudioAudioEngineId, type StudioAudioPackMeta, type StudioAudioPresetId, type StudioAudioSettings, type WeaponBurstMode, type WeaponId } from '../fx/sound';
+import { ACTION_PACK_50_CATEGORIES, ACTION_PACK_50_PRESETS, type ActionPack50Category, type ActionPack50Preset } from '../fx/actionPack50';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
@@ -99,6 +100,22 @@ interface EffectsPanelProps {
   cinemaPacks: CinemaPacksState;
   onCinemaPackChange: (id: CinemaPackId, patch: Partial<CinemaPackSettings>) => void;
   onEnableAllCinemaPacks: () => void;
+  selectedAction50Id: string | null;
+  onAction50Select: (preset: ActionPack50Preset | null) => void;
+  mochaOpenCvStatus: 'idle' | 'loading' | 'ready' | 'error';
+  mochaDrawMode: boolean;
+  mochaDraftCornerCount: number;
+  mochaIsTracking: boolean;
+  mochaIsLost: boolean;
+  mochaHasQuad: boolean;
+  mochaTrackedPoints: number;
+  mochaKeyframeCount: number;
+  mochaStatusMessage: string;
+  onMochaStartDraw: () => void;
+  onMochaCancelDraw: () => void;
+  onMochaTrack: () => void;
+  onMochaStop: () => void;
+  onMochaClearTrack: () => void;
 }
 
 export type EffectsPanelTab = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio';
@@ -211,6 +228,22 @@ export default function EffectsPanel({
   cinemaPacks,
   onCinemaPackChange,
   onEnableAllCinemaPacks,
+  selectedAction50Id,
+  onAction50Select,
+  mochaOpenCvStatus,
+  mochaDrawMode,
+  mochaDraftCornerCount,
+  mochaIsTracking,
+  mochaIsLost,
+  mochaHasQuad,
+  mochaTrackedPoints,
+  mochaKeyframeCount,
+  mochaStatusMessage,
+  onMochaStartDraw,
+  onMochaCancelDraw,
+  onMochaTrack,
+  onMochaStop,
+  onMochaClearTrack,
 }: EffectsPanelProps) {
   const tab = activeTab;
   const pngOverlayInputRef = useRef<HTMLInputElement | null>(null);
@@ -220,6 +253,11 @@ export default function EffectsPanel({
   const [muzzleCategory, setMuzzleCategory] = useState<'all' | MuzzleCategory>('all');
   const [muzzleQuery, setMuzzleQuery] = useState('');
   const [muzzleLimit, setMuzzleLimit] = useState(24);
+  const [action50Category, setAction50Category] = useState<'all' | ActionPack50Category>('all');
+  const filteredAction50 = useMemo(
+    () => (action50Category === 'all' ? ACTION_PACK_50_PRESETS : ACTION_PACK_50_PRESETS.filter((item) => item.category === action50Category)),
+    [action50Category],
+  );
   const filteredMuzzles = useMemo(
     () => filterMuzzlePresets(muzzleCategory, muzzleQuery),
     [muzzleCategory, muzzleQuery],
@@ -333,6 +371,76 @@ export default function EffectsPanel({
               <button type="button" onClick={autoTrackBusy ? onCancelAutoTrack : onAutoTrackSelectedMark} disabled={!autoTrackBusy && !canAutoTrackSelectedMark} className="rounded-md border border-emerald-300/40 bg-emerald-500/10 px-3 py-2 text-left text-xs font-semibold text-emerald-100 transition enabled:hover:border-emerald-200 enabled:hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45">
                 {autoTrackBusy ? '✕ Cancelar AUTO VFX' : '⚡ Fijar al objetivo (AUTO VFX 4×4)'}
               </button>
+              <div className="rounded-md border border-violet-400/35 bg-violet-950/25 p-2.5">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-violet-200">Planar Track Mocha (OpenCV)</span>
+                  <span className={`rounded px-1.5 py-0.5 text-[9px] font-semibold ${
+                    mochaOpenCvStatus === 'ready'
+                      ? 'bg-emerald-500/20 text-emerald-200'
+                      : mochaOpenCvStatus === 'loading'
+                        ? 'bg-cyan-500/20 text-cyan-200'
+                        : mochaOpenCvStatus === 'error'
+                          ? 'bg-red-500/20 text-red-200'
+                          : 'bg-night-800 text-gray-400'
+                  }`}>
+                    {mochaOpenCvStatus === 'ready' ? 'CV LISTO' : mochaOpenCvStatus === 'loading' ? 'CARGANDO…' : mochaOpenCvStatus === 'error' ? 'ERROR CDN' : 'CDN'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={mochaDrawMode ? onMochaCancelDraw : onMochaStartDraw}
+                    disabled={!hasVideo || mochaIsTracking}
+                    className={`rounded-md border px-2.5 py-1.5 text-left text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                      mochaIsLost
+                        ? 'border-amber-400/70 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
+                        : mochaDrawMode
+                          ? 'border-cyan-300 bg-cyan-500/20 text-cyan-100'
+                          : 'border-violet-300/40 bg-night-900/80 text-violet-100 hover:border-violet-200'
+                    }`}
+                  >
+                    {mochaDrawMode
+                      ? `✕ Cancelar cuadro (${mochaDraftCornerCount}/4 esquinas)`
+                      : mochaIsLost
+                        ? '↺ Volver a dibujar cuadro'
+                        : mochaHasQuad
+                          ? '✎ Volver a dibujar cuadro (4 esquinas)'
+                          : '⬚ Dibujar cuadro (4 esquinas)'}
+                  </button>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={onMochaTrack}
+                      disabled={!hasVideo || !mochaHasQuad || mochaIsTracking || mochaDrawMode}
+                      className="rounded-md border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1.5 text-center text-[11px] font-semibold text-emerald-100 transition enabled:hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {mochaIsTracking ? '● Tracking…' : '▶ Track'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onMochaStop}
+                      disabled={!mochaIsTracking}
+                      className="rounded-md border border-rose-400/45 bg-rose-500/15 px-2.5 py-1.5 text-center text-[11px] font-semibold text-rose-100 transition enabled:hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      ■ Stop
+                    </button>
+                  </div>
+                  {mochaHasQuad && !mochaIsTracking && (
+                    <button
+                      type="button"
+                      onClick={onMochaClearTrack}
+                      className="rounded border border-night-600 bg-night-900/60 px-2 py-1 text-[10px] text-gray-300 transition hover:border-rose-400/40 hover:text-rose-200"
+                    >
+                      Quitar tracking planar ({mochaKeyframeCount} frames)
+                    </button>
+                  )}
+                </div>
+                <p className={`mt-1.5 text-[10px] leading-snug ${mochaIsLost ? 'font-medium text-amber-200' : 'text-gray-400'}`}>
+                  {mochaStatusMessage || (mochaHasQuad
+                    ? `Superficie fijada (${mochaTrackedPoints} puntos LK · ${mochaKeyframeCount} frames con warpPerspective).`
+                    : 'Dibuja 4 esquinas sobre la superficie (ej. pecho) y pulsa Track para deformar con homografía RANSAC.')}
+                </p>
+              </div>
               <p className="text-[10px] leading-relaxed text-gray-400">Al colocar un efecto se ancla automáticamente a los píxeles del objetivo. Pulsa “Fijar al objetivo” para hornear malla 4×4 y oclusión en todo el clip ({selectedMarkKeyframeCount} keyframe{selectedMarkKeyframeCount === 1 ? '' : 's'}).</p>
               {autoVfxStage !== 'idle' && (
                 <p className="text-[10px] font-medium text-cyan-100" role="status" aria-live="polite">
@@ -1035,6 +1143,62 @@ export default function EffectsPanel({
                   </div>
                 </div>
               )}
+            </div>
+            <div className="mb-4 rounded-lg border border-rose-400/35 bg-gradient-to-br from-rose-950/35 via-night-900 to-night-950 p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-widest text-rose-200">Pack 50 Acción Realista</h3>
+                  <p className="mt-0.5 text-[10px] text-gray-400">Sangre, impactos, fogonazos y casquillos con sonido real</p>
+                </div>
+                <span className="rounded-full bg-rose-400/15 px-2 py-0.5 text-[10px] font-semibold text-rose-200">{filteredAction50.length}</span>
+              </div>
+              <div className="mb-2 flex flex-wrap gap-1">
+                {ACTION_PACK_50_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setAction50Category(cat.id)}
+                    className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold transition ${
+                      action50Category === cat.id
+                        ? 'border-rose-300 bg-rose-400/20 text-white'
+                        : 'border-night-700 bg-night-900 text-gray-400 hover:border-rose-300/40'
+                    }`}
+                  >
+                    {cat.label} · {cat.count}
+                  </button>
+                ))}
+              </div>
+              <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                {filteredAction50.map((item) => {
+                  const active = selectedAction50Id === item.id;
+                  return (
+                    <div key={item.id} className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 transition ${active ? 'border-rose-300 bg-rose-400/20 text-white' : 'border-night-700 bg-night-900/70 text-gray-300 hover:border-rose-300/40'}`}>
+                      <button
+                        type="button"
+                        onClick={() => onAction50Select(active ? null : item)}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <span className="h-2 w-2 flex-shrink-0 rounded-full" style={{ backgroundColor: item.accent }} />
+                        <span className="min-w-0 flex-1 truncate text-[10px] font-semibold">
+                          #{String(item.index).padStart(2, '0')} {item.name}
+                        </span>
+                        <span className="flex-shrink-0 rounded bg-night-950/80 px-1 py-0.5 text-[8px] font-semibold text-gray-400">
+                          {item.tag}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => playActionPack50Sound({ soundType: item.soundType, weapon: item.weapon, burstMode: item.burstMode, seed: item.seed, tag: item.tag })}
+                        title="Probar sonido"
+                        aria-label={`Probar sonido de ${item.name}`}
+                        className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded border border-night-600 bg-night-950/70 text-gray-300 transition hover:border-rose-300/50 hover:text-white"
+                      >
+                        <Volume2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
             <div className="mb-4 rounded-lg border border-amber-400/35 bg-gradient-to-br from-amber-950/35 to-night-900 p-3">
               <div className="mb-2 flex items-center justify-between gap-2">

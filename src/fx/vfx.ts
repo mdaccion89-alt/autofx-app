@@ -1,5 +1,6 @@
 import { getBurstShotCount, getBurstShotInterval, playCloakShimmer, playEnergyBladeHum, playExplosion, playEyeVfxHum, playFireWrapWhoosh, playGunshot, playHeartbeatPump, playLightningCrack, playPresetAccent, playShockwave, playSquibImpact, playTelekinesis, playTeleport, type WeaponBurstMode, type WeaponId } from './sound';
 import { interpolatePlanarMesh, transformPlanarMesh } from './leoEngine.mjs';
+import type { MochaTrackRecord } from './mochaOpenCvTracker';
 import {
   drawArmFireWrapEffect,
   drawEyeVfxEffect,
@@ -575,6 +576,8 @@ export interface VfxMark {
   affine?: [number, number, number, number];
   /** Keeps live optical, pose, and face trackers from overriding authored keyframes. */
   keyframeMode?: boolean;
+  /** Baked OpenCV.js Mocha Pro 4-corner planar perspective track for warpPerspective compositing. */
+  mochaTrack?: MochaTrackRecord;
 }
 
 function keyframeValue(frame: VfxKeyframe, key: 'x' | 'y' | 'scale' | 'rotation', mark: VfxMark): number {
@@ -2527,7 +2530,17 @@ function fitOpticalSurfaceTransform(
     const b = h3 - h5 * h6;
     const d = h4 - h5 * h7;
     const determinant = a * d - b * c;
-    if ([a, b, c, d, h2, h5].every(Number.isFinite) && Math.abs(determinant) > 0.015 && Math.abs(determinant) < 16) {
+    const scaleX = Math.hypot(a, b);
+    const scaleY = Math.hypot(c, d);
+    const shearRatio = Math.max(scaleX, scaleY) / Math.max(0.001, Math.min(scaleX, scaleY));
+    if (
+      [a, b, c, d, h2, h5].every(Number.isFinite)
+      && determinant > 0.2
+      && determinant < 5.0
+      && scaleX > 0.4 && scaleX < 2.4
+      && scaleY > 0.4 && scaleY < 2.4
+      && shearRatio < 2.8
+    ) {
       return {
         x: anchor.centerX + h2,
         y: anchor.centerY + h5,
@@ -2552,7 +2565,17 @@ function fitOpticalSurfaceTransform(
   if (!affine) return null;
   const [a, c, tx, b, d, ty] = affine;
   const determinant = a * d - b * c;
-  if (![a, b, c, d, tx, ty].every(Number.isFinite) || Math.abs(determinant) < 0.015 || Math.abs(determinant) > 16) return null;
+  const scaleX = Math.hypot(a, b);
+  const scaleY = Math.hypot(c, d);
+  const shearRatio = Math.max(scaleX, scaleY) / Math.max(0.001, Math.min(scaleX, scaleY));
+  if (
+    ![a, b, c, d, tx, ty].every(Number.isFinite)
+    || determinant <= 0.2
+    || determinant >= 5.0
+    || scaleX < 0.4 || scaleX > 2.4
+    || scaleY < 0.4 || scaleY > 2.4
+    || shearRatio >= 2.8
+  ) return null;
   return {
     x: anchor.centerX + tx,
     y: anchor.centerY + ty,
@@ -6055,6 +6078,8 @@ export interface VfxFrame {
   poseLandmarks?: ArmPosePoint[][];
   sourceFrameCanvas?: HTMLCanvasElement | null;
   muzzleRelightingEnabled?: boolean;
+  /** IDs rendered via OpenCV.js Mocha warpPerspective overlay so they are not double-drawn flat. */
+  skipMochaIds?: ReadonlySet<number>;
   invalidate?: () => void;
 }
 
@@ -6991,16 +7016,17 @@ function compositeVfxMesh(
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx: outputContext, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, velocities, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [], poseLandmarks = [], sourceFrameCanvas } = frame;
+  const { ctx: outputContext, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, velocities, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [], poseLandmarks = [], sourceFrameCanvas, skipMochaIds } = frame;
   let ctx = outputContext;
   // The trajectories are derived from the playhead time and allocate no particle objects.
   // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
   let bloodParticleBudget = 120;
   let squibParticleBudget = 72;
   for (const sourceMark of marks) {
+    if (skipMochaIds?.has(sourceMark.id)) continue;
     const transform = getVfxMarkTransformAtTime(sourceMark, videoTime);
     const m = { ...sourceMark, ...transform };
-    const canUseTrackTargets = !hasVfxMotionKeyframes(sourceMark) && !isStaticLockedWoundVfx(sourceMark.vfx);
+    const canUseTrackTargets = !sourceMark.mochaTrack && !hasVfxMotionKeyframes(sourceMark) && !isStaticLockedWoundVfx(sourceMark.vfx);
     const surfaceTarget = canUseTrackTargets ? surfaceTargets?.get(sourceMark.id) : undefined;
     const bodyTarget = surfaceTarget || !canUseTrackTargets ? undefined : bodyTargets?.get(sourceMark.id);
     const keyframeVelocity = getVfxMarkVelocityAtTime(sourceMark, videoTime);

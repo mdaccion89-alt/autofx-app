@@ -81,6 +81,7 @@ export interface CinemaCompositeFrameOptions {
   backgroundMedia?: HTMLImageElement | HTMLVideoElement | null;
   qualityEnhancer?: QualityEnhancerSettings;
   cinemaPacks?: CinemaPacksState;
+  skipMochaIds?: ReadonlySet<number>;
   invalidate?: () => void;
 }
 
@@ -376,6 +377,7 @@ export function renderCinemaCompositeFrame(
     backgroundMedia,
     qualityEnhancer,
     cinemaPacks = DEFAULT_CINEMA_PACKS,
+    skipMochaIds,
     invalidate,
   } = options;
 
@@ -414,7 +416,7 @@ export function renderCinemaCompositeFrame(
   }
 
   // Step 2: Estimate per-frame depth field whenever marks or depth-driven cinema packs are active
-  const activeMarks = getActiveMarks(marks, videoTime);
+  const activeMarks = getActiveMarks(marks, videoTime).filter((m) => !skipMochaIds?.has(m.id));
   const needsDepth = activeMarks.length > 0 || resolvePack.enabled || blenderPack.enabled;
   const depthEstimate = needsDepth
     ? estimateDepthMap(
@@ -463,6 +465,7 @@ export function renderCinemaCompositeFrame(
         faceLandmarks,
         poseLandmarks,
         muzzleRelightingEnabled,
+        skipMochaIds,
         invalidate,
       });
     }
@@ -523,6 +526,7 @@ export function renderCinemaCompositeFrame(
       poseLandmarks,
       sourceFrameCanvas: hasCloak ? state.baseFrameCanvas : null,
       muzzleRelightingEnabled,
+      skipMochaIds,
       invalidate,
     });
 
@@ -554,6 +558,7 @@ export function renderCinemaCompositeFrame(
     poseLandmarks,
     sourceFrameCanvas: hasCloak ? state.baseFrameCanvas : null,
     muzzleRelightingEnabled,
+    skipMochaIds,
     invalidate,
   });
 
@@ -607,6 +612,7 @@ export function renderCinemaCompositeFrame(
         faceLandmarks,
         poseLandmarks,
         muzzleRelightingEnabled,
+        skipMochaIds,
         invalidate,
       });
     }

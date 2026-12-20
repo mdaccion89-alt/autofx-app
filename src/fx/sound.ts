@@ -1494,3 +1494,124 @@ export function playEyeVfxHum(mode = 'glowTrail'): void {
   });
 }
 
+export type ActionPack50SoundType =
+  | 'bloodSplash'
+  | 'arterialJet'
+  | 'impactConcrete'
+  | 'impactMetal'
+  | 'impactGlass'
+  | 'impactWood'
+  | 'gunshot'
+  | 'shellCasing';
+
+/** Realistic layered sound playback for the 50 Action Pack presets (blood, impacts, muzzle flashes, shell casings). */
+export function playActionPack50Sound(params: {
+  soundType: ActionPack50SoundType;
+  weapon?: WeaponId;
+  burstMode?: WeaponBurstMode;
+  seed?: number;
+  tag?: string;
+}): void {
+  const { soundType, weapon = 'pistol9mm', burstMode = 'single', seed = 0, tag = '' } = params;
+  if (soundType === 'gunshot') {
+    playMuzzleCategorySound(tag, weapon, seed, burstMode);
+    return;
+  }
+  if (soundType === 'arterialJet') {
+    playHeartbeatPump();
+    return;
+  }
+  if (soundType === 'bloodSplash') {
+    void withAudioContext((context) => {
+      const detune = 0.9 + ((Math.abs(seed) % 21) / 100);
+      playTone(context, { duration: 0.14, peak: 0.24, type: 'sine', startFrequency: 98 * detune, endFrequency: 32 });
+      playNoise(context, { duration: 0.22, peak: 0.24, filter: 'bandpass', startFrequency: 2100 * detune, endFrequency: 320, q: 1.1, attack: 0.004 });
+      playNoise(context, { duration: 0.18, peak: 0.14, filter: 'lowpass', startFrequency: 900 * detune, endFrequency: 180, delay: 0.04 });
+    });
+    return;
+  }
+  if (soundType === 'impactConcrete') {
+    void withAudioContext((context) => {
+      const detune = 0.9 + ((Math.abs(seed) % 19) / 100);
+      playTone(context, { duration: 0.12, peak: 0.24, type: 'triangle', startFrequency: 130 * detune, endFrequency: 38 });
+      playNoise(context, { duration: 0.19, peak: 0.28, filter: 'bandpass', startFrequency: 1450 * detune, endFrequency: 260, q: 0.85, attack: 0.002 });
+      playNoise(context, { duration: 0.34, peak: 0.1, filter: 'highpass', startFrequency: 2600, endFrequency: 950, delay: 0.05 });
+    });
+    return;
+  }
+  if (soundType === 'impactMetal') {
+    void withAudioContext((context) => {
+      const detune = 0.92 + ((Math.abs(seed) % 17) / 100);
+      playNoise(context, { duration: 0.11, peak: 0.24, filter: 'highpass', startFrequency: 3400 * detune, endFrequency: 1400, attack: 0.001 });
+      playTone(context, { duration: 0.42, peak: 0.13, type: 'sine', startFrequency: 2950 * detune, endFrequency: 1850 * detune });
+      playTone(context, { duration: 0.26, peak: 0.09, type: 'triangle', startFrequency: 4680 * detune, endFrequency: 3920 * detune, delay: 0.008 });
+      playTone(context, { duration: 0.12, peak: 0.18, type: 'sine', startFrequency: 165, endFrequency: 48 });
+    });
+    return;
+  }
+  if (soundType === 'impactGlass') {
+    void withAudioContext((context) => {
+      const detune = 0.9 + ((Math.abs(seed) % 23) / 100);
+      playNoise(context, { duration: 0.24, peak: 0.26, filter: 'highpass', startFrequency: 4200 * detune, endFrequency: 2100, attack: 0.001 });
+      for (let i = 0; i < 6; i += 1) {
+        const delay = 0.03 + i * 0.048 + ((Math.abs(seed + i * 13) % 7) * 0.006);
+        const freq = (2600 + ((Math.abs(seed + i * 41) % 3400))) * detune;
+        playTone(context, { duration: 0.065, peak: 0.045, type: 'sine', startFrequency: freq, endFrequency: freq * 0.72, delay });
+      }
+    });
+    return;
+  }
+  if (soundType === 'impactWood') {
+    void withAudioContext((context) => {
+      const detune = 0.9 + ((Math.abs(seed) % 19) / 100);
+      playTone(context, { duration: 0.13, peak: 0.25, type: 'triangle', startFrequency: 220 * detune, endFrequency: 64 });
+      playNoise(context, { duration: 0.16, peak: 0.22, filter: 'bandpass', startFrequency: 1200 * detune, endFrequency: 340, q: 1.4, attack: 0.002 });
+      playNoise(context, { duration: 0.12, peak: 0.09, filter: 'highpass', startFrequency: 2200, endFrequency: 1100, delay: 0.04 });
+    });
+    return;
+  }
+  // shellCasing: crisp metallic bolt snap + realistic bouncing brass clinks on hard ground
+  void withAudioContext((context) => {
+    const count = getBurstShotCount(burstMode);
+    const interval = getBurstShotInterval(weapon);
+    const isHeavy = weapon === 'sniper50' || weapon === 'shotgun' || weapon === 'ak47';
+    const baseFreq = isHeavy ? 2750 : 4150;
+    try {
+      for (let s = 0; s < count; s += 1) {
+        audioScheduleOffset = s * interval;
+        const detune = 0.91 + ((Math.abs(seed + s * 31) % 19) / 100);
+        // Quick ejector snap
+        playNoise(context, { duration: 0.04, peak: 0.12, filter: 'highpass', startFrequency: 3200, endFrequency: 1800, attack: 0.001 });
+        // 3 decaying metallic brass bounces
+        const bounces = [
+          { delay: 0.22, peak: 0.11, dur: 0.085, mult: 1.0 },
+          { delay: 0.34, peak: 0.075, dur: 0.06, mult: 1.08 },
+          { delay: 0.43, peak: 0.042, dur: 0.045, mult: 1.15 },
+        ];
+        for (const bounce of bounces) {
+          const d = bounce.delay + ((Math.abs(seed + s * 11) % 5) * 0.012);
+          playTone(context, {
+            duration: bounce.dur,
+            peak: bounce.peak,
+            type: 'triangle',
+            startFrequency: baseFreq * bounce.mult * detune,
+            endFrequency: baseFreq * 0.78 * detune,
+            filter: 'bandpass',
+            filterFrequency: baseFreq * detune,
+            delay: d,
+          });
+          playTone(context, {
+            duration: bounce.dur * 0.7,
+            peak: bounce.peak * 0.55,
+            type: 'sine',
+            startFrequency: baseFreq * 1.48 * detune,
+            endFrequency: baseFreq * 1.28 * detune,
+            delay: d,
+          });
+        }
+      }
+    } finally {
+      audioScheduleOffset = 0;
+    }
+  });
+}
