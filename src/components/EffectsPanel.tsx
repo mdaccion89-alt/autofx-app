@@ -67,6 +67,10 @@ interface EffectsPanelProps {
   canAutoTrackSelectedMark: boolean;
   autoTrackBusy: boolean;
   autoTrackProgress: number;
+  autoVfxStage: 'idle' | 'models' | 'tracking' | 'occlusion' | 'baking' | 'complete' | 'error';
+  autoVfxMessage: string;
+  autoVfxError: { message: string; range: string; suggestion: string } | null;
+  onAutoVfxManualCorrection: () => void;
   pngOverlayPlacementArmed: boolean;
   keyframePathPending: boolean;
   onAnimateSelectedMark: () => void;
@@ -161,6 +165,10 @@ export default function EffectsPanel({
   canAutoTrackSelectedMark,
   autoTrackBusy,
   autoTrackProgress,
+  autoVfxStage,
+  autoVfxMessage,
+  autoVfxError,
+  onAutoVfxManualCorrection,
   pngOverlayPlacementArmed,
   keyframePathPending,
   onAnimateSelectedMark,
@@ -215,7 +223,7 @@ export default function EffectsPanel({
       >
         <CircleCheck className="h-3.5 w-3.5 flex-shrink-0" />
         <span className="min-w-0 flex-1 truncate">
-          Motor v1.5.0 • SMART MOTION TRACKING AI (Offline)
+          LEO AUTO VFX ENGINE v1.6.0 • Offline GPU/CPU
         </span>
       </div>
       {faceTrackingStatus !== 'idle' && (
@@ -269,13 +277,28 @@ export default function EffectsPanel({
               </button>
               {keyframePathPending && <p className="text-[10px] leading-relaxed text-amber-100/70">El efecto comienza en su posición actual y termina en el punto que selecciones.</p>}
               <button type="button" onClick={autoTrackBusy ? onCancelAutoTrack : onAutoTrackSelectedMark} disabled={!autoTrackBusy && !canAutoTrackSelectedMark} className="rounded-md border border-emerald-300/40 bg-emerald-500/10 px-3 py-2 text-left text-xs font-semibold text-emerald-100 transition enabled:hover:border-emerald-200 enabled:hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45">
-                {autoTrackBusy ? '✕ Cancelar tracking' : '🎯 SMART MOTION TRACKING'}
+                {autoTrackBusy ? '✕ Cancelar AUTO VFX' : '⚡ AUTO VFX'}
               </button>
               <p className="text-[10px] leading-relaxed text-gray-400">Arrastra el efecto en distintos tiempos para añadir o corregir fotogramas clave automáticamente. {selectedMarkKeyframeCount} keyframe{selectedMarkKeyframeCount === 1 ? '' : 's'}.</p>
+              {autoVfxStage !== 'idle' && (
+                <p className="text-[10px] font-medium text-cyan-100" role="status" aria-live="polite">
+                  {autoVfxStage === 'models' ? 'Inicializando modelos IA offline…' : autoVfxStage === 'tracking' ? 'Analizando movimiento, homografía y malla 4x4…' : autoVfxStage === 'occlusion' ? 'Generando máscara de oclusión IA…' : autoVfxStage === 'baking' ? 'Estabilizando con Kalman y horneando keyframes…' : autoVfxStage === 'complete' ? autoVfxMessage : 'AUTO VFX detenido por un error'}
+                </p>
+              )}
               {autoTrackBusy && (
-                <div role="status" aria-live="polite" aria-label="Progreso de seguimiento corporal">
+                <div role="status" aria-live="polite" aria-label="Progreso de AUTO VFX">
                   <div className="mb-1 flex justify-between text-[10px] text-emerald-100/80"><span>Analizando movimiento: {Math.round(autoTrackProgress)}%</span><span className="font-mono tabular-nums">{Math.round(autoTrackProgress)}%</span></div>
                   <div className="h-1.5 overflow-hidden rounded-full bg-night-950" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(autoTrackProgress)}><div className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-cyan-300 transition-[width] duration-150" style={{ width: `${Math.max(0, Math.min(100, autoTrackProgress))}%` }} /></div>
+                </div>
+              )}
+              {autoVfxError && (
+                <div className="rounded-md border border-red-300/40 bg-red-950/50 p-2.5 text-[10px] text-red-100" role="alert" aria-live="assertive">
+                  <div className="mb-1 flex items-center gap-1.5 font-semibold"><CircleAlert className="h-3.5 w-3.5 flex-shrink-0" />Error {autoVfxError.range}</div>
+                  <p className="leading-relaxed">{autoVfxError.message}</p>
+                  <p className="mt-1 leading-relaxed text-red-100/75">{autoVfxError.suggestion}</p>
+                  <button type="button" onClick={onAutoVfxManualCorrection} className="mt-2 rounded border border-red-200/40 px-2 py-1 font-semibold text-white hover:bg-red-300/10">
+                    Ir al intervalo y corregir keyframes
+                  </button>
                 </div>
               )}
             </div>
@@ -676,7 +699,7 @@ export default function EffectsPanel({
               </button>
               <p className="mt-2 text-[10px] leading-relaxed text-gray-400">
                 {pngOverlayPlacementArmed
-                  ? 'PNG listo: haz clic en el cuerpo para colocarlo; luego usa SMART MOTION TRACKING para generar keyframes.'
+                  ? 'PNG listo: haz clic en el cuerpo para colocarlo; luego ejecuta AUTO VFX.'
                   : 'Importa un PNG transparente; se incrusta en el proyecto para trabajar sin conexión.'}
               </p>
             </div>

@@ -1,5 +1,13 @@
 import type { FaceLandmarker, PoseLandmarker } from '@mediapipe/tasks-vision';
 import {
+  AutoVfxPipelineError,
+  buildPlanarMesh4x4,
+  createKalmanState,
+  findLostTargetRange,
+  measureLumaContrast,
+  updateKalmanState,
+} from './leoEngine.mjs';
+import {
   createInitialOpticalSurfaceState,
   createOpticalSurfaceAnchor,
   createSurfaceLumaPyramid,
@@ -36,6 +44,15 @@ export interface SmartMotionTrackingOptions {
   faceLandmarker?: FaceLandmarker | null;
   signal?: AbortSignal;
   sampleInterval?: number;
+  onProgress?: (progress: number) => void;
+}
+
+export interface OcclusionBakeOptions {
+  video: HTMLVideoElement;
+  keyframes: VfxKeyframe[];
+  captureFrame: () => ImageData;
+  captureOcclusionMask: (frame: VfxKeyframe, signal?: AbortSignal) => Promise<VfxKeyframe['occlusionMask']>;
+  signal?: AbortSignal;
   onProgress?: (progress: number) => void;
 }
 
@@ -549,6 +566,7 @@ export async function generateSmartMotionTrack(options: SmartMotionTrackingOptio
   let velocityX = 0;
   let velocityY = 0;
   let detectorTimestamp = 0;
+  let kalmanState: ReturnType<typeof createKalmanState> | null = null;
 
   for (let index = 0; index < sampleTimes.length; index += 1) {
     assertNotAborted(signal);
@@ -563,20 +581,55 @@ export async function generateSmartMotionTrack(options: SmartMotionTrackingOptio
       try {
         const poseResult = poseLandmarker.detectForVideo(video, detectorTimestamp);
         poseLandmarks = mapMediaPipeLandmarks(poseResult.landmarks[0], mapLandmark);
-      } catch {
-        poseLandmarks = [];
+      } catch (error) {
+        throw new AutoVfxPipelineError(
+          'model',
+          'PoseLandmarker falló al analizar ' + sampleTime.toFixed(2) + ' s: ' + (error instanceof Error ? error.message : 'inferencia no disponible') + '.',
+          sampleTime,
+          sampleTime,
+          'Comprueba la inicialización local del detector y corrige el objetivo manualmente en ese tiempo.',
+        );
       }
     }
     if (faceLandmarker) {
       try {
         const faceResult = faceLandmarker.detectForVideo(video, detectorTimestamp + 0.25);
         faceLandmarks = mapFaceLandmarks(faceResult.faceLandmarks[0], mapLandmark);
-      } catch {
-        faceLandmarks = [];
+      } catch (error) {
+        throw new AutoVfxPipelineError(
+          'model',
+          'FaceLandmarker falló al analizar ' + sampleTime.toFixed(2) + ' s: ' + (error instanceof Error ? error.message : 'inferencia no disponible') + '.',
+          sampleTime,
+          sampleTime,
+          'Comprueba face_landmarker.task y corrige el keyframe manualmente en ese tiempo.',
+        );
       }
     }
 
-    if (!anchor) anchor = createOpticalSurfaceAnchor(image, clicked.x, clicked.y, mark.vfx, 48);
+    if (!anchor && index === 0) {
+      const contrast = measureLumaContrast(image, clicked.x, clicked.y, 24);
+      const nearBodyOrFace = [...poseLandmarks, ...faceLandmarks]
+        .some((point) => Math.hypot(point.x - clicked.x, point.y - clicked.y) <= 96);
+      if (contrast.standardDeviation < 3.4 && contrast.meanGradient < 1.2 && !nearBodyOrFace) {
+        throw new AutoVfxPipelineError(
+          'texture',
+          'Insuficiente textura o contraste alrededor del objetivo en ' + sampleTime.toFixed(2) + ' s. El seguimiento no tiene rasgos visuales fiables.',
+          startTime,
+          Math.min(endTime, startTime + 0.4),
+          'Elige una zona con más detalle o añade un keyframe manual en ese intervalo.',
+        );
+      }
+      anchor = createOpticalSurfaceAnchor(image, clicked.x, clicked.y, mark.vfx, 48);
+      if (!anchor) {
+        throw new AutoVfxPipelineError(
+          'texture',
+          'No se pudo inicializar la malla de seguimiento en ' + sampleTime.toFixed(2) + ' s.',
+          startTime,
+          Math.min(endTime, startTime + 0.4),
+          'Coloca el efecto sobre una zona visible y con detalle, o corrige el ancla manualmente.',
+        );
+      }
+    }
     if (!opticalState && anchor) opticalState = createInitialOpticalSurfaceState(anchor, sampleTime);
     if (!poseBinding && poseLandmarks.length > 0) poseBinding = createPoseSurfaceBinding(lastTarget, poseLandmarks, mapLandmark);
     if (!faceBinding && faceLandmarks.length > 0) faceBinding = createFaceSurfaceBinding(lastTarget, faceLandmarks, mapLandmark);
@@ -621,19 +674,87 @@ export async function generateSmartMotionTrack(options: SmartMotionTrackingOptio
       if (opticalState) opticalState = translateTrackerState(opticalState, fallback, sampleTime, opticalState.misses);
     }
 
+    kalmanState = kalmanState
+      ? updateKalmanState(kalmanState, lastTarget, sampleTime, lastTarget.confidence < MIN_TRACK_CONFIDENCE ? 18 : 1.8)
+      : createKalmanState(lastTarget, sampleTime);
+    const filteredX = kalmanState.x;
+    const filteredY = kalmanState.y;
+    const meshSpanX = mark.vfx === 'pngOverlay'
+      ? Math.max(anchor?.spanX ?? 0, (mark.pngOverlay?.width ?? 48) * baseTransform.scale)
+      : (anchor?.spanX ?? 0) * 2.5;
+    const meshSpanY = mark.vfx === 'pngOverlay'
+      ? Math.max(anchor?.spanY ?? 0, (mark.pngOverlay?.height ?? 48) * baseTransform.scale)
+      : (anchor?.spanY ?? 0) * 2.5;
+    const mesh = anchor
+      ? buildPlanarMesh4x4(
+          lastTarget.homography ?? opticalState?.target.homography ?? [1, 0, 0, 0, 1, 0, 0, 0],
+          anchor.centerX,
+          anchor.centerY,
+          meshSpanX,
+          meshSpanY,
+        )
+      : undefined;
+    if (mesh && anchor) {
+      const homography = lastTarget.homography ?? opticalState?.target.homography ?? [1, 0, 0, 0, 1, 0, 0, 0];
+      const offsetX = filteredX - (anchor.centerX + homography[2]);
+      const offsetY = filteredY - (anchor.centerY + homography[5]);
+      mesh.points = mesh.points.map(([x, y]) => [x + offsetX, y + offsetY]);
+    }
     keyframes.push({
       time: sampleTime,
-      x: lastTarget.x,
-      y: lastTarget.y,
+      x: filteredX,
+      y: filteredY,
       scale: Math.max(0.2, Math.min(4, baseTransform.scale * lastTarget.scale)),
       rotation: baseTransform.rotation + lastTarget.rotation * 180 / Math.PI,
       affine: residualSurfaceAffine(lastTarget),
+      confidence: lastTarget.confidence,
+      ...(mesh ? { mesh } : {}),
     });
     onProgress?.(Math.round((index + 1) / sampleTimes.length * 100));
   }
 
   if (keyframes.length === 0) throw new Error('No video frames were available for motion tracking.');
+  const minimumLostDuration = Math.min(0.4, Math.max(0.001, (endTime - startTime) * 0.25));
+  const lostRange = findLostTargetRange(keyframes, MIN_TRACK_CONFIDENCE, minimumLostDuration);
+  if (lostRange) {
+    throw new AutoVfxPipelineError(
+      'target-lost',
+      'El objetivo se perdió entre ' + lostRange.startTime.toFixed(2) + ' s y ' + lostRange.endTime.toFixed(2) + ' s. Añade o corrige keyframes manuales en ese intervalo.',
+      lostRange.startTime,
+      lostRange.endTime,
+    );
+  }
   // Pose and face models are intentionally passed in from the app's local
   // FilesetResolver loaders, which use bundled WASM and task files only.
   return keyframes;
+}
+
+export async function bakeOcclusionMasks(options: OcclusionBakeOptions): Promise<VfxKeyframe[]> {
+  const { video, keyframes, captureFrame, captureOcclusionMask, signal, onProgress } = options;
+  const baked: VfxKeyframe[] = [];
+  for (let index = 0; index < keyframes.length; index += 1) {
+    assertNotAborted(signal);
+    const keyframe = keyframes[index];
+    if (!keyframe) continue;
+    await seekAndCaptureVideoFrame(video, keyframe.time, captureFrame, signal);
+    assertNotAborted(signal);
+    try {
+      const occlusionMask = await captureOcclusionMask(keyframe, signal);
+      if (!occlusionMask || occlusionMask.width <= 0 || occlusionMask.height <= 0 || occlusionMask.data.length !== occlusionMask.width * occlusionMask.height) {
+        throw new Error('The local segmenter returned no valid confidence mask.');
+      }
+      baked.push({ ...keyframe, occlusionMask });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      throw new AutoVfxPipelineError(
+        'occlusion',
+        'La máscara de oclusión IA falló en ' + keyframe.time.toFixed(2) + ' s: ' + (error instanceof Error ? error.message : 'resultado de máscara no válido') + '.',
+        keyframe.time,
+        keyframe.time,
+        'Corrige el objetivo con un keyframe manual y vuelve a ejecutar AUTO VFX.',
+      );
+    }
+    onProgress?.(Math.round((index + 1) / keyframes.length * 100));
+  }
+  return baked;
 }

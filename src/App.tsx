@@ -62,7 +62,8 @@ import {
   type ObjectRemovalSelection,
   type VfxTitle,
 } from './fx/vfx';
-import { generateSmartMotionTrack } from './fx/tracker';
+import { bakeOcclusionMasks, generateSmartMotionTrack } from './fx/tracker';
+import { AutoVfxPipelineError, formatTimeRange } from './fx/leoEngine.mjs';
 import {
   connectMediaElementAudio,
   createSoundRecordingDestination,
@@ -88,6 +89,15 @@ type ProjectAspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 type ProjectMediaKind = 'video' | 'audio' | 'image';
 type AutoEditStyle = 'action' | 'zombie' | 'scifi';
 type WorkspaceTab = 'media' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma';
+type AutoVfxStage = 'idle' | 'models' | 'tracking' | 'occlusion' | 'baking' | 'complete' | 'error';
+
+interface AutoVfxErrorState {
+  message: string;
+  range: string;
+  suggestion: string;
+  startTime: number;
+  markId: number;
+}
 
 interface ProjectMediaItem {
   id: number;
@@ -1028,6 +1038,9 @@ export default function App() {
   const [autoEditProgress, setAutoEditProgress] = useState(0);
   const [autoTrackBusy, setAutoTrackBusy] = useState(false);
   const [autoTrackProgress, setAutoTrackProgress] = useState(0);
+  const [autoVfxStage, setAutoVfxStage] = useState<AutoVfxStage>('idle');
+  const [autoVfxMessage, setAutoVfxMessage] = useState('');
+  const [autoVfxError, setAutoVfxError] = useState<AutoVfxErrorState | null>(null);
   const [autoEditToast, setAutoEditToast] = useState('');
   const [autoEditStyle, setAutoEditStyle] = useState<AutoEditStyle>('action');
   const [faceTrackingStatus, setFaceTrackingStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -3449,13 +3462,13 @@ export default function App() {
 
   const cancelAutoTrack = () => autoTrackAbortControllerRef.current?.abort();
 
-  const autoTrackSelectedWound = async () => {
+  const runAutoVfx = async () => {
     if (autoTrackBusyRef.current || isAutoEditing || isExporting) return;
     const selectedId = selectedVfxMarkIdRef.current;
     const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    if (!mark || !video || !canvas || !isStaticLockedWoundVfx(mark.vfx) || !video.src || video.duration <= 0) return;
+    if (!mark || !video || !canvas || mark.vfx === 'title' || mark.vfx === 'objectRemoval' || !video.src || video.duration <= 0) return;
 
     const markDuration = mark.duration ?? getVfxDefaultDuration(mark.vfx, Math.max(0.2, video.duration - mark.time));
     const startTime = Math.max(0, Math.min(mark.time, video.duration));
@@ -3468,6 +3481,9 @@ export default function App() {
     const priorShuttle = playbackShuttleMultiplierRef.current;
     const controller = new AbortController();
     autoTrackAbortControllerRef.current = controller;
+    setAutoVfxError(null);
+    setAutoVfxMessage('');
+    setAutoVfxStage('models');
     pendingKeyframePathRef.current = null;
     setPendingKeyframePathMarkId(null);
     autoTrackBusyRef.current = true;
@@ -3514,7 +3530,102 @@ export default function App() {
         y: (y - canvas.height / 2) * mapScale + canvas.height / 2 + mapOffsetY,
       };
     };
+    let lastSegmenterTimestamp = 0;
+    const captureOcclusionMask = async (keyframe: VfxKeyframe, signal?: AbortSignal): Promise<NonNullable<VfxKeyframe['occlusionMask']>> => {
+      const segmenter = imageSegmenterRef.current;
+      if (!segmenter) throw new Error('El modelo local de oclusión no está inicializado.');
+      const mesh = keyframe.mesh;
+      if (!mesh || mesh.points.length !== 16) throw new Error('La malla 4x4 de este keyframe no es válida.');
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const timeout = window.setTimeout(() => finish(undefined, new Error('El modelo de oclusión no respondió en 5 segundos.')), 5000);
+        const onAbort = () => finish(undefined, new DOMException('AUTO VFX cancelado.', 'AbortError'));
+        const finish = (mask?: NonNullable<VfxKeyframe['occlusionMask']>, error?: Error | DOMException) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeout);
+          signal?.removeEventListener('abort', onAbort);
+          if (error) reject(error);
+          else if (mask) resolve(mask);
+          else reject(new Error('El modelo local no devolvió una máscara de confianza.'));
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+        try {
+          lastSegmenterTimestamp = Math.max(performance.now(), lastSegmenterTimestamp + 1);
+          segmenter.segmentForVideo(video, lastSegmenterTimestamp, (result) => {
+            try {
+              const confidenceMasks = result.confidenceMasks;
+              const confidenceIndex = subjectMaskLabelIndexRef.current >= 0
+                ? subjectMaskLabelIndexRef.current
+                : confidenceMasks && confidenceMasks.length > 1 ? 1 : 0;
+              const selectedMask = confidenceMasks?.[confidenceIndex];
+              const maskWidth = selectedMask?.width ?? result.categoryMask?.width ?? 0;
+              const maskHeight = selectedMask?.height ?? result.categoryMask?.height ?? 0;
+              if (maskWidth <= 0 || maskHeight <= 0) throw new Error('El modelo local no devolvió una máscara de confianza.');
+              const maskValues = selectedMask
+                ? selectedMask.getAsFloat32Array()
+                : Float32Array.from(result.categoryMask!.getAsUint8Array(), (value) => value === 0 ? 0 : 1);
+              const sourceAspect = video.videoWidth / Math.max(1, video.videoHeight);
+              const targetAspect = canvas.width / Math.max(1, canvas.height);
+              const visibleWidth = sourceAspect > targetAspect ? targetAspect / sourceAspect : 1;
+              const visibleHeight = sourceAspect < targetAspect ? sourceAspect / targetAspect : 1;
+              const toMaskPoint = (screenX: number, screenY: number) => {
+                const stableX = (screenX - canvas.width / 2 - mapOffsetX) / Math.max(0.01, mapScale) + canvas.width / 2;
+                const stableY = (screenY - canvas.height / 2 - mapOffsetY) / Math.max(0.01, mapScale) + canvas.height / 2;
+                let normalizedX = stableX / canvas.width;
+                let normalizedY = stableY / canvas.height;
+                if (sourceAspect > targetAspect) normalizedX = normalizedX * visibleWidth + (1 - visibleWidth) / 2;
+                if (sourceAspect < targetAspect) normalizedY = normalizedY * visibleHeight + (1 - visibleHeight) / 2;
+                return {
+                  x: Math.max(0, Math.min(maskWidth - 1, Math.round(normalizedX * maskWidth))),
+                  y: Math.max(0, Math.min(maskHeight - 1, Math.round(normalizedY * maskHeight))),
+                };
+              };
+              const meshPointAt = (u: number, v: number): [number, number] => {
+                const gridX = u * 3;
+                const gridY = v * 3;
+                const column = Math.min(2, Math.floor(gridX));
+                const row = Math.min(2, Math.floor(gridY));
+                const tx = gridX - column;
+                const ty = gridY - row;
+                const pointAt = (x: number, y: number) => mesh.points[y * 4 + x] ?? [keyframe.x, keyframe.y];
+                const topLeft = pointAt(column, row);
+                const topRight = pointAt(column + 1, row);
+                const bottomLeft = pointAt(column, row + 1);
+                const bottomRight = pointAt(column + 1, row + 1);
+                const topX = topLeft[0] + (topRight[0] - topLeft[0]) * tx;
+                const topY = topLeft[1] + (topRight[1] - topLeft[1]) * tx;
+                const bottomX = bottomLeft[0] + (bottomRight[0] - bottomLeft[0]) * tx;
+                const bottomY = bottomLeft[1] + (bottomRight[1] - bottomLeft[1]) * tx;
+                return [topX + (bottomX - topX) * ty, topY + (bottomY - topY) * ty];
+              };
+              const data: number[] = [];
+              for (let row = 0; row < 16; row += 1) {
+                for (let column = 0; column < 16; column += 1) {
+                  const [screenX, screenY] = meshPointAt((column + 0.5) / 16, (row + 0.5) / 16);
+                  const point = toMaskPoint(screenX, screenY);
+                  const confidence = maskValues[point.y * maskWidth + point.x] ?? 0;
+                  data.push(Math.round(Math.max(0, Math.min(1, confidence)) * 255));
+                }
+              }
+              finish({ width: 16, height: 16, data });
+            } catch (error) {
+              finish(undefined, error instanceof Error ? error : new Error('No se pudo procesar la máscara de oclusión.'));
+            } finally {
+              result.close();
+            }
+          });
+        } catch (error) {
+          finish(undefined, error instanceof Error ? error : new Error('No se pudo ejecutar el modelo de oclusión.'));
+        }
+      });
+    };
 
+    let completed = false;
     try {
       let removeAbortListener = () => {};
       const cancelled = new Promise<never>((_resolve, reject) => {
@@ -3526,14 +3637,29 @@ export default function App() {
         controller.signal.addEventListener('abort', rejectAsCancelled, { once: true });
         removeAbortListener = () => controller.signal.removeEventListener('abort', rejectAsCancelled);
       });
-      const [poseResult, faceResult] = await Promise.race([
-        Promise.allSettled([ensurePoseLandmarker(), ensureFaceLandmarker()]),
+      const faceModelNeeded = isFaceVfx(mark.vfx);
+      const [poseResult, segmenterResult, faceResult] = await Promise.race([
+        Promise.allSettled([
+          ensurePoseLandmarker(),
+          ensureImageSegmenter(),
+          faceModelNeeded ? ensureFaceLandmarker() : Promise.resolve(null),
+        ]),
         cancelled,
       ]).finally(removeAbortListener);
       if (controller.signal.aborted) throw new DOMException('Tracking cancelled.', 'AbortError');
-      const poseLandmarker = poseResult.status === 'fulfilled' ? poseResult.value : null;
-      const faceLandmarker = faceResult.status === 'fulfilled' ? faceResult.value : null;
-      const keyframes = await generateSmartMotionTrack({
+      if (poseResult.status === 'rejected') {
+        throw new AutoVfxPipelineError('model', 'No se pudo inicializar el detector corporal local: ' + (poseResult.reason instanceof Error ? poseResult.reason.message : 'error desconocido') + '.', startTime, endTime, 'Comprueba los modelos offline de PoseLandmarker y vuelve a intentarlo.');
+      }
+      if (segmenterResult.status === 'rejected') {
+        throw new AutoVfxPipelineError('model', 'No se pudo inicializar el modelo local de oclusión IA: ' + (segmenterResult.reason instanceof Error ? segmenterResult.reason.message : 'error desconocido') + '.', startTime, endTime, 'Comprueba el modelo selfie_segmenter.tflite y vuelve a intentarlo.');
+      }
+      if (faceResult.status === 'rejected') {
+        throw new AutoVfxPipelineError('model', 'No se pudo inicializar FaceLandmarker para este efecto: ' + (faceResult.reason instanceof Error ? faceResult.reason.message : 'error desconocido') + '.', startTime, endTime, 'Comprueba face_landmarker.task o coloca el efecto en una zona corporal visible.');
+      }
+      const poseLandmarker = poseResult.value;
+      const faceLandmarker = faceResult.value;
+      setAutoVfxStage('tracking');
+      const trackedKeyframes = await generateSmartMotionTrack({
         video,
         mark,
         startTime,
@@ -3545,10 +3671,35 @@ export default function App() {
         signal: controller.signal,
         sampleInterval: 2 / 30,
         onProgress: (progress) => {
-          setAutoTrackProgress(progress);
+          setAutoTrackProgress(Math.round(progress * 0.7));
           setCurrentTime(video.currentTime);
         },
       });
+      setAutoVfxStage('occlusion');
+      const keyframes = await bakeOcclusionMasks({
+        video,
+        keyframes: trackedKeyframes,
+        captureFrame,
+        captureOcclusionMask,
+        signal: controller.signal,
+        onProgress: (progress) => {
+          setAutoTrackProgress(70 + Math.round(progress * 0.25));
+          setCurrentTime(video.currentTime);
+        },
+      });
+      setAutoVfxStage('baking');
+      const verified = keyframes.length > 1
+        && keyframes.every((frame, index) => Number.isFinite(frame.time)
+          && Number.isFinite(frame.x)
+          && Number.isFinite(frame.y)
+          && (index === 0 || frame.time > (keyframes[index - 1]?.time ?? Number.NEGATIVE_INFINITY))
+          && frame.confidence !== undefined
+          && frame.mesh?.points.length === 16
+          && !!frame.occlusionMask
+          && frame.occlusionMask.data.length === frame.occlusionMask.width * frame.occlusionMask.height);
+      if (!verified) {
+        throw new AutoVfxPipelineError('tracking', 'La secuencia generó keyframes o datos de oclusión incompletos.', startTime, endTime, 'Añade keyframes manuales y vuelve a ejecutar AUTO VFX.');
+      }
       setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id
         ? { ...replaceVfxMarkKeyframes(candidate, keyframes), motionTrack: false, surfaceTrack: undefined, bodyAnchor: undefined, faceAnchor: undefined }
         : candidate));
@@ -3561,9 +3712,29 @@ export default function App() {
       surfaceTargetsRef.current.delete(mark.id);
       latestTrackingFrameRef.current = null;
       renderDirtyRef.current = true;
+      completed = true;
+      setAutoTrackProgress(100);
+      setAutoVfxMessage('AUTO VFX listo: ' + keyframes.length + ' keyframes verificados, malla 4x4 y máscaras de oclusión horneadas.');
+      setAutoVfxStage('complete');
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'AbortError')) {
-        setProjectError(error instanceof Error ? error.message : 'Smart Motion Tracking could not analyze the video.');
+        const diagnostic = error instanceof AutoVfxPipelineError
+          ? error
+          : new AutoVfxPipelineError(
+              autoVfxStage === 'models' ? 'model' : 'tracking',
+              error instanceof Error ? error.message : 'AUTO VFX no pudo analizar el video.',
+              startTime,
+              endTime,
+            );
+        setAutoVfxError({
+          message: diagnostic.message,
+          range: formatTimeRange(diagnostic.startTime, diagnostic.endTime),
+          suggestion: diagnostic.suggestion,
+          startTime: diagnostic.startTime,
+          markId: mark.id,
+        });
+        setAutoVfxStage('error');
+        setAutoVfxMessage('');
       }
     } finally {
       autoTrackAbortControllerRef.current = null;
@@ -3578,7 +3749,12 @@ export default function App() {
       }
       autoTrackBusyRef.current = false;
       setAutoTrackBusy(false);
-      setAutoTrackProgress(0);
+      if (!completed) setAutoTrackProgress(0);
+      if (controller.signal.aborted && !completed) {
+        setAutoVfxStage('idle');
+        setAutoVfxMessage('');
+        setAutoVfxError(null);
+      }
       renderDirtyRef.current = true;
     }
   };
@@ -5084,13 +5260,28 @@ export default function App() {
             const transform = getVfxMarkTransformAtTime(selected, videoRef.current?.currentTime ?? selected.time);
             return { rotation: transform.rotation, flipX: selected.flipX ?? false, flipY: selected.flipY ?? false };
           })()}
-          canAutoTrackSelectedMark={vfxMarks.some((mark) => mark.id === selectedVfxMarkId && isStaticLockedWoundVfx(mark.vfx))}
+          canAutoTrackSelectedMark={vfxMarks.some((mark) => mark.id === selectedVfxMarkId && mark.vfx !== 'title' && mark.vfx !== 'objectRemoval')}
           autoTrackBusy={autoTrackBusy}
           autoTrackProgress={autoTrackProgress}
+          autoVfxStage={autoVfxStage}
+          autoVfxMessage={autoVfxMessage}
+          autoVfxError={autoVfxError}
+          onAutoVfxManualCorrection={() => {
+            if (!autoVfxError) return;
+            setSelectedVfxMarkId(autoVfxError.markId);
+            const video = videoRef.current;
+            if (video) {
+              video.pause();
+              video.currentTime = autoVfxError.startTime;
+            }
+            setCurrentTime(autoVfxError.startTime);
+            setIsPlaying(false);
+            renderDirtyRef.current = true;
+          }}
           pngOverlayPlacementArmed={activeVfx === 'pngOverlay' && pendingPngOverlayRef.current !== null}
           keyframePathPending={pendingKeyframePathMarkId === selectedVfxMarkId}
           onAnimateSelectedMark={armSelectedMarkKeyframePath}
-          onAutoTrackSelectedMark={() => void autoTrackSelectedWound()}
+          onAutoTrackSelectedMark={() => void runAutoVfx()}
           onCancelAutoTrack={cancelAutoTrack}
           onImportPngOverlay={(file) => void handlePngOverlayImport(file)}
           onSelectedMarkDurationChange={(nextDuration) => setVfxMarks((previous) => previous.map((mark) => {

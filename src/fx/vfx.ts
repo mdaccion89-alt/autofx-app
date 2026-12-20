@@ -1,4 +1,5 @@
 import { getBurstShotCount, getBurstShotInterval, playEnergyBladeHum, playExplosion, playGunshot, playLightningCrack, playPresetAccent, playShockwave, playSquibImpact, playTelekinesis, playTeleport, type WeaponBurstMode, type WeaponId } from './sound';
+import { interpolatePlanarMesh, transformPlanarMesh } from './leoEngine.mjs';
 
 export type VfxId =
   | 'muzzle'
@@ -428,6 +429,24 @@ export interface VfxSurfaceTarget {
   confidence: number;
   /** Local affine Jacobian derived from the fitted perspective transform. */
   affine: [number, number, number, number];
+  /** Eight free parameters of the fitted planar homography. */
+  homography?: [number, number, number, number, number, number, number, number];
+}
+
+export interface VfxPlanarMesh {
+  columns: 4;
+  rows: 4;
+  spanX: number;
+  spanY: number;
+  /** Destination positions for the row-major 4x4 surface grid. */
+  points: Array<[number, number]>;
+}
+
+export interface VfxOcclusionMask {
+  width: number;
+  height: number;
+  /** Alpha confidence bytes in row-major order, in the mesh's local surface space. */
+  data: number[];
 }
 
 export interface OpticalSurfaceTrackerState {
@@ -459,6 +478,11 @@ export interface VfxKeyframe {
   rotation?: number;
   /** Residual 2D surface warp after rotation/scale decomposition. */
   affine?: [number, number, number, number];
+  /** Confidence reported by the offline optical/anatomical tracker. */
+  confidence?: number;
+  /** Perspective mesh and rotoscope matte baked for cached 60 FPS playback/export. */
+  mesh?: VfxPlanarMesh;
+  occlusionMask?: VfxOcclusionMask;
 }
 
 export interface VfxMark {
@@ -530,6 +554,31 @@ function keyframeValue(frame: VfxKeyframe, key: 'x' | 'y' | 'scale' | 'rotation'
 
 function keyframeAffine(frame: VfxKeyframe | undefined): [number, number, number, number] | undefined {
   return frame?.affine ? [...frame.affine] as [number, number, number, number] : undefined;
+}
+
+function keyframeMesh(frame: VfxKeyframe | undefined): VfxPlanarMesh | undefined {
+  return frame?.mesh;
+}
+
+function keyframeOcclusionMask(frame: VfxKeyframe | undefined): VfxOcclusionMask | undefined {
+  return frame?.occlusionMask;
+}
+
+function interpolateKeyframeOcclusionMask(
+  start: VfxKeyframe,
+  end: VfxKeyframe,
+  progress: number,
+): VfxOcclusionMask | undefined {
+  const from = start.occlusionMask;
+  const to = end.occlusionMask;
+  if (!from) return to;
+  if (!to || from.width !== to.width || from.height !== to.height || from.data.length !== to.data.length) return from;
+  const t = Math.max(0, Math.min(1, progress));
+  return {
+    width: from.width,
+    height: from.height,
+    data: from.data.map((value, index) => Math.round(value + ((to.data[index] ?? value) - value) * t)),
+  };
 }
 
 /** Converts two-point paths in older projects and ensures every mark has a starting key. */
@@ -653,7 +702,16 @@ function interpolateKeyframeAffine(frames: readonly VfxKeyframe[], index: number
   }) as [number, number, number, number];
 }
 
-export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: number; y: number; scale: number; rotation: number; affine?: [number, number, number, number] } {
+export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): {
+  x: number;
+  y: number;
+  scale: number;
+  rotation: number;
+  affine?: [number, number, number, number];
+  confidence?: number;
+  mesh?: VfxPlanarMesh;
+  occlusionMask?: VfxOcclusionMask;
+} {
   const frames = mark.keyframes;
   // A lone default key is only the saved transform seed. Keep using the live
   // mark coordinates so existing optical, pose, and face trackers still feed
@@ -665,6 +723,9 @@ export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: num
       scale: mark.scale ?? 1,
       rotation: mark.rotation ?? 0,
       ...(keyframeAffine(frames[0]) ? { affine: keyframeAffine(frames[0]) } : {}),
+      ...(frames[0]?.confidence !== undefined ? { confidence: frames[0].confidence } : {}),
+      ...(keyframeMesh(frames[0]) ? { mesh: keyframeMesh(frames[0]) } : {}),
+      ...(keyframeOcclusionMask(frames[0]) ? { occlusionMask: keyframeOcclusionMask(frames[0]) } : {}),
     };
   }
   if (!frames?.length) {
@@ -687,6 +748,9 @@ export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: num
       scale: Math.max(0.2, Math.min(4, keyframeValue(first, 'scale', mark))),
       rotation: keyframeValue(first, 'rotation', mark),
       ...(keyframeAffine(first) ? { affine: keyframeAffine(first) } : {}),
+      ...(first.confidence !== undefined ? { confidence: first.confidence } : {}),
+      ...(keyframeMesh(first) ? { mesh: keyframeMesh(first) } : {}),
+      ...(keyframeOcclusionMask(first) ? { occlusionMask: keyframeOcclusionMask(first) } : {}),
     } : { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
   }
   const last = frames[frames.length - 1];
@@ -696,6 +760,9 @@ export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: num
     scale: Math.max(0.2, Math.min(4, keyframeValue(last, 'scale', mark))),
     rotation: keyframeValue(last, 'rotation', mark),
     ...(keyframeAffine(last) ? { affine: keyframeAffine(last) } : {}),
+    ...(last.confidence !== undefined ? { confidence: last.confidence } : {}),
+    ...(keyframeMesh(last) ? { mesh: keyframeMesh(last) } : {}),
+    ...(keyframeOcclusionMask(last) ? { occlusionMask: keyframeOcclusionMask(last) } : {}),
   } : { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
 
   let low = 0;
@@ -711,12 +778,19 @@ export function getVfxMarkTransformAtTime(mark: VfxMark, time: number): { x: num
   if (!start || !end) return { x: mark.x, y: mark.y, scale: mark.scale ?? 1, rotation: mark.rotation ?? 0 };
   const progress = Math.max(0, Math.min(1, (time - start.time) / Math.max(1e-6, end.time - start.time)));
   const rotations = getRotationSegmentValues(frames, index, mark);
+  const mesh = interpolatePlanarMesh(start.mesh, end.mesh, progress);
+  const occlusionMask = interpolateKeyframeOcclusionMask(start, end, progress);
   return {
     x: interpolateKeyframeValue(frames, index, progress, 'x', mark),
     y: interpolateKeyframeValue(frames, index, progress, 'y', mark),
     scale: Math.max(0.2, Math.min(4, interpolateKeyframeValue(frames, index, progress, 'scale', mark))),
     rotation: interpolateKeyframeValue(frames, index, progress, 'rotation', mark, rotations),
     ...(interpolateKeyframeAffine(frames, index, progress) ? { affine: interpolateKeyframeAffine(frames, index, progress) } : {}),
+    ...(mesh ? { mesh } : {}),
+    ...(occlusionMask ? { occlusionMask } : {}),
+    ...(start.confidence !== undefined || end.confidence !== undefined
+      ? { confidence: (start.confidence ?? 0) + ((end.confidence ?? 0) - (start.confidence ?? 0)) * progress }
+      : {}),
   };
 }
 
@@ -742,8 +816,29 @@ export function upsertVfxMarkKeyframe(mark: VfxMark, frame: VfxKeyframe): VfxMar
   const normalized = mark.keyframes?.length ? mark.keyframes : normalizeVfxMarkKeyframes(mark).keyframes ?? [];
   const nextFrames = normalized.map((candidate) => ({ ...candidate }));
   const matchingIndex = nextFrames.findIndex((candidate) => Math.abs(candidate.time - frame.time) < 1 / 120);
-  if (matchingIndex >= 0) nextFrames[matchingIndex] = { ...frame };
-  else nextFrames.push({ ...frame });
+  const sampledTransform = getVfxMarkTransformAtTime(mark, frame.time);
+  const targetScale = frame.scale ?? sampledTransform.scale;
+  const targetRotation = frame.rotation ?? sampledTransform.rotation;
+  const sourceMesh = frame.mesh ?? sampledTransform.mesh;
+  const mesh = sourceMesh
+    ? transformPlanarMesh(
+        sourceMesh,
+        { x: sampledTransform.x, y: sampledTransform.y },
+        { x: frame.x, y: frame.y },
+        targetScale / Math.max(0.2, sampledTransform.scale),
+        targetRotation - sampledTransform.rotation,
+      )
+    : undefined;
+  const nextFrame: VfxKeyframe = {
+    ...frame,
+    confidence: frame.confidence ?? sampledTransform.confidence,
+    ...(mesh ? { mesh } : {}),
+    ...((frame.occlusionMask ?? sampledTransform.occlusionMask)
+      ? { occlusionMask: frame.occlusionMask ?? sampledTransform.occlusionMask }
+      : {}),
+  };
+  if (matchingIndex >= 0) nextFrames[matchingIndex] = nextFrame;
+  else nextFrames.push(nextFrame);
   nextFrames.sort((left, right) => left.time - right.time);
   const first = nextFrames[0] ?? frame;
   const { keyframePath: _legacyPath, ...withoutLegacyPath } = mark;
@@ -2063,7 +2158,15 @@ export function createOpticalSurfaceAnchor(frame: ImageData, x: number, y: numbe
 export function createInitialOpticalSurfaceState(anchor: OpticalSurfaceAnchor, videoTime: number): OpticalSurfaceTrackerState {
   return {
     points: anchor.features.map(({ x, y }) => ({ x, y })),
-    target: { x: anchor.centerX, y: anchor.centerY, rotation: 0, scale: 1, confidence: 1, affine: [1, 0, 0, 1] },
+    target: {
+      x: anchor.centerX,
+      y: anchor.centerY,
+      rotation: 0,
+      scale: 1,
+      confidence: 1,
+      affine: [1, 0, 0, 1],
+      homography: [1, 0, 0, 0, 1, 0, 0, 0],
+    },
     lastVideoTime: videoTime,
     misses: 0,
   };
@@ -2290,7 +2393,7 @@ function solveNormalEquations(rows: Array<{ values: number[]; result: number; we
 function fitOpticalSurfaceTransform(
   anchor: OpticalSurfaceAnchor,
   matches: Array<{ x: number; y: number; point: { x: number; y: number }; confidence: number }>,
-): { x: number; y: number; affine: [number, number, number, number]; confidence: number } | null {
+): { x: number; y: number; affine: [number, number, number, number]; homography: [number, number, number, number, number, number, number, number]; confidence: number } | null {
   if (matches.length < 4) return null;
   const rows: Array<{ values: number[]; result: number; weight: number }> = [];
   for (const match of matches) {
@@ -2315,6 +2418,7 @@ function fitOpticalSurfaceTransform(
         x: anchor.centerX + h2,
         y: anchor.centerY + h5,
         affine: [a, b, c, d],
+        homography: [h0, h1, h2, h3, h4, h5, h6, h7],
         confidence: matches.reduce((sum, match) => sum + match.confidence, 0) / matches.length,
       };
     }
@@ -2339,6 +2443,7 @@ function fitOpticalSurfaceTransform(
     x: anchor.centerX + tx,
     y: anchor.centerY + ty,
     affine: [a, b, c, d],
+    homography: [a, c, tx, b, d, ty, 0, 0],
     confidence: matches.reduce((sum, match) => sum + match.confidence, 0) / matches.length,
   };
 }
@@ -2418,7 +2523,10 @@ function smoothOpticalSurfaceTarget(
   const scaleRatio = correctedScale > 1e-6 ? scale / correctedScale : 1;
   affine = affine.map((value) => value * scaleRatio) as [number, number, number, number];
 
-  return { x, y, affine, rotation, scale, confidence: next.confidence };
+  const oldHomography = previous.homography ?? [1, 0, 0, 0, 1, 0, 0, 0];
+  const rawHomography = next.homography ?? oldHomography;
+  const homography = oldHomography.map((value, index) => value + ((rawHomography[index] ?? value) - value) * alpha) as VfxSurfaceTarget['homography'];
+  return { x, y, affine, rotation, scale, confidence: next.confidence, ...(homography ? { homography } : {}) };
 }
 
 /** Tracks all nine points with pyramidal Lucas–Kanade, then refines and fits a local perspective surface. */
@@ -2483,6 +2591,7 @@ export function trackOpticalSurface(
     y: fitted.y,
     confidence: fitted.confidence,
     affine: fitted.affine,
+    homography: fitted.homography,
   };
   const target = smoothOpticalSurfaceTarget(previous.target, fittedTarget, anchor);
   return { points, target, lastVideoTime: videoTime, misses: 0 };
@@ -5883,9 +5992,144 @@ function drawMuzzleRelighting(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
   ctx.restore();
 }
 
+const vfxCompositeLayers = new WeakMap<HTMLCanvasElement, HTMLCanvasElement>();
+const vfxOcclusionMattes = new WeakMap<HTMLCanvasElement, HTMLCanvasElement>();
+
+function getVfxCompositeLayer(canvas: HTMLCanvasElement, width: number, height: number): HTMLCanvasElement {
+  let layer = vfxCompositeLayers.get(canvas);
+  if (!layer) {
+    layer = canvas.ownerDocument.createElement('canvas');
+    vfxCompositeLayers.set(canvas, layer);
+  }
+  if (layer.width !== width || layer.height !== height) {
+    layer.width = width;
+    layer.height = height;
+  }
+  return layer;
+}
+
+function applyBakedOcclusionMask(
+  layerContext: CanvasRenderingContext2D,
+  outputCanvas: HTMLCanvasElement,
+  mask: VfxOcclusionMask,
+  mesh: VfxPlanarMesh,
+  centerX: number,
+  centerY: number,
+): void {
+  if (!mask.data.some((value) => value > 0)) return;
+  let matte = vfxOcclusionMattes.get(outputCanvas);
+  if (!matte) {
+    matte = outputCanvas.ownerDocument.createElement('canvas');
+    vfxOcclusionMattes.set(outputCanvas, matte);
+  }
+  if (matte.width !== mask.width || matte.height !== mask.height) {
+    matte.width = mask.width;
+    matte.height = mask.height;
+  }
+  const matteContext = matte.getContext('2d');
+  if (!matteContext) return;
+  const pixels = matteContext.createImageData(mask.width, mask.height);
+  for (let index = 0; index < mask.width * mask.height; index += 1) {
+    const pixel = index * 4;
+    pixels.data[pixel] = 255;
+    pixels.data[pixel + 1] = 255;
+    pixels.data[pixel + 2] = 255;
+    pixels.data[pixel + 3] = Math.max(0, Math.min(255, mask.data[index] ?? 0));
+  }
+  matteContext.putImageData(pixels, 0, 0);
+  layerContext.save();
+  layerContext.globalCompositeOperation = 'destination-in';
+  layerContext.drawImage(
+    matte,
+    centerX - mesh.spanX * 0.5,
+    centerY - mesh.spanY * 0.5,
+    mesh.spanX,
+    mesh.spanY,
+  );
+  layerContext.restore();
+}
+
+function drawWarpedTriangle(
+  ctx: CanvasRenderingContext2D,
+  source: HTMLCanvasElement,
+  sourcePoints: Array<{ x: number; y: number }>,
+  targetPoints: Array<{ x: number; y: number }>,
+): void {
+  const [sourceA, sourceB, sourceC] = sourcePoints;
+  const [targetA, targetB, targetC] = targetPoints;
+  if (!sourceA || !sourceB || !sourceC || !targetA || !targetB || !targetC) return;
+  const determinant = (sourceB.x - sourceA.x) * (sourceC.y - sourceA.y)
+    - (sourceC.x - sourceA.x) * (sourceB.y - sourceA.y);
+  if (Math.abs(determinant) < 0.0001) return;
+  const a = ((targetB.x - targetA.x) * (sourceC.y - sourceA.y)
+    - (targetC.x - targetA.x) * (sourceB.y - sourceA.y)) / determinant;
+  const c = ((targetC.x - targetA.x) * (sourceB.x - sourceA.x)
+    - (targetB.x - targetA.x) * (sourceC.x - sourceA.x)) / determinant;
+  const b = ((targetB.y - targetA.y) * (sourceC.y - sourceA.y)
+    - (targetC.y - targetA.y) * (sourceB.y - sourceA.y)) / determinant;
+  const d = ((targetC.y - targetA.y) * (sourceB.x - sourceA.x)
+    - (targetB.y - targetA.y) * (sourceC.x - sourceA.x)) / determinant;
+  const e = targetA.x - a * sourceA.x - c * sourceA.y;
+  const f = targetA.y - b * sourceA.x - d * sourceA.y;
+  const sourceLeft = Math.max(0, Math.floor(Math.min(sourceA.x, sourceB.x, sourceC.x)) - 1);
+  const sourceTop = Math.max(0, Math.floor(Math.min(sourceA.y, sourceB.y, sourceC.y)) - 1);
+  const sourceRight = Math.min(source.width, Math.ceil(Math.max(sourceA.x, sourceB.x, sourceC.x)) + 1);
+  const sourceBottom = Math.min(source.height, Math.ceil(Math.max(sourceA.y, sourceB.y, sourceC.y)) + 1);
+  const sourceWidth = sourceRight - sourceLeft;
+  const sourceHeight = sourceBottom - sourceTop;
+  if (sourceWidth <= 0 || sourceHeight <= 0) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(targetA.x, targetA.y);
+  ctx.lineTo(targetB.x, targetB.y);
+  ctx.lineTo(targetC.x, targetC.y);
+  ctx.closePath();
+  ctx.clip();
+  ctx.setTransform(a, b, c, d, e, f);
+  ctx.drawImage(source, sourceLeft, sourceTop, sourceWidth, sourceHeight, sourceLeft, sourceTop, sourceWidth, sourceHeight);
+  ctx.restore();
+}
+
+function compositeVfxMesh(
+  outputContext: CanvasRenderingContext2D,
+  layer: HTMLCanvasElement,
+  mesh: VfxPlanarMesh,
+  sourceCenterX: number,
+  sourceCenterY: number,
+): void {
+  const sourcePoint = (column: number, row: number) => ({
+    x: sourceCenterX - mesh.spanX * 0.5 + column / 3 * mesh.spanX,
+    y: sourceCenterY - mesh.spanY * 0.5 + row / 3 * mesh.spanY,
+  });
+  const targetPoint = (column: number, row: number) => {
+    const point = mesh.points[row * 4 + column];
+    return point ? { x: point[0], y: point[1] } : { x: sourceCenterX, y: sourceCenterY };
+  };
+  outputContext.save();
+  outputContext.setTransform(1, 0, 0, 1, 0, 0);
+  outputContext.globalAlpha = 1;
+  outputContext.globalCompositeOperation = 'source-over';
+  for (let row = 0; row < 3; row += 1) {
+    for (let column = 0; column < 3; column += 1) {
+      const sourceTopLeft = sourcePoint(column, row);
+      const sourceTopRight = sourcePoint(column + 1, row);
+      const sourceBottomRight = sourcePoint(column + 1, row + 1);
+      const sourceBottomLeft = sourcePoint(column, row + 1);
+      const targetTopLeft = targetPoint(column, row);
+      const targetTopRight = targetPoint(column + 1, row);
+      const targetBottomRight = targetPoint(column + 1, row + 1);
+      const targetBottomLeft = targetPoint(column, row + 1);
+      drawWarpedTriangle(outputContext, layer, [sourceTopLeft, sourceTopRight, sourceBottomRight], [targetTopLeft, targetTopRight, targetBottomRight]);
+      drawWarpedTriangle(outputContext, layer, [sourceTopLeft, sourceBottomRight, sourceBottomLeft], [targetTopLeft, targetBottomRight, targetBottomLeft]);
+    }
+  }
+  outputContext.restore();
+}
+
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
+  const { ctx: outputContext, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
+  let ctx = outputContext;
   // The trajectories are derived from the playhead time and allocate no particle objects.
   // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
   let bloodParticleBudget = 120;
@@ -5914,6 +6158,27 @@ export function drawVfxMarks(frame: VfxFrame): void {
     const e = Number.isFinite(nominalDuration) && Number.isFinite(duration)
       ? Math.min(nominalDuration * 0.999, rawElapsed / Math.max(0.2, duration) * nominalDuration)
       : rawElapsed;
+    const mesh = transform.mesh;
+    let meshLayer: HTMLCanvasElement | null = null;
+    if (mesh && mesh.points.length === 16) {
+      meshLayer = getVfxCompositeLayer(outputContext.canvas, width, height);
+      const meshContext = meshLayer.getContext('2d');
+      if (meshContext) {
+        meshContext.setTransform(1, 0, 0, 1, 0, 0);
+        meshContext.clearRect(0, 0, width, height);
+        ctx = meshContext;
+        m.x = sourceMark.x;
+        m.y = sourceMark.y;
+        m.scale = sourceMark.scale ?? 1;
+        m.rotation = sourceMark.rotation ?? 0;
+        m.affine = undefined;
+      } else {
+        meshLayer = null;
+        ctx = outputContext;
+      }
+    } else {
+      ctx = outputContext;
+    }
     ctx.save();
     applyVfxTransform(ctx, m, surfaceTarget ?? bodyTarget);
     const realisticBlend = m.realisticBlend ?? frame.automaticEffectIntegration ?? true;
@@ -6038,6 +6303,14 @@ export function drawVfxMarks(frame: VfxFrame): void {
         break;
     }
     ctx.restore();
+    if (meshLayer && mesh) {
+      if (transform.occlusionMask) {
+        const meshContext = meshLayer.getContext('2d');
+        if (meshContext) applyBakedOcclusionMask(meshContext, outputContext.canvas, transform.occlusionMask, mesh, sourceMark.x, sourceMark.y);
+      }
+      compositeVfxMesh(outputContext, meshLayer, mesh, sourceMark.x, sourceMark.y);
+      ctx = outputContext;
+    }
     if (m.vfx === 'arterialPump') {
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
