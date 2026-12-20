@@ -223,7 +223,7 @@ export default function EffectsPanel({
       >
         <CircleCheck className="h-3.5 w-3.5 flex-shrink-0" />
         <span className="min-w-0 flex-1 truncate">
-          LEO AUTO VFX ENGINE v1.6.0 • Offline GPU/CPU
+          LEO AUTO VFX ENGINE v1.7.0 • Offline GPU/CPU
         </span>
       </div>
       {faceTrackingStatus !== 'idle' && (

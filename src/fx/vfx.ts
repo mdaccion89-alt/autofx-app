@@ -3588,56 +3588,589 @@ function drawExplosion(
   ctx.restore();
 }
 
-function drawAura(ctx: CanvasRenderingContext2D, x: number, y: number, t: number): void {
-  const seedBase = Math.floor(t * 20);
+/* ---------- Sistema Híbrido Profesional (Fuego/Humo Loop + Fallback Procedural, Energía 4-Pass Glow) ---------- */
+
+export type HybridVfxAssetKey = 'fireLoop' | 'smokeLoop' | 'embersLoop';
+
+export interface HybridVfxAssetDescriptor {
+  url: string;
+  type: 'video' | 'sprite';
+  cols?: number;
+  rows?: number;
+  fps?: number;
+}
+
+interface LoadedHybridAsset {
+  descriptor: HybridVfxAssetDescriptor;
+  video?: HTMLVideoElement;
+  image?: HTMLImageElement;
+  ready: boolean;
+  failed: boolean;
+}
+
+const hybridAssetRegistry = new Map<HybridVfxAssetKey, LoadedHybridAsset>();
+let hybridManifestLoaded = false;
+let hybridManifestPromise: Promise<void> | null = null;
+let hybridBufferCanvas: HTMLCanvasElement | null = null;
+let hybridBufferCtx: CanvasRenderingContext2D | null = null;
+
+function getHybridBuffer(width: number, height: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (typeof document === 'undefined') return null;
+  if (!hybridBufferCanvas) {
+    hybridBufferCanvas = document.createElement('canvas');
+    hybridBufferCtx = hybridBufferCanvas.getContext('2d');
+  }
+  if (!hybridBufferCtx) return null;
+  const w = Math.max(64, Math.min(2048, Math.round(width)));
+  const h = Math.max(64, Math.min(2048, Math.round(height)));
+  if (hybridBufferCanvas.width !== w || hybridBufferCanvas.height !== h) {
+    hybridBufferCanvas.width = w;
+    hybridBufferCanvas.height = h;
+  }
+  hybridBufferCtx.setTransform(1, 0, 0, 1, 0, 0);
+  hybridBufferCtx.clearRect(0, 0, w, h);
+  return { canvas: hybridBufferCanvas, ctx: hybridBufferCtx };
+}
+
+function hydrateHybridAsset(key: HybridVfxAssetKey, descriptor: HybridVfxAssetDescriptor): void {
+  if (typeof document === 'undefined' || !descriptor.url) return;
+  const existing = hybridAssetRegistry.get(key);
+  if (existing && existing.descriptor.url === descriptor.url && !existing.failed) return;
+  const entry: LoadedHybridAsset = { descriptor, ready: false, failed: false };
+  hybridAssetRegistry.set(key, entry);
+  if (descriptor.type === 'video') {
+    const video = document.createElement('video');
+    video.src = descriptor.url;
+    video.loop = true;
+    video.muted = true;
+    video.playsInline = true;
+    video.crossOrigin = 'anonymous';
+    video.preload = 'auto';
+    video.addEventListener('canplay', () => {
+      entry.ready = true;
+      void video.play().catch(() => {});
+    }, { once: true });
+    video.addEventListener('error', () => {
+      entry.failed = true;
+      entry.ready = false;
+    }, { once: true });
+    entry.video = video;
+  } else {
+    const image = new Image();
+    image.crossOrigin = 'anonymous';
+    image.onload = () => { entry.ready = true; };
+    image.onerror = () => { entry.failed = true; entry.ready = false; };
+    image.src = descriptor.url;
+    entry.image = image;
+  }
+}
+
+export function registerHybridVfxAsset(key: HybridVfxAssetKey, descriptor: HybridVfxAssetDescriptor): void {
+  hydrateHybridAsset(key, descriptor);
+}
+
+function ensureHybridManifestLoaded(): void {
+  if (hybridManifestLoaded || hybridManifestPromise || typeof fetch === 'undefined' || typeof window === 'undefined') return;
+  const manifestUrl = new URL('vfx/manifest.json', new URL(import.meta.env?.BASE_URL ?? './', window.location.href)).href;
+  hybridManifestPromise = fetch(manifestUrl)
+    .then((response) => (response.ok ? response.json() : null))
+    .then((payload: { assets?: Partial<Record<HybridVfxAssetKey, HybridVfxAssetDescriptor>> } | null) => {
+      hybridManifestLoaded = true;
+      const assets = payload?.assets;
+      if (!assets) return;
+      (['fireLoop', 'smokeLoop', 'embersLoop'] as HybridVfxAssetKey[]).forEach((key) => {
+        const desc = assets[key];
+        if (!desc?.url) return;
+        const resolvedUrl = new URL(desc.url, manifestUrl).href;
+        hydrateHybridAsset(key, { ...desc, url: resolvedUrl });
+      });
+    })
+    .catch(() => {
+      hybridManifestLoaded = true;
+    })
+    .finally(() => {
+      hybridManifestPromise = null;
+    });
+}
+
+function hash2D(ix: number, iy: number, seed: number): number {
+  const n = Math.sin(ix * 127.1 + iy * 311.7 + seed * 74.7) * 43758.5453123;
+  return n - Math.floor(n);
+}
+
+function valueNoise2D(x: number, y: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const a = hash2D(ix, iy, seed);
+  const b = hash2D(ix + 1, iy, seed);
+  const c = hash2D(ix, iy + 1, seed);
+  const d = hash2D(ix + 1, iy + 1, seed);
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+
+function fbmTurbulence(x: number, y: number, seed: number): number {
+  let value = 0;
+  let amplitude = 0.55;
+  let frequency = 1;
+  for (let octave = 0; octave < 3; octave += 1) {
+    value += amplitude * Math.abs(valueNoise2D(x * frequency, y * frequency, seed + octave * 13.37) * 2 - 1);
+    frequency *= 2.04;
+    amplitude *= 0.48;
+  }
+  return value;
+}
+
+function drawHybridLoopSource(
+  bufCtx: CanvasRenderingContext2D,
+  assetKey: HybridVfxAssetKey,
+  elapsed: number,
+  drawWidth: number,
+  drawHeight: number,
+): boolean {
+  const entry = hybridAssetRegistry.get(assetKey);
+  if (!entry || !entry.ready || entry.failed) return false;
+  if (entry.video && entry.video.readyState >= 2) {
+    const duration = entry.video.duration;
+    if (Number.isFinite(duration) && duration > 0.1) {
+      const targetTime = elapsed % duration;
+      if (Math.abs(entry.video.currentTime - targetTime) > 0.25) {
+        try { entry.video.currentTime = targetTime; } catch { /* Keep current decoded frame. */ }
+      }
+    }
+    bufCtx.drawImage(entry.video, -drawWidth * 0.5, -drawHeight * 0.82, drawWidth, drawHeight);
+    return true;
+  }
+  if (entry.image && entry.image.naturalWidth > 0) {
+    const cols = Math.max(1, entry.descriptor.cols ?? 1);
+    const rows = Math.max(1, entry.descriptor.rows ?? 1);
+    const totalFrames = cols * rows;
+    const fps = entry.descriptor.fps ?? 24;
+    const frameIndex = Math.floor(elapsed * fps) % totalFrames;
+    const col = frameIndex % cols;
+    const row = Math.floor(frameIndex / cols);
+    const sw = entry.image.naturalWidth / cols;
+    const sh = entry.image.naturalHeight / rows;
+    bufCtx.drawImage(entry.image, col * sw, row * sh, sw, sh, -drawWidth * 0.5, -drawHeight * 0.82, drawWidth, drawHeight);
+    return true;
+  }
+  return false;
+}
+
+function drawProceduralTurbulentFire(
+  bufCtx: CanvasRenderingContext2D,
+  elapsed: number,
+  seed: number,
+  intensity: number,
+  vx: number,
+  vy: number,
+): void {
+  const flicker = 0.84 + 0.16 * Math.sin(elapsed * 19 + seed) + 0.08 * Math.sin(elapsed * 37 + seed * 1.3);
+  const trailBias = Math.max(-42, Math.min(42, -vx * 0.09));
+  const liftBias = Math.max(-28, Math.min(28, -vy * 0.06));
+  bufCtx.save();
+  bufCtx.globalCompositeOperation = 'lighter';
+
+  // Core turbulent flame tongues driven by multi-octave noise
+  for (let tongue = 0; tongue < 18; tongue += 1) {
+    const phase = (elapsed * (0.85 + rnd(seed + tongue * 11) * 0.55) + rnd(seed + tongue * 17)) % 1;
+    const turb = fbmTurbulence(tongue * 0.7 + elapsed * 1.8, phase * 3.1 - elapsed * 2.6, seed);
+    const sway = (turb - 0.5) * (36 + phase * 42) + Math.sin(elapsed * 4.5 + tongue * 1.7) * (8 + phase * 16) + trailBias * phase;
+    const x = sway + (rnd(seed + tongue * 23) - 0.5) * 44 * (1 - phase * 0.35);
+    const y = -phase * (175 + rnd(seed + tongue * 29) * 85) + liftBias * phase;
+    const rx = (20 + rnd(seed + tongue * 31) * 28 + turb * 12) * (1 - phase * 0.42) * intensity;
+    const ry = (34 + rnd(seed + tongue * 37) * 42 + turb * 18) * (1 - phase * 0.28) * intensity;
+    const flame = bufCtx.createRadialGradient(x, y + ry * 0.18, 1, x, y, Math.max(rx, ry));
+    if (phase < 0.32) {
+      flame.addColorStop(0, `rgba(255,252,235,${0.72 * flicker})`);
+      flame.addColorStop(0.28, `rgba(255,205,78,${0.56 * flicker})`);
+      flame.addColorStop(0.65, `rgba(255,98,22,${0.32 * flicker})`);
+      flame.addColorStop(1, 'rgba(90,12,2,0)');
+    } else {
+      flame.addColorStop(0, `rgba(255,196,72,${0.54 * flicker})`);
+      flame.addColorStop(0.35, `rgba(240,86,20,${0.36 * flicker})`);
+      flame.addColorStop(0.72, `rgba(140,26,10,${0.18 * flicker})`);
+      flame.addColorStop(1, 'rgba(40,6,2,0)');
+    }
+    bufCtx.fillStyle = flame;
+    traceFractalEllipse(bufCtx, x, y, rx, ry, seed + tongue * 43 + Math.floor(elapsed * 8) * 0.17, 0.28, 32, (sway * 0.008));
+    bufCtx.fill();
+  }
+
+  // Hot white-yellow core plume anchored directly to the hand/object point
+  const core = bufCtx.createRadialGradient(0, -18, 2, 0, -28, 62 * intensity);
+  core.addColorStop(0, `rgba(255,255,255,${0.78 * flicker})`);
+  core.addColorStop(0.3, `rgba(255,220,110,${0.52 * flicker})`);
+  core.addColorStop(0.7, `rgba(255,105,28,${0.22 * flicker})`);
+  core.addColorStop(1, 'rgba(255,80,10,0)');
+  bufCtx.fillStyle = core;
+  bufCtx.beginPath();
+  bufCtx.ellipse(0, -24, 46 * intensity, 68 * intensity, 0, 0, Math.PI * 2);
+  bufCtx.fill();
+
+  // Ballistic glowing embers with turbulent curl
+  for (let spark = 0; spark < 42; spark += 1) {
+    const cycle = (elapsed * (0.9 + rnd(seed + spark * 13) * 0.45) + rnd(seed + spark * 47) * 1.6) % 1.6;
+    const angle = -Math.PI / 2 + (rnd(seed + spark * 53) - 0.5) * 1.4;
+    const speed = 78 + rnd(seed + spark * 59) * 190;
+    const turb = fbmTurbulence(spark * 0.4, cycle * 2.4, seed + 5) - 0.5;
+    const sx = Math.cos(angle) * speed * cycle + turb * 65 * cycle + trailBias * cycle * 0.85;
+    const sy = Math.sin(angle) * speed * cycle + 0.5 * 145 * cycle * cycle + liftBias * cycle * 0.5;
+    const alpha = Math.max(0, (1 - cycle / 1.6) * (0.7 + rnd(seed + spark * 61) * 0.3));
+    const px = sx - (Math.cos(angle) * 6 + trailBias * 0.14);
+    const py = sy - (Math.sin(angle) * 6 + 3);
+    bufCtx.strokeStyle = spark % 4 === 0
+      ? `rgba(255,255,230,${alpha})`
+      : `rgba(255,${135 + Math.round(rnd(seed + spark * 67) * 95)},55,${alpha})`;
+    bufCtx.lineWidth = 0.9 + rnd(seed + spark * 71) * 1.9;
+    bufCtx.beginPath();
+    bufCtx.moveTo(px, py);
+    bufCtx.lineTo(sx, sy);
+    bufCtx.stroke();
+  }
+  bufCtx.restore();
+}
+
+function drawProceduralTurbulentSmoke(
+  bufCtx: CanvasRenderingContext2D,
+  elapsed: number,
+  seed: number,
+  intensity: number,
+  vx: number,
+  vy: number,
+  warmTint = false,
+): void {
+  const trailBias = Math.max(-68, Math.min(68, -vx * 0.16));
+  const liftBias = Math.max(-36, Math.min(36, -vy * 0.08));
+  bufCtx.save();
+  bufCtx.globalCompositeOperation = 'screen';
+  for (let layer = 0; layer < 22; layer += 1) {
+    const phase = (elapsed * (0.16 + rnd(seed + layer * 7) * 0.14) + rnd(seed + layer * 13)) % 1;
+    const turb = fbmTurbulence(layer * 0.63 + elapsed * 0.45, phase * 2.3 - elapsed * 0.7, seed + 19);
+    const drift = (turb - 0.5) * (46 + phase * 68) + Math.sin(elapsed * 0.9 + layer * 2.1) * (18 + phase * 28) + trailBias * phase;
+    const x = drift + (rnd(seed + layer * 19) - 0.5) * (38 + phase * 42);
+    const y = -phase * (235 + rnd(seed + layer * 23) * 125) + liftBias * phase;
+    const radius = (34 + rnd(seed + layer * 29) * 46 + phase * 34) * intensity;
+    const opacity = (0.14 + rnd(seed + layer * 31) * 0.09) * Math.sin(Math.min(1, phase * 1.1) * Math.PI);
+    const puff = bufCtx.createRadialGradient(x - radius * 0.16, y - radius * 0.22, 2, x, y, radius);
+    if (warmTint && phase < 0.38) {
+      puff.addColorStop(0, `rgba(255,190,120,${opacity * 0.85})`);
+      puff.addColorStop(0.45, `rgba(175,135,112,${opacity * 0.65})`);
+      puff.addColorStop(0.85, `rgba(82,78,86,${opacity * 0.28})`);
+      puff.addColorStop(1, 'rgba(20,20,24,0)');
+    } else {
+      puff.addColorStop(0, `rgba(220,226,236,${opacity})`);
+      puff.addColorStop(0.46, `rgba(138,148,162,${opacity * 0.72})`);
+      puff.addColorStop(0.84, `rgba(68,76,88,${opacity * 0.34})`);
+      puff.addColorStop(1, 'rgba(20,24,30,0)');
+    }
+    bufCtx.fillStyle = puff;
+    traceFractalEllipse(bufCtx, x, y, radius * (0.9 + turb * 0.35), radius * (0.68 + turb * 0.28), seed + layer * 41, 0.22, 28, Math.sin(elapsed * 0.38 + layer) * 0.25);
+    bufCtx.fill();
+  }
+  bufCtx.restore();
+}
+
+function drawHybridFireAndSmoke(
+  ctx: CanvasRenderingContext2D,
+  mark: VfxMark,
+  elapsed: number,
+  seed: number,
+  intensity: number,
+  assetKey: HybridVfxAssetKey,
+  velocity: { x: number; y: number },
+  kind: 'fire' | 'smoke' | 'embers',
+): void {
+  ensureHybridManifestLoaded();
+  const bufferSize = kind === 'smoke' ? 520 : 420;
+  const buf = getHybridBuffer(bufferSize, bufferSize);
+  if (!buf) return;
+  const cx = buf.canvas.width * 0.5;
+  const cy = buf.canvas.height * 0.82;
+  const speed = Math.hypot(velocity.x, velocity.y);
+  const velocityTilt = Math.max(-0.62, Math.min(0.62, -velocity.x / 520));
+  const stretch = 1 + Math.min(0.45, speed / 950);
+
+  buf.ctx.save();
+  buf.ctx.translate(cx, cy);
+  buf.ctx.rotate(velocityTilt);
+  buf.ctx.scale(1 / Math.sqrt(stretch), stretch);
+  const usedMedia = drawHybridLoopSource(buf.ctx, assetKey, elapsed, bufferSize * 0.9, bufferSize * 0.9);
+  if (!usedMedia) {
+    if (kind === 'fire') {
+      drawProceduralTurbulentSmoke(buf.ctx, elapsed, seed + 101, intensity * 0.72, velocity.x, velocity.y, true);
+      drawProceduralTurbulentFire(buf.ctx, elapsed, seed, intensity, velocity.x, velocity.y);
+    } else if (kind === 'smoke') {
+      drawProceduralTurbulentSmoke(buf.ctx, elapsed, seed, intensity, velocity.x, velocity.y, false);
+    } else {
+      drawProceduralTurbulentFire(buf.ctx, elapsed, seed, intensity * 0.65, velocity.x, velocity.y);
+    }
+  }
+  buf.ctx.restore();
+
+  // Pass 1: screen composite over black-background loop / procedural turbulent fire & smoke
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = kind === 'smoke' ? 0.86 : 0.98;
+  ctx.drawImage(buf.canvas, mark.x - cx, mark.y - cy);
+  ctx.restore();
+
+  // Pass 2: second bloom pass with blur(20px) + lighter for cinematic glow/halation
+  ctx.save();
+  ctx.filter = 'blur(20px)';
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = kind === 'smoke' ? 0.24 : 0.68;
+  ctx.drawImage(buf.canvas, mark.x - cx, mark.y - cy);
+  ctx.filter = 'none';
+  ctx.restore();
+}
+
+function buildBoltPolyline(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  segs: number,
+  jitter: number,
+  seed: number,
+): Array<[number, number]> {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len = Math.hypot(dx, dy) || 1;
+  const px = -dy / len;
+  const py = dx / len;
+  const points: Array<[number, number]> = [[x0, y0]];
+  for (let i = 1; i < segs; i += 1) {
+    const t = i / segs;
+    const envelope = Math.sin(t * Math.PI);
+    const off = (rnd(seed + i * 1.37) - 0.5) * 2 * jitter * (0.4 + 0.6 * envelope);
+    points.push([x0 + dx * t + px * off, y0 + dy * t + py * off]);
+  }
+  points.push([x1, y1]);
+  return points;
+}
+
+function tracePolyline(ctx: CanvasRenderingContext2D, points: Array<[number, number]>): void {
+  if (points.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(points[0][0], points[0][1]);
+  for (let i = 1; i < points.length; i += 1) {
+    ctx.lineTo(points[i][0], points[i][1]);
+  }
+  ctx.stroke();
+}
+
+/**
+ * 4-pass Exponential Glow for procedural electric arcs & plasma beams:
+ *   Pass 1: Wide outer halo ('screen')
+ *   Pass 2: Mid saturated electric glow ('screen')
+ *   Pass 3: Tight bright plasma sheath ('lighter')
+ *   Pass 4: Pure white core '#FFFFFF' ('lighter')
+ */
+function drawExponentialGlowBolt(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  segs: number,
+  jitter: number,
+  seed: number,
+  baseWidth: number,
+  outerColor: string,
+  midColor: string,
+  innerColor: string,
+  alphaScale = 1,
+): void {
+  const points = buildBoltPolyline(x0, y0, x1, y1, segs, jitter, seed);
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // Pass 1: Wide outer exponential halo (screen)
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = 0.24 * alphaScale;
+  ctx.strokeStyle = outerColor;
+  ctx.shadowColor = outerColor;
+  ctx.shadowBlur = 32;
+  ctx.lineWidth = baseWidth * 7.2;
+  tracePolyline(ctx, points);
+
+  // Pass 2: Mid saturated glow (screen)
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = 0.52 * alphaScale;
+  ctx.strokeStyle = midColor;
+  ctx.shadowColor = midColor;
+  ctx.shadowBlur = 18;
+  ctx.lineWidth = baseWidth * 3.4;
+  tracePolyline(ctx, points);
+
+  // Pass 3: Tight intense plasma sheath (lighter)
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.85 * alphaScale;
+  ctx.strokeStyle = innerColor;
+  ctx.shadowColor = innerColor;
+  ctx.shadowBlur = 9;
+  ctx.lineWidth = baseWidth * 1.65;
+  tracePolyline(ctx, points);
+
+  // Pass 4: Pure white core #FFFFFF (lighter)
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.98 * alphaScale;
+  ctx.strokeStyle = '#FFFFFF';
+  ctx.shadowColor = '#FFFFFF';
+  ctx.shadowBlur = 4;
+  ctx.lineWidth = Math.max(1.1, baseWidth * 0.65);
+  tracePolyline(ctx, points);
+
+  ctx.restore();
+}
+
+/** Flickering interactive skin lighting using 'color-dodge' around active emitters. */
+function drawFlickeringSkinLight(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  rgb: string,
+  baseIntensity: number,
+  elapsed: number,
+  seed: number,
+): void {
+  const flicker = 0.52 + 0.3 * Math.abs(Math.sin(elapsed * 47 + seed)) + 0.18 * Math.sin(elapsed * 93 + seed * 1.7);
+  const intensity = Math.max(0, Math.min(0.85, baseIntensity * flicker));
+  ctx.save();
+  ctx.globalCompositeOperation = 'color-dodge';
+  const glow = ctx.createRadialGradient(x, y, 2, x, y, radius);
+  glow.addColorStop(0, `rgba(255,255,255,${intensity * 0.65})`);
+  glow.addColorStop(0.26, `rgba(${rgb},${intensity * 0.58})`);
+  glow.addColorStop(0.65, `rgba(${rgb},${intensity * 0.18})`);
+  glow.addColorStop(1, `rgba(${rgb},0)`);
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/** Physics-driven electric sparks with gravity, exponential drag, and velocity streaks. */
+function drawPhysicsSparks(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  elapsed: number,
+  seed: number,
+  count: number,
+  rgb: string,
+  vx = 0,
+  vy = 0,
+): void {
+  const drag = 2.6;
+  const gravity = 460;
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+  for (let i = 0; i < count; i += 1) {
+    const lifeDuration = 0.35 + rnd(seed + i * 17) * 0.55;
+    const t = (elapsed + rnd(seed + i * 29) * lifeDuration) % lifeDuration;
+    const norm = t / lifeDuration;
+    const angle = rnd(seed + i * 31) * Math.PI * 2;
+    const speed = 95 + rnd(seed + i * 37) * 260;
+    const ivx = Math.cos(angle) * speed - vx * 0.35;
+    const ivy = Math.sin(angle) * speed - 65 - vy * 0.35;
+    const expTerm = (1 - Math.exp(-drag * t)) / drag;
+    const px = x + ivx * expTerm;
+    const py = y + ivy * expTerm + 0.5 * gravity * t * t;
+    const cvx = ivx * Math.exp(-drag * t);
+    const cvy = ivy * Math.exp(-drag * t) + gravity * t;
+    const tailScale = 0.022 + rnd(seed + i * 41) * 0.018;
+    const alpha = Math.pow(1 - norm, 1.35) * (0.7 + rnd(seed + i * 43) * 0.3);
+    ctx.strokeStyle = norm < 0.3 ? `rgba(255,255,255,${alpha})` : `rgba(${rgb},${alpha})`;
+    ctx.lineWidth = (1 - norm * 0.65) * (1.2 + rnd(seed + i * 53) * 1.6);
+    ctx.beginPath();
+    ctx.moveTo(px - cvx * tailScale, py - cvy * tailScale);
+    ctx.lineTo(px, py);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
 
-  // Resplandor pulsante
-  const pulse = 1 + 0.15 * Math.sin(t * 4);
-  const g = ctx.createRadialGradient(x, y, 0, x, y, 90 * pulse);
-  g.addColorStop(0, 'rgba(140,90,255,0.30)');
-  g.addColorStop(0.7, 'rgba(60,120,255,0.12)');
+function drawAura(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  t: number,
+  velocity: { x: number; y: number } = { x: 0, y: 0 },
+): void {
+  const seedBase = Math.floor(t * 24);
+  const pulse = 1 + 0.14 * Math.sin(t * 4.8);
+  const trailX = Math.max(-36, Math.min(36, -velocity.x * 0.07));
+  const trailY = Math.max(-36, Math.min(36, -velocity.y * 0.07));
+  ctx.save();
+
+  // Interactive flickering skin illumination via color-dodge
+  drawFlickeringSkinLight(ctx, x, y, 165 * pulse, '139,92,246', 0.42, t, seedBase * 0.37);
+
+  // Outer energy bloom (screen)
+  ctx.globalCompositeOperation = 'screen';
+  const g = ctx.createRadialGradient(x + trailX * 0.3, y + trailY * 0.3, 4, x, y, 128 * pulse);
+  g.addColorStop(0, 'rgba(255,255,255,0.42)');
+  g.addColorStop(0.28, 'rgba(139,92,246,0.34)');
+  g.addColorStop(0.68, 'rgba(34,211,238,0.16)');
   g.addColorStop(1, 'rgba(34,211,238,0)');
   ctx.fillStyle = g;
   ctx.beginPath();
-  ctx.arc(x, y, 90 * pulse, 0, Math.PI * 2);
+  ctx.arc(x, y, 128 * pulse, 0, Math.PI * 2);
   ctx.fill();
 
-  // Rayos eléctricos orbitando
-  ctx.lineWidth = 2;
-  for (let i = 0; i < 4; i++) {
-    const a = t * 2.2 + i * (Math.PI / 2) + Math.sin(t * 7 + i) * 0.4;
-    const len = 45 + Math.sin(t * 9 + i * 2) * 18;
-    ctx.strokeStyle = `rgba(150,200,255,${0.55 + 0.3 * Math.abs(Math.sin(t * 11 + i))})`;
-    boltPath(
+  // 4-pass Exponential Glow orbiting lightning arcs
+  for (let i = 0; i < 6; i += 1) {
+    const a = t * (i % 2 ? 2.6 : -2.1) + i * (Math.PI / 3) + Math.sin(t * 7 + i) * 0.42;
+    const len = 54 + Math.sin(t * 11 + i * 2) * 24;
+    const x0 = x + Math.cos(a) * 18;
+    const y0 = y + Math.sin(a) * 18;
+    const x1 = x + Math.cos(a) * len + trailX * 0.55;
+    const y1 = y + Math.sin(a) * len + trailY * 0.55;
+    drawExponentialGlowBolt(
       ctx,
-      x + Math.cos(a) * 20,
-      y + Math.sin(a) * 20,
-      x + Math.cos(a) * len,
-      y + Math.sin(a) * len,
-      5,
-      10,
-      seedBase * 17 + i,
+      x0,
+      y0,
+      x1,
+      y1,
+      7,
+      12,
+      seedBase * 17 + i * 31,
+      1.6,
+      i % 2 ? '#5b21b6' : '#0284c7',
+      i % 2 ? '#a855f7' : '#22d3ee',
+      i % 2 ? '#e9d5ff' : '#cffafe',
+      0.88,
     );
   }
 
-  // Llamas de energía
-  for (let i = 0; i < 12; i++) {
-    const a = (i / 12) * Math.PI * 2 + t * 0.8;
-    const bx = x + Math.cos(a) * 55;
-    const by = y + Math.sin(a) * 44;
-    const fh = 18 + 10 * Math.abs(Math.sin(t * 5 + i * 1.3));
-    const fg = ctx.createLinearGradient(bx, by, bx, by - fh);
-    fg.addColorStop(0, i % 2 ? 'rgba(168,85,247,0.8)' : 'rgba(34,211,238,0.8)');
-    fg.addColorStop(1, 'rgba(168,85,247,0)');
+  // Rising plasma tongues
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 14; i += 1) {
+    const a = (i / 14) * Math.PI * 2 + t * 0.9;
+    const bx = x + Math.cos(a) * 58;
+    const by = y + Math.sin(a) * 46;
+    const fh = 22 + 16 * Math.abs(Math.sin(t * 6 + i * 1.3));
+    const fg = ctx.createLinearGradient(bx, by, bx + trailX * 0.3, by - fh);
+    fg.addColorStop(0, 'rgba(255,255,255,0.72)');
+    fg.addColorStop(0.28, i % 2 ? 'rgba(168,85,247,0.82)' : 'rgba(34,211,238,0.82)');
+    fg.addColorStop(1, 'rgba(124,58,237,0)');
     ctx.fillStyle = fg;
     ctx.beginPath();
-    ctx.moveTo(bx - 5, by);
-    ctx.quadraticCurveTo(bx, by - fh * 1.6, bx + 5, by);
+    ctx.moveTo(bx - 6, by);
+    ctx.quadraticCurveTo(bx + trailX * 0.25, by - fh * 1.65, bx + 6, by);
     ctx.closePath();
     ctx.fill();
   }
+
+  drawPhysicsSparks(ctx, x, y, t, 4409, 26, '125,211,252', velocity.x, velocity.y);
   ctx.restore();
 }
 
@@ -3922,7 +4455,14 @@ function drawCinematicBlood(ctx: CanvasRenderingContext2D, mark: VfxMark, elapse
   return particleCount;
 }
 
-function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+function drawAtmosphereAction(
+  ctx: CanvasRenderingContext2D,
+  mark: VfxMark,
+  elapsed: number,
+  width: number,
+  height: number,
+  velocity: { x: number; y: number } = { x: 0, y: 0 },
+): void {
   const seed = getMarkSeed(mark, 1907);
   const intensity = getVfxPresetForMark(mark)?.intensity ?? 1;
   const progress = Math.max(0, Math.min(1, elapsed / 2.8));
@@ -3967,60 +4507,12 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
       break;
     }
     case 'fireSparks': {
-      ctx.globalCompositeOperation = 'lighter';
-      const flicker = 0.82 + 0.18 * Math.sin(elapsed * 13 + seed);
-      for (let layer = 0; layer < 12; layer += 1) {
-        const phase = (elapsed * (0.72 + rnd(seed + layer * 11) * 0.4) + rnd(seed + layer * 17)) % 1;
-        const sway = Math.sin(elapsed * 2.4 + layer * 1.8) * (10 + layer * 1.1);
-        const x = mark.x + sway + (rnd(seed + layer * 23) - 0.5) * 42;
-        const y = mark.y - phase * (150 + rnd(seed + layer * 29) * 80);
-        const radiusX = (18 + rnd(seed + layer * 31) * 24) * (1 - phase * 0.45) * intensity;
-        const radiusY = (32 + rnd(seed + layer * 37) * 35) * (1 - phase * 0.35) * intensity;
-        const flame = ctx.createRadialGradient(x, y, 1, x, y, Math.max(radiusX, radiusY));
-        flame.addColorStop(0, `rgba(255,246,190,${0.56 * flicker})`);
-        flame.addColorStop(0.22, `rgba(255,173,58,${0.44 * flicker})`);
-        flame.addColorStop(0.62, `rgba(227,55,18,${0.24 * flicker})`);
-        flame.addColorStop(1, 'rgba(72,10,4,0)');
-        ctx.fillStyle = flame;
-        traceFractalEllipse(ctx, x, y, radiusX, radiusY, seed + layer * 43, 0.23, 36, sway * 0.008);
-        ctx.fill();
-      }
-      for (let spark = 0; spark < 34; spark += 1) {
-        const cycle = (elapsed + rnd(seed + spark * 47) * 1.7) % 1.7;
-        const angle = -Math.PI / 2 + (rnd(seed + spark * 53) - 0.5) * 1.5;
-        const speed = 65 + rnd(seed + spark * 59) * 175;
-        const x = mark.x + Math.cos(angle) * speed * cycle + Math.sin(cycle * 12 + spark) * 5;
-        const y = mark.y + Math.sin(angle) * speed * cycle + 0.5 * 270 * cycle * cycle;
-        const alpha = (1 - cycle / 1.7) * (0.62 + rnd(seed + spark * 61) * 0.38);
-        if (x < -8 || x > width + 8 || y < -8 || y > height + 8) continue;
-        ctx.strokeStyle = `rgba(255,${142 + Math.round(rnd(seed + spark * 67) * 90)},72,${alpha})`;
-        ctx.lineWidth = 0.8 + rnd(seed + spark * 71) * 1.8;
-        ctx.beginPath();
-        ctx.moveTo(x - Math.cos(angle) * 4, y - Math.sin(angle) * 4);
-        ctx.lineTo(x, y);
-        ctx.stroke();
-      }
+      drawHybridFireAndSmoke(ctx, mark, elapsed, seed, intensity, 'fireLoop', velocity, 'fire');
+      drawFlickeringSkinLight(ctx, mark.x, mark.y - 24, 195 * intensity, '255,140,42', 0.36, elapsed, seed);
       break;
     }
     case 'volumetricSmoke': {
-      ctx.globalCompositeOperation = 'screen';
-      for (let layer = 0; layer < 17; layer += 1) {
-        const phase = (elapsed * (0.14 + rnd(seed + layer * 7) * 0.12) + rnd(seed + layer * 13)) % 1;
-        const drift = Math.sin(elapsed * 0.72 + layer * 2.1) * (22 + phase * 34);
-        const x = mark.x + drift + (rnd(seed + layer * 19) - 0.5) * (42 + phase * 28);
-        const y = mark.y - phase * (225 + rnd(seed + layer * 23) * 130);
-        const radius = (34 + rnd(seed + layer * 29) * 44 + phase * 22) * intensity;
-        const puff = ctx.createRadialGradient(x - radius * 0.16, y - radius * 0.2, 2, x, y, radius);
-        const opacity = (0.09 + rnd(seed + layer * 31) * 0.07) * (0.78 + Math.sin(elapsed * 1.1 + layer) * 0.12);
-        puff.addColorStop(0, `rgba(215,220,226,${opacity})`);
-        puff.addColorStop(0.45, `rgba(134,143,153,${opacity * 0.76})`);
-        puff.addColorStop(0.82, `rgba(74,82,92,${opacity * 0.38})`);
-        puff.addColorStop(1, 'rgba(38,43,50,0)');
-        ctx.fillStyle = puff;
-        ctx.beginPath();
-        ctx.ellipse(x, y, radius * (0.82 + rnd(seed + layer * 37) * 0.42), radius * (0.62 + rnd(seed + layer * 41) * 0.38), Math.sin(elapsed * 0.32 + layer) * 0.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      drawHybridFireAndSmoke(ctx, mark, elapsed, seed, intensity, 'smokeLoop', velocity, 'smoke');
       break;
     }
     case 'wallCracks': {
@@ -4058,27 +4550,32 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
       break;
     }
     case 'bodyElectricity': {
-      ctx.globalCompositeOperation = 'lighter';
-      const pulse = 0.58 + 0.42 * Math.sin(elapsed * 14 + seed);
-      ctx.strokeStyle = `rgba(105,238,255,${0.82 * pulse})`;
-      ctx.lineWidth = 1.8 + pulse * 1.5;
-      ctx.shadowColor = '#67e8f9';
-      ctx.shadowBlur = 11 + pulse * 9;
-      for (let arc = 0; arc < 8; arc += 1) {
-        const angle = elapsed * (arc % 2 === 0 ? 0.24 : -0.19) + arc * Math.PI / 4;
-        const reachX = Math.cos(angle) * (44 + rnd(seed + arc * 11) * 40);
-        const reachY = Math.sin(angle) * (66 + rnd(seed + arc * 17) * 58);
-        boltPath(ctx, mark.x + Math.cos(angle) * 10, mark.y + Math.sin(angle) * 12, mark.x + reachX, mark.y + reachY, 4, 8, seed + arc * 43 + Math.floor(elapsed * 18));
+      const pulse = 0.65 + 0.35 * Math.sin(elapsed * 18 + seed);
+      const trailX = Math.max(-44, Math.min(44, -velocity.x * 0.08));
+      const trailY = Math.max(-44, Math.min(44, -velocity.y * 0.08));
+      drawFlickeringSkinLight(ctx, mark.x, mark.y, 155 * intensity, '86,216,255', 0.46, elapsed, seed);
+      for (let arc = 0; arc < 9; arc += 1) {
+        const angle = elapsed * (arc % 2 === 0 ? 0.42 : -0.34) + arc * Math.PI * 2 / 9;
+        const reachX = Math.cos(angle) * (48 + rnd(seed + arc * 11) * 44) + trailX * 0.65;
+        const reachY = Math.sin(angle) * (72 + rnd(seed + arc * 17) * 62) + trailY * 0.65;
+        const arcSeed = seed + arc * 43 + Math.floor(elapsed * 22);
+        drawExponentialGlowBolt(
+          ctx,
+          mark.x + Math.cos(angle) * 10,
+          mark.y + Math.sin(angle) * 12,
+          mark.x + reachX,
+          mark.y + reachY,
+          6,
+          11,
+          arcSeed,
+          1.4 + pulse * 0.6,
+          '#0369a1',
+          '#22d3ee',
+          '#a5f3fc',
+          0.9 * pulse,
+        );
       }
-      for (let spark = 0; spark < 16; spark += 1) {
-        const phase = (elapsed * 2.4 + rnd(seed + spark * 47)) % 1;
-        const angle = rnd(seed + spark * 53) * Math.PI * 2;
-        const distance = 18 + phase * (36 + rnd(seed + spark * 59) * 44);
-        ctx.fillStyle = `rgba(225,252,255,${(1 - phase) * pulse})`;
-        ctx.beginPath();
-        ctx.arc(mark.x + Math.cos(angle) * distance, mark.y + Math.sin(angle) * distance, 1 + rnd(seed + spark * 61) * 1.6, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      drawPhysicsSparks(ctx, mark.x, mark.y, elapsed, seed + 881, 24, '103,232,249', velocity.x, velocity.y);
       break;
     }
     case 'ashDisintegration': {
@@ -4160,43 +4657,18 @@ function drawAtmosphereAction(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
       break;
     }
     case 'embers':
-      ctx.globalCompositeOperation = 'lighter';
-      for (let i = 0; i < 48; i += 1) {
-        const speed = 18 + rnd(seed + i * 11) * 95;
-        const drift = (rnd(seed + i * 17) - 0.5) * 78;
-        const x = mark.x + drift * elapsed + Math.sin(elapsed * 3 + i) * 9;
-        const y = mark.y - speed * elapsed + 0.5 * (rnd(seed + i * 23) - 0.5) * 24 * elapsed * elapsed;
-        const radius = 0.8 + rnd(seed + i * 31) * 2.7;
-        ctx.strokeStyle = `rgba(255,${105 + Math.round(rnd(seed + i * 37) * 135)},44,${fade})`;
-        ctx.lineWidth = radius;
-        ctx.beginPath();
-        ctx.moveTo(x - drift * 0.07, y + speed * 0.08);
-        ctx.lineTo(x, y);
-        ctx.stroke();
-      }
+      drawHybridFireAndSmoke(ctx, mark, elapsed, seed, intensity * Math.max(0.35, fade), 'embersLoop', velocity, 'embers');
       break;
     case 'laserBeam': {
-      ctx.globalCompositeOperation = 'lighter';
       const angle = rnd(seed) * Math.PI * 2;
       const length = Math.max(width, height) * 1.25;
       const x1 = mark.x - Math.cos(angle) * length;
       const y1 = mark.y - Math.sin(angle) * length;
       const x2 = mark.x + Math.cos(angle) * length;
       const y2 = mark.y + Math.sin(angle) * length;
-      const beam = ctx.createLinearGradient(x1, y1, x2, y2);
-      beam.addColorStop(0, 'rgba(34,211,238,0)');
-      beam.addColorStop(0.46, `rgba(34,211,238,${0.38 * fade})`);
-      beam.addColorStop(0.5, `rgba(255,255,255,${0.96 * fade})`);
-      beam.addColorStop(0.54, `rgba(124,58,237,${0.42 * fade})`);
-      beam.addColorStop(1, 'rgba(34,211,238,0)');
-      ctx.strokeStyle = beam;
-      ctx.lineWidth = 5 + 9 * fade * intensity;
-      ctx.shadowColor = '#22d3ee';
-      ctx.shadowBlur = 24;
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
-      ctx.stroke();
+      drawFlickeringSkinLight(ctx, mark.x, mark.y, 180 * intensity, '86,216,255', 0.45 * fade, elapsed, seed);
+      drawExponentialGlowBolt(ctx, x1, y1, x2, y2, 16, 1.5, seed + Math.floor(elapsed * 20), 2.8 * intensity, '#4c1d95', '#22d3ee', '#cffafe', fade);
+      drawPhysicsSparks(ctx, mark.x, mark.y, elapsed, seed + 307, 18, '103,232,249', velocity.x, velocity.y);
       break;
     }
     case 'forcePush':
@@ -4927,13 +5399,17 @@ function drawEnergyBlade(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   ctx.save();
   ctx.translate(mark.x, mark.y);
   ctx.rotate(-0.22 + sway);
+
+  // Interactive flickering skin illumination around the hilt
+  drawFlickeringSkinLight(ctx, 8, -100, 145, '56,216,255', 0.44 * life, elapsed, mark.id * 17);
+
   ctx.globalCompositeOperation = 'lighter';
   for (let trail = 4; trail >= 1; trail -= 1) {
     ctx.save();
     ctx.rotate(-trail * 0.038);
-    ctx.globalAlpha = life * (0.035 + (5 - trail) * 0.018);
+    ctx.globalAlpha = life * (0.04 + (5 - trail) * 0.02);
     ctx.strokeStyle = trail % 2 ? '#22d3ee' : '#c4b5fd';
-    ctx.lineWidth = 18 - trail * 2;
+    ctx.lineWidth = 20 - trail * 2;
     ctx.shadowColor = '#22d3ee';
     ctx.shadowBlur = 24;
     ctx.beginPath();
@@ -4942,26 +5418,14 @@ function drawEnergyBlade(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
     ctx.stroke();
     ctx.restore();
   }
-  ctx.globalAlpha = life;
-  const blade = ctx.createLinearGradient(0, -246, 0, 6);
-  blade.addColorStop(0, '#ffffff');
-  blade.addColorStop(0.28, '#cffafe');
-  blade.addColorStop(0.68, '#67e8f9');
-  blade.addColorStop(1, '#0891b2');
-  ctx.fillStyle = blade;
-  ctx.shadowColor = '#22d3ee';
-  ctx.shadowBlur = 34;
-  ctx.beginPath();
-  ctx.moveTo(1, -8);
-  ctx.lineTo(4, -226);
-  ctx.quadraticCurveTo(8, -250, 12, -226);
-  ctx.lineTo(17, -8);
-  ctx.closePath();
-  ctx.fill();
-  ctx.shadowBlur = 8;
-  ctx.fillStyle = 'rgba(255,255,255,0.9)';
-  ctx.fillRect(7, -224, 4, 205);
+
+  // 4-pass Exponential Glow energy core
+  drawExponentialGlowBolt(ctx, 9, -8, 9, -238, 10, 1.4, mark.id * 31 + Math.floor(elapsed * 24), 4.6, '#0369a1', '#22d3ee', '#cffafe', life);
+  drawPhysicsSparks(ctx, 9, -18, elapsed, mark.id * 11, 14, '125,211,252', 0, -40);
+
+  // Metallic hilt
   ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = life;
   ctx.shadowBlur = 12;
   ctx.shadowColor = '#22d3ee';
   ctx.fillStyle = '#d1d5db';
@@ -4973,51 +5437,83 @@ function drawEnergyBlade(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
   ctx.restore();
 }
 
-function drawLightning(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
+function drawLightning(
+  ctx: CanvasRenderingContext2D,
+  mark: VfxMark,
+  elapsed: number,
+  width: number,
+  height: number,
+  velocity: { x: number; y: number } = { x: 0, y: 0 },
+): void {
   const fade = Math.max(0, 1 - elapsed / 0.95);
-  const flicker = 0.42 + 0.58 * Math.abs(Math.sin(elapsed * 83 + mark.id * 2.7));
+  const flicker = 0.5 + 0.5 * Math.abs(Math.sin(elapsed * 83 + mark.id * 2.7));
   const seed = mark.id * 19 + Math.floor(elapsed * 28);
-  const reach = Math.min(230, height * 0.31);
+  const reach = Math.min(260, height * 0.34);
+  const trailX = Math.max(-48, Math.min(48, -velocity.x * 0.08));
   ctx.save();
-  ctx.globalCompositeOperation = 'lighter';
-  ctx.globalAlpha = fade * flicker;
+
+  // Interactive flickering skin lighting ('color-dodge') around the strike point
+  drawFlickeringSkinLight(ctx, mark.x, mark.y, 240, '145,190,255', 0.65 * fade, elapsed, seed);
+
   const arms = [
-    [mark.x - reach * 0.2, Math.max(0, mark.y - reach), mark.x, mark.y + 24],
-    [mark.x - reach * 0.42, mark.y - reach * 0.55, mark.x + reach * 0.22, mark.y + reach * 0.12],
-    [mark.x + reach * 0.35, mark.y - reach * 0.72, mark.x - reach * 0.12, mark.y + reach * 0.2],
+    [mark.x - reach * 0.2 + trailX, Math.max(0, mark.y - reach), mark.x, mark.y + 24],
+    [mark.x - reach * 0.42 + trailX * 0.6, mark.y - reach * 0.55, mark.x + reach * 0.22, mark.y + reach * 0.12],
+    [mark.x + reach * 0.35 + trailX * 0.6, mark.y - reach * 0.72, mark.x - reach * 0.12, mark.y + reach * 0.2],
   ];
   for (let arm = 0; arm < arms.length; arm += 1) {
     const [x0, y0, x1, y1] = arms[arm];
-    ctx.strokeStyle = '#5b21b6';
-    ctx.shadowColor = '#8b5cf6';
-    ctx.shadowBlur = 26;
-    ctx.lineWidth = 13;
-    boltPath(ctx, x0, y0, x1, y1, 12, 20, seed + arm * 11);
-    ctx.strokeStyle = '#a78bfa';
-    ctx.shadowColor = '#c4b5fd';
-    ctx.shadowBlur = 17;
-    ctx.lineWidth = 5;
-    boltPath(ctx, x0, y0, x1, y1, 12, 16, seed + arm * 11);
-    ctx.strokeStyle = '#ffffff';
-    ctx.shadowBlur = 5;
-    ctx.lineWidth = 1.8;
-    boltPath(ctx, x0, y0, x1, y1, 12, 11, seed + arm * 11);
+    drawExponentialGlowBolt(
+      ctx,
+      x0,
+      y0,
+      x1,
+      y1,
+      12,
+      20,
+      seed + arm * 11,
+      arm === 0 ? 2.6 : 1.9,
+      '#4c1d95',
+      '#8b5cf6',
+      '#c4b5fd',
+      fade * flicker,
+    );
     for (let branch = 0; branch < 3; branch += 1) {
-      const t = 0.28 + branch * 0.19;
+      const t = 0.26 + branch * 0.2;
       const bx = x0 + (x1 - x0) * t;
       const by = y0 + (y1 - y0) * t;
       const sign = branch % 2 ? -1 : 1;
-      const ex = Math.max(0, Math.min(width, bx + sign * (30 + rnd(seed + branch) * 45)));
-      const ey = Math.max(0, Math.min(height, by + 20 + rnd(seed + branch + 8) * 56));
-      ctx.lineWidth = 2.2;
-      boltPath(ctx, bx, by, ex, ey, 6, 10, seed + arm * 30 + branch * 7);
+      const ex = Math.max(0, Math.min(width, bx + sign * (34 + rnd(seed + branch) * 52)));
+      const ey = Math.max(0, Math.min(height, by + 24 + rnd(seed + branch + 8) * 62));
+      drawExponentialGlowBolt(
+        ctx,
+        bx,
+        by,
+        ex,
+        ey,
+        6,
+        10,
+        seed + arm * 30 + branch * 7,
+        1.25,
+        '#4c1d95',
+        '#7dd3fc',
+        '#e0f2fe',
+        fade * flicker * 0.85,
+      );
     }
   }
-  const bloom = ctx.createRadialGradient(mark.x, mark.y, 4, mark.x, mark.y, 120);
-  bloom.addColorStop(0, 'rgba(224,231,255,0.55)');
+
+  // Impact corona with pure white core
+  ctx.globalCompositeOperation = 'screen';
+  const bloom = ctx.createRadialGradient(mark.x, mark.y, 2, mark.x, mark.y, 138);
+  bloom.addColorStop(0, `rgba(255,255,255,${0.82 * fade * flicker})`);
+  bloom.addColorStop(0.24, `rgba(196,181,253,${0.48 * fade * flicker})`);
   bloom.addColorStop(1, 'rgba(124,58,237,0)');
   ctx.fillStyle = bloom;
-  ctx.fillRect(mark.x - 120, mark.y - 120, 240, 240);
+  ctx.beginPath();
+  ctx.arc(mark.x, mark.y, 138, 0, Math.PI * 2);
+  ctx.fill();
+
+  drawPhysicsSparks(ctx, mark.x, mark.y, elapsed, seed + 503, 30, '196,181,253', velocity.x, velocity.y);
   ctx.restore();
 }
 
@@ -5309,6 +5805,7 @@ export interface VfxFrame {
   faceTargets?: ReadonlyMap<number, FaceVfxTarget>;
   bodyTargets?: ReadonlyMap<number, BodyVfxTarget>;
   surfaceTargets?: ReadonlyMap<number, VfxSurfaceTarget>;
+  velocities?: ReadonlyMap<number, { x: number; y: number }>;
   videoTime: number;
   pendingTelekinesis?: VfxTelekinesisSource | null;
   selectedMarkId?: number | null;
@@ -6128,7 +6625,7 @@ function compositeVfxMesh(
 
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
-  const { ctx: outputContext, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
+  const { ctx: outputContext, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, velocities, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [] } = frame;
   let ctx = outputContext;
   // The trajectories are derived from the playhead time and allocate no particle objects.
   // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
@@ -6140,7 +6637,8 @@ export function drawVfxMarks(frame: VfxFrame): void {
     const canUseTrackTargets = !hasVfxMotionKeyframes(sourceMark) && !isStaticLockedWoundVfx(sourceMark.vfx);
     const surfaceTarget = canUseTrackTargets ? surfaceTargets?.get(sourceMark.id) : undefined;
     const bodyTarget = surfaceTarget || !canUseTrackTargets ? undefined : bodyTargets?.get(sourceMark.id);
-    const velocity = getVfxMarkVelocityAtTime(sourceMark, videoTime);
+    const keyframeVelocity = getVfxMarkVelocityAtTime(sourceMark, videoTime);
+    const velocity = velocities?.get(sourceMark.id) ?? keyframeVelocity;
     const rawElapsed = videoTime - m.time;
     if (rawElapsed < 0) continue;
     if (m.vfx === 'title') {
@@ -6209,7 +6707,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         }
         break;
       case 'aura':
-        drawAura(ctx, m.x, m.y, e);
+        drawAura(ctx, m.x, m.y, e, velocity);
         break;
       case 'telekinesis':
         drawTelekinesis(ctx, m, e);
@@ -6264,7 +6762,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
         if (e <= 2.8) drawEnergyBlade(ctx, m, e);
         break;
       case 'lightning':
-        if (e <= 0.95) drawLightning(ctx, m, e, width, height);
+        if (e <= 0.95) drawLightning(ctx, m, e, width, height, velocity);
         break;
       case 'shockwave':
         if (e <= 1.05) drawShockwave(ctx, m, e, width, height);
@@ -6275,31 +6773,31 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'cameraShake':
         break;
       case 'shatteredGlass':
-        if (e <= 1.8) drawAtmosphereAction(ctx, m, e, width, height);
+        if (e <= 1.8) drawAtmosphereAction(ctx, m, e, width, height, velocity);
         break;
       case 'flyingDebris':
       case 'forcePush':
-        if (e <= (m.vfx === 'forcePush' ? 1.2 : 1.6)) drawAtmosphereAction(ctx, m, e, width, height);
+        if (e <= (m.vfx === 'forcePush' ? 1.2 : 1.6)) drawAtmosphereAction(ctx, m, e, width, height, velocity);
         break;
       case 'dustPlume':
       case 'muzzleSmoke':
-        if (e <= (m.vfx === 'dustPlume' ? 2.8 : 2.2)) drawAtmosphereAction(ctx, m, e, width, height);
+        if (e <= (m.vfx === 'dustPlume' ? 2.8 : 2.2)) drawAtmosphereAction(ctx, m, e, width, height, velocity);
         break;
       case 'fireSparks':
       case 'volumetricSmoke':
       case 'wallCracks':
       case 'bodyElectricity':
       case 'ashDisintegration':
-        drawAtmosphereAction(ctx, m, e, width, height);
+        drawAtmosphereAction(ctx, m, e, width, height, velocity);
         break;
       case 'cinematicRain':
-        if (e <= 2.6) drawAtmosphereAction(ctx, m, e, width, height);
+        if (e <= 2.6) drawAtmosphereAction(ctx, m, e, width, height, velocity);
         break;
       case 'embers':
-        if (e <= 2.4) drawAtmosphereAction(ctx, m, e, width, height);
+        if (e <= 2.4) drawAtmosphereAction(ctx, m, e, width, height, velocity);
         break;
       case 'laserBeam':
-        if (e <= 0.8) drawAtmosphereAction(ctx, m, e, width, height);
+        if (e <= 0.8) drawAtmosphereAction(ctx, m, e, width, height, velocity);
         break;
     }
     ctx.restore();

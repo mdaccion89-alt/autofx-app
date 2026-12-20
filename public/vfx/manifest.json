@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "description": "Drop black-background looping .webm videos or sprite sheets into public/vfx/ and register them under assets (e.g. fireLoop, smokeLoop, embersLoop). When absent, AutoFX automatically uses its high-quality procedural turbulent-noise fallback.",
+  "assets": {}
+}

@@ -159,7 +159,7 @@ function setAudioParam(param: AudioParam, value: number, context: AudioContext, 
   param.setTargetAtTime(value, context.currentTime, timeConstant);
 }
 
-function createWarmthCurve(enabled: boolean): Float32Array {
+function createWarmthCurve(enabled: boolean): Float32Array<ArrayBuffer> {
   const curve = new Float32Array(4096);
   const drive = enabled ? 1.45 : 1;
   const ceiling = enabled ? Math.pow(10, -1 / 20) : 1;

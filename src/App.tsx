@@ -20,7 +20,6 @@ import {
   createSurfaceLumaPyramid,
   prepareStaticSurfaceWound,
   retainStaticSurfaceWounds,
-  drawVfxMarks,
   captureMotionEchoFrame,
   createMotionEchoBuffer,
   findScaleMotionMatch,
@@ -63,6 +62,11 @@ import {
   type VfxTitle,
 } from './fx/vfx';
 import { bakeOcclusionMasks, generateSmartMotionTrack } from './fx/tracker';
+import {
+  createCinemaCompositorState,
+  renderCinemaCompositeFrame,
+  type CinemaCompositorState,
+} from './fx/cinemaCompositor';
 import { AutoVfxPipelineError, formatTimeRange } from './fx/leoEngine.mjs';
 import {
   connectMediaElementAudio,
@@ -955,6 +959,9 @@ export default function App() {
   const subjectInferenceFrameRef = useRef(0);
   const lastSubjectInferenceTimeRef = useRef<number | null>(null);
   const motionEchoBufferRef = useRef<MotionEchoBuffer | null>(null);
+  const cinemaCompositorRef = useRef<CinemaCompositorState | null>(null);
+  const previousSurfaceTargetsRef = useRef(new Map<number, { x: number; y: number; time: number }>());
+  const markVelocitiesRef = useRef(new Map<number, { x: number; y: number }>());
   const faceLandmarksRef = useRef<FaceLandmarkPoint[][]>([]);
   const lastFaceDetectionTimeRef = useRef<number | null>(null);
   const lastFaceVideoFrameTimeRef = useRef<number | null>(null);
@@ -1477,7 +1484,13 @@ export default function App() {
   }, [vfxMarks]);
 
   useEffect(() => {
-    const hasSubjectEffects = activeVfx === 'cinemaBokeh' || activeVfx === 'cloneScene' || vfxMarks.some((mark) => (mark.vfx === 'cinemaBokeh' || mark.vfx === 'cloneScene'));
+    const cinemaSubjectEffects = new Set<VfxId>([
+      'cinemaBokeh', 'cloneScene', 'aura', 'fireSparks', 'volumetricSmoke', 'explosion',
+      'bodyElectricity', 'lightning', 'energyBlade', 'laserBeam', 'embers',
+      'blood', 'squibHit', 'arterialPump',
+    ]);
+    const hasSubjectEffects = (activeVfx !== null && cinemaSubjectEffects.has(activeVfx))
+      || vfxMarks.some((mark) => cinemaSubjectEffects.has(mark.vfx));
     if (hasSubjectEffects) void ensureImageSegmenter().catch(() => {});
   }, [activeVfx, ensureImageSegmenter, vfxMarks]);
 
@@ -1684,7 +1697,13 @@ export default function App() {
           faceLandmarksRef.current = [];
         }
       }
-      const subjectEffectNeeded = activeVfxRef.current === 'cinemaBokeh' || activeVfxRef.current === 'cloneScene' || marksRef.current.some((mark) => (mark.vfx === 'cinemaBokeh' || mark.vfx === 'cloneScene') && time >= mark.time);
+      const isSubjectPipelineEffect = (id: VfxId | null) => id === 'cinemaBokeh'
+        || id === 'cloneScene' || id === 'aura' || id === 'fireSparks'
+        || id === 'volumetricSmoke' || id === 'explosion' || id === 'bodyElectricity'
+        || id === 'lightning' || id === 'energyBlade' || id === 'laserBeam'
+        || id === 'embers' || id === 'blood' || id === 'squibHit' || id === 'arterialPump';
+      const subjectEffectNeeded = isSubjectPipelineEffect(activeVfxRef.current)
+        || marksRef.current.some((mark) => isSubjectPipelineEffect(mark.vfx) && time >= mark.time);
       if (subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
         lastSubjectInferenceTimeRef.current = time;
         subjectInferenceFrameRef.current += 1;
@@ -2120,7 +2139,34 @@ export default function App() {
         motionEchoBufferRef.current ??= createMotionEchoBuffer();
         captureMotionEchoFrame(motionEchoBufferRef.current, ctx.canvas, time);
       }
-      drawVfxMarks({
+      const frameVelocities = markVelocitiesRef.current;
+      frameVelocities.clear();
+      for (const mark of frameMarks) {
+        if (hasVfxMotionKeyframes(mark)) continue;
+        const surface = surfaceTargets.get(mark.id);
+        if (surface) {
+          const prev = previousSurfaceTargetsRef.current.get(mark.id);
+          if (prev && Math.abs(time - prev.time) > 0.001 && Math.abs(time - prev.time) < 0.25) {
+            const dt = time - prev.time;
+            frameVelocities.set(mark.id, {
+              x: Math.max(-1400, Math.min(1400, (surface.x - prev.x) / dt)),
+              y: Math.max(-1400, Math.min(1400, (surface.y - prev.y) / dt)),
+            });
+          }
+          previousSurfaceTargetsRef.current.set(mark.id, { x: surface.x, y: surface.y, time });
+          continue;
+        }
+        const tracker = motionTrackersRef.current.get(mark.id);
+        if (tracker && usesMotionTracking(mark)) {
+          frameVelocities.set(mark.id, {
+            x: (tracker.velocityX ?? 0) * 30,
+            y: (tracker.velocityY ?? 0) * 30,
+          });
+        }
+      }
+
+      cinemaCompositorRef.current ??= createCinemaCompositorState(w, h);
+      renderCinemaCompositeFrame(cinemaCompositorRef.current, {
         ctx,
         width: w,
         height: h,
@@ -2148,6 +2194,7 @@ export default function App() {
         }),
         faceTargets,
         surfaceTargets,
+        velocities: frameVelocities,
         videoTime: time,
         pendingTelekinesis: pendingTelekinesisRef.current,
         selectedMarkId: selectedVfxMarkIdRef.current,
