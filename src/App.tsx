@@ -2694,8 +2694,55 @@ export default function App() {
             };
 
             if (mochaDrawModeRef.current) {
+              const draftQuad = mochaDraftCornersRef.current;
+              const cornerNames = ['TL', 'TR', 'BR', 'BL'];
+              const nextIdx = Math.min(3, draftQuad.length);
+              const cursor = mochaCursorPointRef.current;
+
+              // Always show a live HUD banner & crosshair so the user knows 4-corner mode is armed even at 0/4 corners
+              previewContext.save();
+              previewContext.scale(previewScale, previewScale);
+              const bannerText = draftQuad.length < 4
+                ? `MOCHA 4 ESQUINAS · Clic ${draftQuad.length + 1}/4 (${cornerNames[nextIdx]}) · Esc cancelar`
+                : 'MOCHA · Procesando plano…';
+              previewContext.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+              const tw = previewContext.measureText(bannerText).width;
+              const bx = Math.max(12, (w - tw - 20) * 0.5);
+              const by = 14;
+              previewContext.fillStyle = 'rgba(7, 12, 22, 0.88)';
+              previewContext.fillRect(bx, by, tw + 20, 26);
+              previewContext.strokeStyle = '#22d3ee';
+              previewContext.lineWidth = 1.25;
+              previewContext.strokeRect(bx, by, tw + 20, 26);
+              previewContext.fillStyle = '#cffafe';
+              previewContext.fillText(bannerText, bx + 10, by + 17);
+
+              if (cursor) {
+                previewContext.strokeStyle = 'rgba(34, 211, 238, 0.72)';
+                previewContext.lineWidth = 1;
+                previewContext.beginPath();
+                previewContext.moveTo(cursor.x - 16, cursor.y);
+                previewContext.lineTo(cursor.x + 16, cursor.y);
+                previewContext.moveTo(cursor.x, cursor.y - 16);
+                previewContext.lineTo(cursor.x, cursor.y + 16);
+                previewContext.stroke();
+              }
+
+              // Closing dashed guide line from cursor back to corner 1 when drawing 3rd/4th edges
+              if (draftQuad.length >= 2 && cursor) {
+                previewContext.setLineDash([5, 5]);
+                previewContext.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+                previewContext.lineWidth = 1.5;
+                previewContext.beginPath();
+                previewContext.moveTo(cursor.x, cursor.y);
+                previewContext.lineTo(draftQuad[0]!.x, draftQuad[0]!.y);
+                previewContext.stroke();
+                previewContext.setLineDash([]);
+              }
+              previewContext.restore();
+
               drawQuadOverlay(
-                mochaDraftCornersRef.current,
+                draftQuad,
                 '#22d3ee',
                 'rgba(34, 211, 238, 0.14)',
                 true,
@@ -4118,23 +4165,32 @@ export default function App() {
   }, []);
 
   const startMochaDrawQuad = useCallback(() => {
-    if (selectedVfxMarkIdRef.current === null) return;
+    if (selectedVfxMarkIdRef.current === null) {
+      setMochaStatusMessage('Primero selecciona un efecto en el video o la línea de tiempo.');
+      return;
+    }
     const video = videoRef.current;
     if (video) {
       video.pause();
       setIsPlaying(false);
     }
+    suppressCanvasClickRef.current = false;
+    mochaDraftCornersRef.current = [];
+    mochaDrawModeRef.current = true;
+    mochaCursorPointRef.current = null;
     setMochaDraftCorners([]);
     setMochaDrawMode(true);
-    setMochaStatusMessage('Haz clic en 4 esquinas sobre la superficie (ej. pecho) para crear el plano.');
+    setMochaStatusMessage('Haz clic en 4 esquinas sobre la superficie (TL → TR → BR → BL).');
     void ensureMochaOpenCvLoaded();
     renderDirtyRef.current = true;
   }, [ensureMochaOpenCvLoaded]);
 
   const cancelMochaDrawQuad = useCallback(() => {
+    mochaDrawModeRef.current = false;
+    mochaDraftCornersRef.current = [];
+    mochaCursorPointRef.current = null;
     setMochaDrawMode(false);
     setMochaDraftCorners([]);
-    mochaCursorPointRef.current = null;
     setMochaStatusMessage('');
     renderDirtyRef.current = true;
   }, []);
@@ -4143,10 +4199,23 @@ export default function App() {
     if (!mochaDrawModeRef.current) return false;
     const selectedId = selectedVfxMarkIdRef.current;
     const video = videoRef.current;
-    if (selectedId === null || !video) return false;
+    if (selectedId === null || !video) {
+      setMochaStatusMessage('Selecciona un efecto primero para crear el plano.');
+      return false;
+    }
     const point = canvasPoint(clientX, clientY);
     if (!point) return true;
-    const nextCorners = [...mochaDraftCornersRef.current, point];
+    const prevCorners = mochaDraftCornersRef.current;
+    if (prevCorners.length > 0) {
+      const last = prevCorners[prevCorners.length - 1]!;
+      if (Math.hypot(point.x - last.x, point.y - last.y) < 6) {
+        setMochaStatusMessage(`Esquina demasiado cerca de la anterior. Elige otro punto (${prevCorners.length}/4).`);
+        return true;
+      }
+    }
+    const nextCorners = [...prevCorners, point];
+    // Update ref synchronously so rapid clicks or rAF never drop/overwrite a corner
+    mochaDraftCornersRef.current = nextCorners;
     setMochaDraftCorners(nextCorners);
     renderDirtyRef.current = true;
     if (nextCorners.length < 4) {
@@ -4154,15 +4223,15 @@ export default function App() {
       return true;
     }
 
-    setMochaDrawMode(false);
-    setMochaDraftCorners([]);
-    mochaCursorPointRef.current = null;
     const ordered = orderQuadCorners(nextCorners);
     const bounds = quadBounds(ordered);
     const anchorTime = video.currentTime;
     const cleanCanvas = captureCleanFrameCanvasNow();
     if (!cleanCanvas) {
-      setMochaStatusMessage('El video todavía no tiene un frame cargado. Avanza un instante y vuelve a dibujar.');
+      mochaDraftCornersRef.current = [];
+      setMochaDraftCorners([]);
+      setMochaStatusMessage('El video todavía no tiene un frame cargado. Avanza un instante y vuelve a dibujar las 4 esquinas.');
+      renderDirtyRef.current = true;
       return true;
     }
 
@@ -4172,9 +4241,28 @@ export default function App() {
     const cvNow = getLoadedOpenCv();
     const init = initMochaOpenCvSession(cvNow, cleanCanvas, ordered, anchorTime);
     if (!init.session) {
-      setMochaStatusMessage(init.error ?? 'No se encontraron suficientes puntos dentro del cuadro.');
+      mochaDraftCornersRef.current = [];
+      setMochaDraftCorners([]);
+      setMochaStatusMessage(init.error ?? 'Cuadro inválido. Dibuja 4 esquinas más separadas sobre la superficie.');
+      renderDirtyRef.current = true;
       return true;
     }
+
+    mochaDrawModeRef.current = false;
+    mochaDraftCornersRef.current = [];
+    mochaCursorPointRef.current = null;
+    setMochaDrawMode(false);
+    setMochaDraftCorners([]);
+
+    // Clear conflicting trackers so Mocha Pro takes clean immediate control of the effect
+    opticalSurfaceAnchorsRef.current.delete(selectedId);
+    opticalSurfaceTrackersRef.current.delete(selectedId);
+    surfaceTargetsRef.current.delete(selectedId);
+    bodyTrackersRef.current.delete(selectedId);
+    previousBodyTargetsRef.current.delete(selectedId);
+    motionTrackersRef.current.delete(selectedId);
+    trackedPositionsRef.current.delete(selectedId);
+
     mochaSessionsRef.current.set(selectedId, init.session);
     const record: MochaTrackRecord = {
       initialQuad: ordered,
@@ -4185,16 +4273,23 @@ export default function App() {
       lastPoints: init.session.prevPts.map((p) => ({ x: p.x / init.session!.scaleX, y: p.y / init.session!.scaleY })),
       keyframes: [{ time: anchorTime, quad: ordered, trackedPoints: init.pointCount }],
     };
-    setVfxMarks((previous) => previous.map((candidate) => (
+    const updateMark = (candidate: VfxMark): VfxMark => (
       candidate.id === selectedId
         ? {
             ...candidate,
             x: bounds.cx,
             y: bounds.cy,
             mochaTrack: record,
+            bodyAnchor: undefined,
+            surfaceTrack: undefined,
+            motionTrack: false,
+            keyframeMode: false,
+            keyframePath: undefined,
           }
         : candidate
-    )));
+    );
+    marksRef.current = marksRef.current.map(updateMark);
+    setVfxMarks((previous) => previous.map(updateMark));
     setMochaStatusMessage(
       init.engine === 'opencv'
         ? `Plano listo con ${init.pointCount} puntos (OpenCV.js). Pulsa Track.`
@@ -5064,7 +5159,17 @@ export default function App() {
   };
 
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (mochaDrawModeRef.current) return;
+    if (mochaDrawModeRef.current) {
+      if (event.button === 0) {
+        event.preventDefault();
+        suppressCanvasClickRef.current = true;
+        void handleMochaCanvasCornerClick(event.clientX, event.clientY);
+        window.setTimeout(() => {
+          suppressCanvasClickRef.current = false;
+        }, 120);
+      }
+      return;
+    }
     // Allow dragging any of the 4 Mocha quad corner handles (TL/TR/BR/BL) directly on the preview canvas
     const selId = selectedVfxMarkIdRef.current;
     if (selId !== null && mochaTrackingMarkIdRef.current === null && event.button === 0 && !isExporting) {
@@ -6059,6 +6164,11 @@ export default function App() {
         setIsShortcutsOpen(false);
         return;
       }
+      if (event.key === 'Escape' && mochaDrawModeRef.current) {
+        event.preventDefault();
+        cancelMochaDrawQuad();
+        return;
+      }
       if (typing || event.repeat) return;
 
       if (command && key === 's') {
@@ -6112,7 +6222,7 @@ export default function App() {
   }, [
     deleteSelectedItem, deleteSelectedSegment, handleSaveProject, isShortcutsOpen, redoEdit, selectedAudioClipId,
     selectedSegmentId, selectedVfxMarkId, splitAtPlayhead, startTimelinePlayback,
-    stepFrame, stopTimelinePlayback, toggleFullscreen, togglePlay, undoEdit,
+    stepFrame, stopTimelinePlayback, toggleFullscreen, togglePlay, undoEdit, cancelMochaDrawQuad,
   ]);
 
   const editDuration = segments.reduce((total, segment) => total + getSegmentEditDuration(segment), 0);
@@ -6864,12 +6974,9 @@ export default function App() {
                 onPointerUp={handleCanvasPointerUp}
                 onPointerCancel={handleCanvasPointerCancel}
                 onClick={(e) => {
+                  if (mochaDrawModeRef.current) return;
                   if (suppressCanvasClickRef.current) {
                     suppressCanvasClickRef.current = false;
-                    return;
-                  }
-                  if (mochaDrawModeRef.current) {
-                    void handleMochaCanvasCornerClick(e.clientX, e.clientY);
                     return;
                   }
                   if (applyPendingKeyframePathDestination(e.clientX, e.clientY)) return;

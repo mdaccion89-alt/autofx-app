@@ -443,6 +443,7 @@ function buildQuadMaskCanvas(width: number, height: number, quad: MochaQuad): HT
     workMaskCanvas.height = height;
   }
   const mctx = workMaskCanvas.getContext('2d')!;
+  mctx.setTransform(1, 0, 0, 1, 0, 0);
   mctx.fillStyle = '#000000';
   mctx.fillRect(0, 0, width, height);
   mctx.fillStyle = '#ffffff';
