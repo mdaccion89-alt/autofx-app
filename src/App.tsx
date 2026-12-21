@@ -13,6 +13,14 @@ import {
   normalizeHorrorEyeColor,
   type HorrorEyeColorSettings,
 } from './fx/horrorEyeColor';
+import {
+  createLevitationBuffers,
+  DEFAULT_LEVITATION,
+  drawSuperpowerLevitation,
+  normalizeLevitation,
+  type LevitationBuffers,
+  type LevitationSettings,
+} from './fx/levitation';
 import { createFxLayers, resizeFxLayers, applyFilter, drawOverlay, computeCameraTransform } from './fx/engine';
 import type { FilterId, OverlayId } from './fx/definitions';
 import {
@@ -524,6 +532,7 @@ interface AutoFxProject {
     selectedMuzzlePresetId?: string | null;
     activeEyeVfxMode?: EyeVfxMode;
     horrorEyeColor?: HorrorEyeColorSettings;
+    levitation?: LevitationSettings;
     backgroundChanger?: BackgroundChangerSettings;
     qualityEnhancer?: QualityEnhancerSettings;
     cinemaPacks?: CinemaPacksState;
@@ -1243,6 +1252,25 @@ export default function App() {
       onionPrevMarkPosRef.current = null;
     }
   }, []);
+  const [levitation, setLevitation] = useState<LevitationSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem('autofx-levitation');
+      return raw ? normalizeLevitation(JSON.parse(raw) as Partial<LevitationSettings>) : DEFAULT_LEVITATION;
+    } catch {
+      return DEFAULT_LEVITATION;
+    }
+  });
+  const levitationRef = useRef<LevitationSettings>(levitation);
+  levitationRef.current = levitation;
+  const levitationBuffersRef = useRef<LevitationBuffers | null>(null);
+  const [subjectAiStatus, setSubjectAiStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('autofx-levitation', JSON.stringify(levitation));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [levitation]);
   const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
   const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
   const [cinemaPacks, setCinemaPacks] = useState<CinemaPacksState>(() => normalizeCinemaPacks(DEFAULT_CINEMA_PACKS));
@@ -1658,8 +1686,12 @@ export default function App() {
   }, []);
 
   const ensureImageSegmenter = useCallback(async (): Promise<ImageSegmenter> => {
-    if (imageSegmenterRef.current) return imageSegmenterRef.current;
+    if (imageSegmenterRef.current) {
+      setSubjectAiStatus('ready');
+      return imageSegmenterRef.current;
+    }
     if (imageSegmenterPromiseRef.current) return imageSegmenterPromiseRef.current;
+    setSubjectAiStatus('loading');
     const loading = (async () => {
       const appRoot = new URL(import.meta.env.BASE_URL, window.location.href);
       const wasmRoot = new URL('mediapipe/wasm/', appRoot).href;
@@ -1685,9 +1717,11 @@ export default function App() {
       const segmenter = await loading;
       subjectMaskLabelIndexRef.current = segmenter.getLabels().findIndex((label) => /person|foreground/i.test(label));
       imageSegmenterRef.current = segmenter;
+      setSubjectAiStatus('ready');
       return segmenter;
     } catch (error) {
       imageSegmenterPromiseRef.current = null;
+      setSubjectAiStatus('error');
       throw error;
     }
   }, []);
@@ -1795,10 +1829,18 @@ export default function App() {
       'pumpedBlood', 'opticalInvisibility', 'armFireWrap',
     ]);
     const hasSubjectEffects = backgroundChanger.enabled
+      || levitation.enabled
       || (activeVfx !== null && cinemaSubjectEffects.has(activeVfx))
       || vfxMarks.some((mark) => cinemaSubjectEffects.has(mark.vfx));
-    if (hasSubjectEffects) void ensureImageSegmenter().catch(() => {});
-  }, [activeVfx, backgroundChanger.enabled, ensureImageSegmenter, vfxMarks]);
+    if (hasSubjectEffects) {
+      void ensureImageSegmenter()
+        .then(() => {
+          lastSubjectInferenceTimeRef.current = Number.NaN;
+          renderDirtyRef.current = true;
+        })
+        .catch(() => {});
+    }
+  }, [activeVfx, backgroundChanger.enabled, ensureImageSegmenter, levitation.enabled, vfxMarks]);
 
   const stopTimelinePlayback = () => {
     playbackActiveRef.current = false;
@@ -1863,7 +1905,9 @@ export default function App() {
       rafRef.current = requestAnimationFrame(render);
       if (video.readyState < 2) return;
       const frameTime = video.currentTime;
-      const renderContinuously = !video.paused || playbackActiveRef.current || isExportingRef.current;
+      const livePreviewFx = levitationRef.current.enabled
+        || (horrorEyeColorRef.current.enabled && horrorEyeColorRef.current.lensPattern !== 'none' && Math.abs(horrorEyeColorRef.current.lensRotationSpeed) > 0.02);
+      const renderContinuously = !video.paused || playbackActiveRef.current || isExportingRef.current || livePreviewFx;
       if (!renderDirtyRef.current && !renderContinuously && Math.abs(frameTime - lastRenderedVideoTime) < 0.001) return;
       renderDirtyRef.current = false;
       lastRenderedVideoTime = frameTime;
@@ -2058,12 +2102,15 @@ export default function App() {
         || id === 'muzzle' || id === 'bulletHole'
         || id === 'pumpedBlood' || id === 'opticalInvisibility' || id === 'armFireWrap';
       const subjectEffectNeeded = backgroundChangerRef.current.enabled
+        || levitationRef.current.enabled
         || isSubjectPipelineEffect(activeVfxRef.current)
         || marksRef.current.some((mark) => isSubjectPipelineEffect(mark.vfx) && time >= mark.time);
       if (!mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
         lastSubjectInferenceTimeRef.current = time;
         subjectInferenceFrameRef.current += 1;
-        const shouldInferSubject = (subjectInferenceFrameRef.current - 1) % 3 === 0;
+        const shouldInferSubject = levitationRef.current.enabled
+          ? (subjectInferenceFrameRef.current - 1) % 2 === 0
+          : (subjectInferenceFrameRef.current - 1) % 3 === 0;
         if (shouldInferSubject) {
           try {
             const inferenceTimestamp = Math.max(Math.floor(performance.now()), nextSegmenterTimestampMsRef.current + 1);
@@ -2864,8 +2911,18 @@ export default function App() {
         }
       }
 
+      const liveFxTime = (!video.paused || playbackActiveRef.current || isExportingRef.current)
+        ? time
+        : performance.now() / 1000;
+
+      // Paint horror contact lenses BEFORE levitation so the glowing eyes lift and tilt locked with the floating face
       if (horrorEyeColorRef.current.enabled && faceLandmarksRef.current.length > 0) {
-        drawHorrorEyeColorOverlay(ctx, faceLandmarksRef.current, w, h, horrorEyeColorRef.current, time);
+        drawHorrorEyeColorOverlay(ctx, faceLandmarksRef.current, w, h, horrorEyeColorRef.current, liveFxTime);
+      }
+
+      if (levitationRef.current.enabled && subjectMaskCanvasRef.current) {
+        levitationBuffersRef.current ??= createLevitationBuffers();
+        drawSuperpowerLevitation(ctx, w, h, subjectMaskCanvasRef.current, levitationRef.current, liveFxTime, levitationBuffersRef.current);
       }
 
       const exportState = exportStateRef.current;
@@ -6684,6 +6741,7 @@ export default function App() {
       setSelectedMuzzlePresetId(state.selectedMuzzlePresetId ?? null);
       setActiveEyeVfxMode(state.activeEyeVfxMode ?? 'fire');
       setHorrorEyeColor(normalizeHorrorEyeColor(state.horrorEyeColor));
+      setLevitation(normalizeLevitation(state.levitation));
       setBackgroundChanger(state.backgroundChanger ? { ...DEFAULT_BACKGROUND_CHANGER, ...state.backgroundChanger } : DEFAULT_BACKGROUND_CHANGER);
       setQualityEnhancer(state.qualityEnhancer ? { ...DEFAULT_QUALITY_ENHANCER, ...state.qualityEnhancer } : DEFAULT_QUALITY_ENHANCER);
       setCinemaPacks(normalizeCinemaPacks(state.cinemaPacks));
@@ -6799,6 +6857,7 @@ export default function App() {
         selectedMuzzlePresetId,
         activeEyeVfxMode,
         horrorEyeColor,
+        levitation,
         backgroundChanger,
         qualityEnhancer,
         cinemaPacks,
@@ -6841,7 +6900,7 @@ export default function App() {
     activeBurstMode, activeEyeVfxMode, activeFilter, activeFiringAngle, activeHollywoodPreset, activeOverlay,
     activeVfx, activeWeapon, audioTrack, backgroundChanger, chromaBackgroundName, chromaEdgeSmoothness,
     chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaPreset, chromaSimilarity, cinemaPacks, currentTime,
-    exportFileName, exportFrameRate, exportQuality, exportResolution, horrorEyeColor, motionTrackEnabled, muzzleRelightingEnabled,
+    exportFileName, exportFrameRate, exportQuality, exportResolution, horrorEyeColor, levitation, motionTrackEnabled, muzzleRelightingEnabled,
     pendingTelekinesis, projectAspectRatio, qualityEnhancer, segments, selectedAudioClipId,
     selectedMuzzlePresetId, selectedSegmentId, selectedVfxMarkId, shakeIntensity, studioAudioSettings, vfxMarks,
   ]);
@@ -7744,6 +7803,16 @@ export default function App() {
             renderDirtyRef.current = true;
           }}
           onFocusEyes={handleFocusEyes}
+          levitation={levitation}
+          subjectAiStatus={subjectAiStatus}
+          onLevitationChange={(patch) => {
+            setLevitation((prev) => {
+              const next = normalizeLevitation({ ...prev, ...patch });
+              if (!prev.enabled && next.enabled) lastSubjectInferenceTimeRef.current = Number.NaN;
+              return next;
+            });
+            renderDirtyRef.current = true;
+          }}
           backgroundChanger={backgroundChanger}
           onBackgroundChangerChange={(patch) => {
             setBackgroundChanger((prev) => ({ ...prev, ...patch }));

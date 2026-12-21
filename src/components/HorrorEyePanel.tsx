@@ -1,7 +1,9 @@
 import { Eye, ZoomIn } from 'lucide-react';
 import {
+  HORROR_CONTACT_LENS_PRESETS,
   HORROR_EYE_PRESETS,
   HORROR_EYE_STYLES,
+  HORROR_LENS_PATTERNS,
   type HorrorEyeColorSettings,
   type HorrorEyeTarget,
 } from '../fx/horrorEyeColor';
@@ -70,6 +72,109 @@ export default function HorrorEyePanel({
                   ? 'ERROR IA'
                   : 'AUTO IA'}
           </span>
+        )}
+      </div>
+
+      <div className="mb-2.5 rounded-md border border-fuchsia-500/35 bg-fuchsia-950/25 p-2">
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <p className="text-[9px] font-semibold uppercase tracking-wider text-fuchsia-200">
+            Lentes de contacto de terror
+          </p>
+          {settings.lensPattern !== 'none' && (
+            <button
+              type="button"
+              onClick={() => onChange({ lensPattern: 'none' })}
+              className="rounded border border-fuchsia-300/30 bg-black/30 px-1.5 py-0.5 text-[8px] font-semibold text-fuchsia-100 hover:bg-black/50"
+            >
+              Quitar diseño
+            </button>
+          )}
+        </div>
+        <div className="mb-1.5 grid grid-cols-2 gap-1">
+          {HORROR_CONTACT_LENS_PRESETS.map((preset) => {
+            const active = settings.enabled && settings.lensPattern === preset.pattern && settings.color.toLowerCase() === preset.color.toLowerCase();
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() =>
+                  onChange({
+                    enabled: true,
+                    lensPattern: preset.pattern,
+                    color: preset.color,
+                    secondaryColor: preset.secondaryColor,
+                    style: preset.style,
+                    glow: preset.glow,
+                    veins: preset.veins,
+                    pupilSize: preset.pupilSize,
+                    lensRotationSpeed: preset.lensRotationSpeed,
+                    lensOpacity: 0.94,
+                  })
+                }
+                className={`flex items-center gap-1.5 rounded border px-1.5 py-1 text-left text-[9px] font-semibold transition ${
+                  active
+                    ? 'border-fuchsia-300 bg-fuchsia-500/30 text-white'
+                    : 'border-night-700 bg-night-900/80 text-gray-200 hover:border-fuchsia-400/50'
+                }`}
+              >
+                <span
+                  className="h-2.5 w-2.5 flex-shrink-0 rounded-full border border-white/40"
+                  style={{ background: `radial-gradient(circle, ${preset.secondaryColor} 0%, ${preset.color} 68%, #09090b 100%)` }}
+                />
+                <span className="truncate">{preset.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="grid grid-cols-3 gap-1">
+          {HORROR_LENS_PATTERNS.map((pat) => (
+            <button
+              key={pat.id}
+              type="button"
+              onClick={() => onChange({ enabled: true, lensPattern: pat.id })}
+              className={`rounded border px-1 py-0.5 text-[8px] font-semibold transition ${
+                settings.lensPattern === pat.id
+                  ? 'border-fuchsia-300 bg-fuchsia-500/25 text-white'
+                  : 'border-night-700 bg-night-950/70 text-gray-400 hover:border-fuchsia-400/40 hover:text-gray-200'
+              }`}
+            >
+              {pat.label}
+            </button>
+          ))}
+        </div>
+        {settings.lensPattern !== 'none' && (
+          <div className="mt-1.5 space-y-1">
+            <label className="block">
+              <span className="flex justify-between text-[9px] text-fuchsia-100/90">
+                <span>Nitidez del lente</span>
+                <span className="font-mono text-fuchsia-200">{Math.round(settings.lensOpacity * 100)}%</span>
+              </span>
+              <input
+                type="range"
+                min="0.2"
+                max="1"
+                step="0.02"
+                value={settings.lensOpacity}
+                onChange={(e) => onChange({ lensOpacity: Number(e.target.value) })}
+                className="w-full accent-fuchsia-400"
+              />
+            </label>
+            <label className="block">
+              <span className="flex justify-between text-[9px] text-fuchsia-100/90">
+                <span>Giro animado</span>
+                <span className="font-mono text-fuchsia-200">{settings.lensRotationSpeed.toFixed(2)}×</span>
+              </span>
+              <input
+                type="range"
+                min="-3"
+                max="3"
+                step="0.05"
+                value={settings.lensRotationSpeed}
+                onChange={(e) => onChange({ lensRotationSpeed: Number(e.target.value) })}
+                className="w-full accent-fuchsia-400"
+              />
+            </label>
+          </div>
         )}
       </div>
 

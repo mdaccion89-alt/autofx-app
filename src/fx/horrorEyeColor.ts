@@ -2,12 +2,16 @@ import type { FaceLandmarkPoint } from './vfx';
 
 export type HorrorEyeStyle = 'solid' | 'glow' | 'cat' | 'blackout' | 'whiteout' | 'demon';
 export type HorrorEyeTarget = 'both' | 'left' | 'right';
+export type HorrorLensPattern = 'none' | 'spiral' | 'pentagram' | 'crosshair' | 'cracked' | 'ring' | 'bloodring' | 'web' | 'sharingan';
 
 export interface HorrorEyeColorSettings {
   enabled: boolean;
   color: string;
   secondaryColor: string;
   style: HorrorEyeStyle;
+  lensPattern: HorrorLensPattern;
+  lensRotationSpeed: number;
+  lensOpacity: number;
   target: HorrorEyeTarget;
   intensity: number;
   irisScale: number;
@@ -26,6 +30,9 @@ export const DEFAULT_HORROR_EYE_COLOR: HorrorEyeColorSettings = {
   color: '#dc2626',
   secondaryColor: '#fca5a5',
   style: 'demon',
+  lensPattern: 'none',
+  lensRotationSpeed: 0.65,
+  lensOpacity: 0.94,
   target: 'both',
   intensity: 0.92,
   irisScale: 1.08,
@@ -74,12 +81,51 @@ export const HORROR_EYE_STYLES: ReadonlyArray<{ id: HorrorEyeStyle; label: strin
   { id: 'whiteout', label: 'Todo Blanco' },
 ];
 
+export const HORROR_LENS_PATTERNS: ReadonlyArray<{ id: HorrorLensPattern; label: string }> = [
+  { id: 'none', label: 'Solo color' },
+  { id: 'spiral', label: 'Espiral' },
+  { id: 'pentagram', label: 'Pentagrama' },
+  { id: 'crosshair', label: 'Cruz Invert.' },
+  { id: 'cracked', label: 'Agrietado' },
+  { id: 'ring', label: 'Anillo Ciego' },
+  { id: 'bloodring', label: 'Aro Sangre' },
+  { id: 'web', label: 'Telaraña' },
+  { id: 'sharingan', label: 'Ojo Maldito' },
+];
+
+export interface HorrorContactLensPreset {
+  id: string;
+  label: string;
+  pattern: HorrorLensPattern;
+  color: string;
+  secondaryColor: string;
+  style: HorrorEyeStyle;
+  glow: number;
+  veins: boolean;
+  pupilSize: number;
+  lensRotationSpeed: number;
+}
+
+export const HORROR_CONTACT_LENS_PRESETS: ReadonlyArray<HorrorContactLensPreset> = [
+  { id: 'hypnoSpiral', label: 'Espiral Maldita', pattern: 'spiral', color: '#f8fafc', secondaryColor: '#a855f7', style: 'demon', glow: 0.45, veins: true, pupilSize: 0.24, lensRotationSpeed: 1.6 },
+  { id: 'ritualPentagram', label: 'Pentagrama', pattern: 'pentagram', color: '#dc2626', secondaryColor: '#fde047', style: 'demon', glow: 0.72, veins: true, pupilSize: 0.2, lensRotationSpeed: 0.35 },
+  { id: 'cursedSharingan', label: 'Ojo Maldito', pattern: 'sharingan', color: '#dc2626', secondaryColor: '#fecaca', style: 'demon', glow: 0.56, veins: false, pupilSize: 0.28, lensRotationSpeed: 1.25 },
+  { id: 'mansonBlind', label: 'Manson Blanco', pattern: 'ring', color: '#f1f5f9', secondaryColor: '#94a3b8', style: 'whiteout', glow: 0.38, veins: true, pupilSize: 0.22, lensRotationSpeed: 0 },
+  { id: 'crackedDoll', label: 'Muñeca Rota', pattern: 'cracked', color: '#e2e8f0', secondaryColor: '#38bdf8', style: 'solid', glow: 0.4, veins: true, pupilSize: 0.26, lensRotationSpeed: 0 },
+  { id: 'bloodHalo', label: 'Aro Sangre', pattern: 'bloodring', color: '#b91c1c', secondaryColor: '#fca5a5', style: 'blackout', glow: 0.42, veins: true, pupilSize: 0.32, lensRotationSpeed: 0.2 },
+  { id: 'satanCross', label: 'Cruz Oscura', pattern: 'crosshair', color: '#dc2626', secondaryColor: '#fef08a', style: 'glow', glow: 0.68, veins: true, pupilSize: 0.18, lensRotationSpeed: 0 },
+  { id: 'gothicWeb', label: 'Telaraña', pattern: 'web', color: '#94a3b8', secondaryColor: '#f8fafc', style: 'demon', glow: 0.28, veins: true, pupilSize: 0.28, lensRotationSpeed: 0.15 },
+];
+
 export function normalizeHorrorEyeColor(input?: Partial<HorrorEyeColorSettings> | null): HorrorEyeColorSettings {
   const clamp = (v: unknown, min: number, max: number, fallback: number) =>
     typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
   const style = input?.style && HORROR_EYE_STYLES.some((s) => s.id === input.style)
     ? input.style
     : DEFAULT_HORROR_EYE_COLOR.style;
+  const lensPattern: HorrorLensPattern = input?.lensPattern && HORROR_LENS_PATTERNS.some((p) => p.id === input.lensPattern)
+    ? input.lensPattern
+    : DEFAULT_HORROR_EYE_COLOR.lensPattern;
   const target: HorrorEyeTarget = input?.target === 'left' || input?.target === 'right' || input?.target === 'both'
     ? input.target
     : DEFAULT_HORROR_EYE_COLOR.target;
@@ -89,6 +135,9 @@ export function normalizeHorrorEyeColor(input?: Partial<HorrorEyeColorSettings> 
     color: isHex(input?.color) ? input.color : DEFAULT_HORROR_EYE_COLOR.color,
     secondaryColor: isHex(input?.secondaryColor) ? input.secondaryColor : DEFAULT_HORROR_EYE_COLOR.secondaryColor,
     style,
+    lensPattern,
+    lensRotationSpeed: clamp(input?.lensRotationSpeed, -3, 3, DEFAULT_HORROR_EYE_COLOR.lensRotationSpeed),
+    lensOpacity: clamp(input?.lensOpacity, 0.2, 1, DEFAULT_HORROR_EYE_COLOR.lensOpacity),
     target,
     intensity: clamp(input?.intensity, 0, 1, DEFAULT_HORROR_EYE_COLOR.intensity),
     irisScale: clamp(input?.irisScale, 0.65, 1.65, DEFAULT_HORROR_EYE_COLOR.irisScale),
@@ -434,6 +483,183 @@ function drawSingleHorrorEye(
       ctx.arc(cx, cy, r * 0.56, 0, Math.PI * 2);
       ctx.stroke();
     }
+    ctx.restore();
+  }
+
+  // Procedural horror contact lens pattern (spiral, pentagram, inverted cross, cracks, blind ring, blood ring, web, sharingan)
+  if (settings.lensPattern && settings.lensPattern !== 'none') {
+    const lensAlpha = masterAlpha * settings.lensOpacity;
+    const rot = eye.angle + time * settings.lensRotationSpeed * 1.4;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(rot);
+
+    // Clip strictly to iris circle
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.98, 0, Math.PI * 2);
+    ctx.clip();
+
+    if (settings.lensPattern === 'spiral') {
+      const turns = 2.6;
+      const steps = 48;
+      for (const offset of [0, Math.PI]) {
+        ctx.strokeStyle = offset === 0 ? `rgba(6, 6, 10, ${(0.95 * lensAlpha).toFixed(3)})` : rgba(secondaryColor, 0.85 * lensAlpha);
+        ctx.lineWidth = Math.max(1.1, r * 0.14);
+        ctx.beginPath();
+        for (let i = 0; i <= steps; i += 1) {
+          const t = i / steps;
+          const a = t * turns * Math.PI * 2 + offset;
+          const rr = r * (0.12 + t * 0.86);
+          const x = Math.cos(a) * rr;
+          const y = Math.sin(a) * rr;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+      ctx.fillStyle = `rgba(4, 4, 6, ${(0.95 * lensAlpha).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * Math.max(0.16, settings.pupilSize * 0.72), 0, Math.PI * 2);
+      ctx.fill();
+    } else if (settings.lensPattern === 'pentagram') {
+      // Crisp occult outer ring + 5-point star
+      ctx.strokeStyle = rgba(secondaryColor, 0.95 * lensAlpha);
+      ctx.lineWidth = Math.max(1, r * 0.09);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.82, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(8, 2, 4, ${(0.92 * lensAlpha).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.4, r * 0.14);
+      const starPts: Array<{ x: number; y: number }> = [];
+      for (let i = 0; i < 5; i += 1) {
+        const a = -Math.PI / 2 + (i * 2 * Math.PI) / 5;
+        starPts.push({ x: Math.cos(a) * r * 0.8, y: Math.sin(a) * r * 0.8 });
+      }
+      const order = [0, 2, 4, 1, 3, 0];
+      ctx.beginPath();
+      order.forEach((idx, pos) => {
+        const pt = starPts[idx]!;
+        if (pos === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+      });
+      ctx.stroke();
+
+      ctx.strokeStyle = rgba(secondaryColor, 0.92 * lensAlpha);
+      ctx.lineWidth = Math.max(0.7, r * 0.055);
+      ctx.stroke();
+    } else if (settings.lensPattern === 'crosshair') {
+      ctx.strokeStyle = `rgba(6, 6, 8, ${(0.94 * lensAlpha).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.8, r * 0.16);
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 0.84);
+      ctx.lineTo(0, r * 0.84);
+      ctx.moveTo(-r * 0.56, r * 0.24);
+      ctx.lineTo(r * 0.56, r * 0.24);
+      ctx.stroke();
+      ctx.strokeStyle = rgba(secondaryColor, 0.85 * lensAlpha);
+      ctx.lineWidth = Math.max(0.7, r * 0.055);
+      ctx.stroke();
+    } else if (settings.lensPattern === 'cracked') {
+      const cracks = 8;
+      for (let i = 0; i < cracks; i += 1) {
+        const a = (i / cracks) * Math.PI * 2 + seededRand(seed + i * 7) * 0.35;
+        ctx.strokeStyle = i % 2 === 0 ? `rgba(5, 5, 8, ${(0.92 * lensAlpha).toFixed(3)})` : rgba(secondaryColor, 0.78 * lensAlpha);
+        ctx.lineWidth = Math.max(0.8, r * (i % 2 === 0 ? 0.07 : 0.045));
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * r * 0.18, Math.sin(a) * r * 0.18);
+        const mx = Math.cos(a + (seededRand(seed + i * 19) - 0.5) * 0.35) * r * 0.54;
+        const my = Math.sin(a + (seededRand(seed + i * 19) - 0.5) * 0.35) * r * 0.54;
+        ctx.lineTo(mx, my);
+        ctx.lineTo(Math.cos(a + 0.12) * r * 0.94, Math.sin(a + 0.12) * r * 0.94);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = `rgba(6, 6, 8, ${(0.9 * lensAlpha).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.9, r * 0.09);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.89, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (settings.lensPattern === 'ring') {
+      ctx.strokeStyle = `rgba(4, 4, 6, ${(0.96 * lensAlpha).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.8, r * 0.2);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.86, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = rgba(color, 0.92 * lensAlpha);
+      ctx.lineWidth = Math.max(1.2, r * 0.14);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.64, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (settings.lensPattern === 'bloodring') {
+      ctx.strokeStyle = rgba(color, 0.96 * lensAlpha);
+      ctx.lineWidth = Math.max(1.5, r * 0.18);
+      ctx.beginPath();
+      for (let i = 0; i <= 24; i += 1) {
+        const a = (i / 24) * Math.PI * 2;
+        const jagged = r * (0.7 + seededRand(seed + i * 13) * 0.16);
+        const x = Math.cos(a) * jagged;
+        const y = Math.sin(a) * jagged;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.stroke();
+      // Subtle blood drips radiating slightly inward
+      ctx.strokeStyle = rgba(secondaryColor, 0.72 * lensAlpha);
+      ctx.lineWidth = Math.max(0.7, r * 0.06);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.66, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (settings.lensPattern === 'web') {
+      ctx.strokeStyle = `rgba(6, 6, 8, ${(0.88 * lensAlpha).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.7, r * 0.055);
+      for (let i = 0; i < 8; i += 1) {
+        const a = (i / 8) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * r * 0.22, Math.sin(a) * r * 0.22);
+        ctx.lineTo(Math.cos(a) * r * 0.95, Math.sin(a) * r * 0.95);
+        ctx.stroke();
+      }
+      for (const ringR of [0.46, 0.68, 0.88]) {
+        ctx.beginPath();
+        ctx.arc(0, 0, r * ringR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    } else if (settings.lensPattern === 'sharingan') {
+      // Classic crimson occult 3-comma rune ring
+      ctx.strokeStyle = `rgba(8, 2, 4, ${(0.95 * lensAlpha).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.2, r * 0.11);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.9, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(10, 4, 6, ${(0.88 * lensAlpha).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.8, r * 0.065);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.56, 0, Math.PI * 2);
+      ctx.stroke();
+
+      for (let i = 0; i < 3; i += 1) {
+        const a = (i * 2 * Math.PI) / 3;
+        const tx = Math.cos(a) * r * 0.56;
+        const ty = Math.sin(a) * r * 0.56;
+        ctx.fillStyle = `rgba(6, 4, 6, ${(0.96 * lensAlpha).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(tx, ty, r * 0.16, 0, Math.PI * 2);
+        ctx.fill();
+        // Curved tail
+        ctx.strokeStyle = `rgba(6, 4, 6, ${(0.95 * lensAlpha).toFixed(3)})`;
+        ctx.lineWidth = Math.max(0.9, r * 0.09);
+        ctx.beginPath();
+        ctx.arc(tx + Math.cos(a + 1.2) * r * 0.09, ty + Math.sin(a + 1.2) * r * 0.09, r * 0.12, a - 0.6, a + 1.3);
+        ctx.stroke();
+      }
+      ctx.fillStyle = `rgba(4, 4, 6, ${(0.98 * lensAlpha).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * Math.max(0.18, settings.pupilSize * 0.7), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     ctx.restore();
   }
 

@@ -9,6 +9,8 @@ import { playActionPack50Sound, playMuzzleCategorySound, STUDIO_AUDIO_PACK_CATAL
 import { ACTION_PACK_50_CATEGORIES, ACTION_PACK_50_PRESETS, type ActionPack50Category, type ActionPack50Preset } from '../fx/actionPack50';
 import HorrorEyePanel from './HorrorEyePanel';
 import type { HorrorEyeColorSettings } from '../fx/horrorEyeColor';
+import LevitationPanel from './LevitationPanel';
+import type { LevitationSettings } from '../fx/levitation';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
@@ -98,6 +100,9 @@ interface EffectsPanelProps {
   horrorEyeColor: HorrorEyeColorSettings;
   onHorrorEyeColorChange: (patch: Partial<HorrorEyeColorSettings>) => void;
   onFocusEyes: () => void;
+  levitation: LevitationSettings;
+  subjectAiStatus: 'idle' | 'loading' | 'ready' | 'error';
+  onLevitationChange: (patch: Partial<LevitationSettings>) => void;
   backgroundChanger: BackgroundChangerSettings;
   onBackgroundChangerChange: (patch: Partial<BackgroundChangerSettings>) => void;
   qualityEnhancer: QualityEnhancerSettings;
@@ -261,6 +266,9 @@ export default function EffectsPanel({
   horrorEyeColor,
   onHorrorEyeColorChange,
   onFocusEyes,
+  levitation,
+  subjectAiStatus,
+  onLevitationChange,
   backgroundChanger,
   onBackgroundChangerChange,
   qualityEnhancer,
@@ -1479,6 +1487,12 @@ export default function EffectsPanel({
               faceTrackingStatus={faceTrackingStatus}
               onChange={onHorrorEyeColorChange}
               onFocusEyes={onFocusEyes}
+            />
+            <LevitationPanel
+              settings={levitation}
+              hasVideo={hasVideo}
+              subjectAiStatus={subjectAiStatus}
+              onChange={onLevitationChange}
             />
             <div className="mb-4 rounded-lg border border-fuchsia-300/25 bg-fuchsia-950/20 p-3">
               <button
