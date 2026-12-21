@@ -1,8 +1,20 @@
 import type { ArmPosePoint, FaceLandmarkPoint } from './vfx';
 
-export type FireHandsCoverage = 'hands' | 'forearms' | 'fullArms';
+export type FireHandsCoverage = 'hands' | 'forearms' | 'fullArms' | 'head' | 'body';
 export type FireHandsTarget = 'both' | 'left' | 'right';
 export type FireHandsStyle = 'classic' | 'hellfire' | 'blueGas' | 'spectralGreen' | 'purpleVoid' | 'golden';
+
+export interface FirePin {
+  id: number;
+  anchorType: 'face' | 'pose' | 'screen';
+  landmarkIndex: number;
+  secondaryIndex?: number;
+  offsetX: number;
+  offsetY: number;
+  fallbackX: number;
+  fallbackY: number;
+  scale: number;
+}
 
 export interface FireHandsSettings {
   enabled: boolean;
@@ -20,6 +32,7 @@ export interface FireHandsSettings {
   coreColor: string;
   midColor: string;
   outerColor: string;
+  pins: FirePin[];
 }
 
 export const DEFAULT_FIRE_HANDS: FireHandsSettings = {
@@ -34,10 +47,11 @@ export const DEFAULT_FIRE_HANDS: FireHandsSettings = {
   glow: true,
   smoke: true,
   faceLight: true,
-  faceLightIntensity: 0.95,
+  faceLightIntensity: 0.85,
   coreColor: '#fffbeb',
   midColor: '#f97316',
   outerColor: '#dc2626',
+  pins: [],
 };
 
 export interface FireHandsPreset {
@@ -58,9 +72,11 @@ export const FIRE_HANDS_PRESETS: ReadonlyArray<FireHandsPreset> = [
 ];
 
 export const FIRE_HANDS_COVERAGES: ReadonlyArray<{ id: FireHandsCoverage; label: string }> = [
-  { id: 'hands', label: 'Solo manos' },
+  { id: 'hands', label: 'Manos' },
   { id: 'forearms', label: 'Antebrazos' },
-  { id: 'fullArms', label: 'Todo el brazo' },
+  { id: 'fullArms', label: 'Brazos' },
+  { id: 'head', label: 'Rostro / Cabeza' },
+  { id: 'body', label: 'Cuerpo + Brazos' },
 ];
 
 export function normalizeFireHands(input?: Partial<FireHandsSettings> | null): FireHandsSettings {
@@ -70,12 +86,19 @@ export function normalizeFireHands(input?: Partial<FireHandsSettings> | null): F
   const style: FireHandsStyle = input?.style && FIRE_HANDS_PRESETS.some((p) => p.id === input.style)
     ? input.style
     : DEFAULT_FIRE_HANDS.style;
-  const coverage: FireHandsCoverage = input?.coverage === 'hands' || input?.coverage === 'forearms' || input?.coverage === 'fullArms'
+  const coverage: FireHandsCoverage = input?.coverage === 'hands'
+    || input?.coverage === 'forearms'
+    || input?.coverage === 'fullArms'
+    || input?.coverage === 'head'
+    || input?.coverage === 'body'
     ? input.coverage
     : DEFAULT_FIRE_HANDS.coverage;
   const target: FireHandsTarget = input?.target === 'both' || input?.target === 'left' || input?.target === 'right'
     ? input.target
     : DEFAULT_FIRE_HANDS.target;
+  const pins = Array.isArray(input?.pins)
+    ? input.pins.filter((p): p is FirePin => Boolean(p && typeof p.id === 'number' && typeof p.fallbackX === 'number' && typeof p.fallbackY === 'number'))
+    : [];
   return {
     enabled: Boolean(input?.enabled),
     style,
@@ -92,7 +115,96 @@ export function normalizeFireHands(input?: Partial<FireHandsSettings> | null): F
     coreColor: isHex(input?.coreColor) ? input.coreColor : DEFAULT_FIRE_HANDS.coreColor,
     midColor: isHex(input?.midColor) ? input.midColor : DEFAULT_FIRE_HANDS.midColor,
     outerColor: isHex(input?.outerColor) ? input.outerColor : DEFAULT_FIRE_HANDS.outerColor,
+    pins,
   };
+}
+
+export function createFirePinAtPoint(
+  normX: number,
+  normY: number,
+  scale: number,
+  faceLandmarks: FaceLandmarkPoint[][],
+  poseLandmarks: ArmPosePoint[][],
+): FirePin {
+  const id = Date.now() + Math.floor(Math.random() * 10000);
+  const face = faceLandmarks[0];
+  if (face && face.length >= 300) {
+    let minX = 1;
+    let maxX = 0;
+    let minY = 1;
+    let maxY = 0;
+    for (const idx of [10, 152, 234, 454]) {
+      const p = face[idx];
+      if (!p) continue;
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const faceW = Math.max(0.04, maxX - minX);
+    const faceH = Math.max(0.05, maxY - minY);
+    if (normX >= minX - faceW * 0.35 && normX <= maxX + faceW * 0.35 && normY >= minY - faceH * 0.45 && normY <= maxY + faceH * 0.25) {
+      const candidates = [10, 151, 9, 1, 152, 234, 454, 116, 345, 50, 280, 127, 356];
+      let bestIdx = 151;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const idx of candidates) {
+        const p = face[idx];
+        if (!p) continue;
+        const d = Math.hypot(p.x - normX, p.y - normY);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = idx;
+        }
+      }
+      const anchor = face[bestIdx]!;
+      return {
+        id,
+        anchorType: 'face',
+        landmarkIndex: bestIdx,
+        offsetX: (normX - anchor.x) / faceW,
+        offsetY: (normY - anchor.y) / faceW,
+        fallbackX: normX,
+        fallbackY: normY,
+        scale,
+      };
+    }
+  }
+  const pose = poseLandmarks[0];
+  if (pose && pose.length >= 25) {
+    const lSh = pose[11];
+    const rSh = pose[12];
+    const refScale = lSh && rSh ? Math.max(0.06, Math.hypot(rSh.x - lSh.x, rSh.y - lSh.y)) : 0.22;
+    const options: Array<{ idx: number; sec?: number; x: number; y: number }> = [];
+    for (const idx of [0, 11, 12, 13, 14, 15, 16, 23, 24]) {
+      const p = pose[idx];
+      if (!p || (typeof p.visibility === 'number' && p.visibility < 0.2)) continue;
+      options.push({ idx, x: p.x, y: p.y });
+    }
+    if (lSh && rSh) options.push({ idx: 11, sec: 12, x: (lSh.x + rSh.x) * 0.5, y: (lSh.y + rSh.y) * 0.5 });
+    let bestOpt: { idx: number; sec?: number; x: number; y: number } | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const opt of options) {
+      const d = Math.hypot(opt.x - normX, opt.y - normY);
+      if (d < bestDist) {
+        bestDist = d;
+        bestOpt = opt;
+      }
+    }
+    if (bestOpt) {
+      return {
+        id,
+        anchorType: 'pose',
+        landmarkIndex: bestOpt.idx,
+        secondaryIndex: bestOpt.sec,
+        offsetX: (normX - bestOpt.x) / refScale,
+        offsetY: (normY - bestOpt.y) / refScale,
+        fallbackX: normX,
+        fallbackY: normY,
+        scale,
+      };
+    }
+  }
+  return { id, anchorType: 'screen', landmarkIndex: -1, offsetX: 0, offsetY: 0, fallbackX: normX, fallbackY: normY, scale };
 }
 
 interface FireParticle {
@@ -545,17 +657,18 @@ function drawFaceFireReflection(
   midRgb: [number, number, number],
   outerRgb: [number, number, number],
   liftTransform: LiftTransformOverride | null | undefined,
+  extraLights: Array<{ x: number; y: number; power: number }> = [],
 ): void {
-  if (!settings.faceLight || faceLandmarks.length === 0 || activeArms.length === 0) return;
+  if (!settings.faceLight || faceLandmarks.length === 0) return;
 
-  // Gather active fire light sources from hands & forearms
-  const lights: Array<{ x: number; y: number; power: number }> = [];
+  // Gather active fire light sources from hands, forearms, head crown, and user-pinned flames
+  const lights: Array<{ x: number; y: number; power: number }> = [...extraLights];
   for (const arm of activeArms) {
     const anchor = arm.palm ?? arm.wrist;
     if (anchor) {
       lights.push({ x: anchor.x, y: anchor.y, power: 1.0 * settings.flameSize });
     }
-    if ((settings.coverage === 'forearms' || settings.coverage === 'fullArms') && arm.elbow && arm.wrist) {
+    if ((settings.coverage === 'forearms' || settings.coverage === 'fullArms' || settings.coverage === 'body') && arm.elbow && arm.wrist) {
       lights.push({
         x: (arm.elbow.x + arm.wrist.x) * 0.5,
         y: (arm.elbow.y + arm.wrist.y) * 0.5,
@@ -605,9 +718,15 @@ function drawFaceFireReflection(
     const leftEye = ptOf(face, 468) ?? ptOf(face, 33);
     const rightEye = ptOf(face, 473) ?? ptOf(face, 263);
 
-    // Clip firelight strictly to the smooth face oval so background behind head is never washed out
+    // Inset oval by 6% toward face center so ZERO colored firelight pixel ever spills past jaw/hairline/ears!
+    const insetOval = oval.map((p) => ({
+      x: faceCx + (p.x - faceCx) * 0.94,
+      y: faceCy + (p.y - faceCy) * 0.94,
+    }));
+
+    // Clip ALL firelight, speculars, and eye catchlights strictly INSIDE the inset face oval
     ctx.save();
-    traceSmoothClosedPath(ctx, oval);
+    traceSmoothClosedPath(ctx, insetOval);
     ctx.clip();
 
     ctx.globalCompositeOperation = 'screen';
@@ -619,10 +738,9 @@ function drawFaceFireReflection(
       const dx = light.x - faceCx;
       const dy = light.y - faceCy;
       const dist = Math.hypot(dx, dy);
-      // Smooth inverse-square falloff relative to face size so close hands blaze strongly and distant hands stay warm ambient
-      const normDist = dist / Math.max(faceW * 2.2, 80);
-      const proximity = 1 / (1 + normDist * normDist * 0.65);
-      const alpha = Math.min(0.76, proximity * light.power * settings.intensity * settings.faceLightIntensity * 0.58 * flicker);
+      const normDist = dist / Math.max(faceW * 2.1, 80);
+      const proximity = 1 / (1 + normDist * normDist * 0.72);
+      const alpha = Math.min(0.68, proximity * light.power * settings.intensity * settings.faceLightIntensity * 0.52 * flicker);
       if (alpha < 0.02) continue;
 
       if (alpha > strongestPower) {
@@ -630,31 +748,30 @@ function drawFaceFireReflection(
         strongestLight = light;
       }
 
-      // Project origin onto the facing edge of the face oval so cheek/jaw/brow catch directional rim light
       const dirX = dist > 1 ? dx / dist : 0;
       const dirY = dist > 1 ? dy / dist : 1;
-      const edgeX = faceCx + dirX * faceW * 0.54;
-      const edgeY = faceCy + dirY * faceH * 0.48;
-      const gradR = Math.max(faceW, faceH) * (1.28 + proximity * 0.38);
+      const edgeX = faceCx + dirX * faceW * 0.42;
+      const edgeY = faceCy + dirY * faceH * 0.4;
+      const gradR = Math.max(faceW, faceH) * (0.95 + proximity * 0.25);
 
-      const skinGrad = ctx.createRadialGradient(edgeX, edgeY, faceW * 0.06, edgeX, edgeY, gradR);
-      skinGrad.addColorStop(0, `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(alpha * 0.62).toFixed(3)})`);
-      skinGrad.addColorStop(0.28, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(alpha * 0.85).toFixed(3)})`);
-      skinGrad.addColorStop(0.68, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, ${(alpha * 0.38).toFixed(3)})`);
+      const skinGrad = ctx.createRadialGradient(edgeX, edgeY, faceW * 0.04, edgeX, edgeY, gradR);
+      skinGrad.addColorStop(0, `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(alpha * 0.58).toFixed(3)})`);
+      skinGrad.addColorStop(0.32, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(alpha * 0.78).toFixed(3)})`);
+      skinGrad.addColorStop(0.72, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, ${(alpha * 0.3).toFixed(3)})`);
       skinGrad.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
 
       ctx.fillStyle = skinGrad;
-      ctx.fillRect(minX - faceW * 0.3, minY - faceH * 0.3, faceW * 1.6, faceH * 1.6);
+      ctx.fillRect(minX, minY, faceW, faceH);
     }
 
-    // Specular skin highlights on nose bridge & chin facing the strongest burning hand
+    // Specular skin highlights on nose bridge, chin & eye catchlights (ALL strictly clipped inside the face oval!)
     if (strongestLight && strongestPower > 0.04) {
       ctx.globalCompositeOperation = 'lighter';
       if (noseTip) {
-        const nr = faceW * 0.14;
+        const nr = faceW * 0.13;
         const ng = ctx.createRadialGradient(noseTip.x, noseTip.y, nr * 0.05, noseTip.x, noseTip.y, nr);
-        ng.addColorStop(0, `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(strongestPower * 0.55).toFixed(3)})`);
-        ng.addColorStop(0.55, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(strongestPower * 0.25).toFixed(3)})`);
+        ng.addColorStop(0, `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(strongestPower * 0.52).toFixed(3)})`);
+        ng.addColorStop(0.55, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(strongestPower * 0.22).toFixed(3)})`);
         ng.addColorStop(1, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, 0)`);
         ctx.fillStyle = ng;
         ctx.beginPath();
@@ -662,57 +779,81 @@ function drawFaceFireReflection(
         ctx.fill();
       }
       if (chinPt) {
-        const cr = faceW * 0.22;
-        const cg = ctx.createRadialGradient(chinPt.x, chinPt.y - faceH * 0.04, cr * 0.08, chinPt.x, chinPt.y - faceH * 0.04, cr);
-        cg.addColorStop(0, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(strongestPower * 0.42).toFixed(3)})`);
+        const cr = faceW * 0.18;
+        const cg = ctx.createRadialGradient(chinPt.x, chinPt.y - faceH * 0.05, cr * 0.08, chinPt.x, chinPt.y - faceH * 0.05, cr);
+        cg.addColorStop(0, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(strongestPower * 0.36).toFixed(3)})`);
         cg.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
         ctx.fillStyle = cg;
         ctx.beginPath();
-        ctx.arc(chinPt.x, chinPt.y - faceH * 0.04, cr, 0, Math.PI * 2);
+        ctx.arc(chinPt.x, chinPt.y - faceH * 0.05, cr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const dx = strongestLight.x - faceCx;
+      const dy = strongestLight.y - faceCy;
+      const dist = Math.max(1, Math.hypot(dx, dy));
+      const glintR = Math.max(1.2, faceW * 0.016);
+      for (const eye of [leftEye, rightEye]) {
+        if (!eye) continue;
+        const offX = (dx / dist) * glintR * 0.85;
+        const offY = (dy / dist) * glintR * 0.65;
+        ctx.fillStyle = `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(Math.min(0.92, strongestPower * 1.4)).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(eye.x + offX, eye.y + offY, glintR * (0.85 + 0.22 * flicker), 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
     ctx.restore();
-
-    // Subtle warm edge bounce halo hugging the chin/jawline outside the clip
-    if (strongestLight && strongestPower > 0.08) {
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      const dx = strongestLight.x - faceCx;
-      const dy = strongestLight.y - faceCy;
-      const dist = Math.max(1, Math.hypot(dx, dy));
-      const rx = faceCx + (dx / dist) * faceW * 0.46;
-      const ry = faceCy + (dy / dist) * faceH * 0.44;
-      const rr = faceW * 0.72;
-      const rim = ctx.createRadialGradient(rx, ry, rr * 0.08, rx, ry, rr);
-      rim.addColorStop(0, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(strongestPower * 0.26).toFixed(3)})`);
-      rim.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
-      ctx.fillStyle = rim;
-      ctx.beginPath();
-      ctx.arc(rx, ry, rr, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Flickering flame catchlight reflections right inside the pupils/eyes!
-      const glintR = Math.max(1.2, faceW * 0.018);
-      for (const eye of [leftEye, rightEye]) {
-        if (!eye) continue;
-        const offX = (dx / dist) * glintR * 0.9;
-        const offY = (dy / dist) * glintR * 0.7;
-        ctx.fillStyle = `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(Math.min(0.95, strongestPower * 1.45)).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(eye.x + offX, eye.y + offY, glintR * (0.85 + 0.25 * flicker), 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    }
   }
 }
 
+function resolveFirePinPosition(
+  pin: FirePin,
+  faceLandmarks: FaceLandmarkPoint[][] | undefined,
+  poseLandmarks: ArmPosePoint[][],
+  w: number,
+  h: number,
+  liftTransform: LiftTransformOverride | null | undefined,
+): { x: number; y: number; radius: number } {
+  let x = pin.fallbackX * w;
+  let y = pin.fallbackY * h;
+  let radius = Math.max(14, Math.min(w, h) * 0.042 * pin.scale);
+
+  if (pin.anchorType === 'face' && faceLandmarks && faceLandmarks.length > 0) {
+    const face = faceLandmarks[0]!;
+    const p = face[pin.landmarkIndex];
+    const l = face[234];
+    const r = face[454];
+    if (p && l && r) {
+      const faceW = Math.max(24, Math.hypot((r.x - l.x) * w, (r.y - l.y) * h));
+      x = p.x * w + pin.offsetX * faceW;
+      y = p.y * h + pin.offsetY * faceW;
+      radius = Math.max(12, faceW * 0.16 * pin.scale);
+    }
+  } else if (pin.anchorType === 'pose' && poseLandmarks.length > 0) {
+    const pose = poseLandmarks[0]!;
+    const p1 = pose[pin.landmarkIndex];
+    const p2 = typeof pin.secondaryIndex === 'number' ? pose[pin.secondaryIndex] : undefined;
+    const lSh = pose[11];
+    const rSh = pose[12];
+    if (p1 && lSh && rSh) {
+      const ax = p2 ? (p1.x + p2.x) * 0.5 : p1.x;
+      const ay = p2 ? (p1.y + p2.y) * 0.5 : p1.y;
+      const refScale = Math.max(40, Math.hypot((rSh.x - lSh.x) * w, (rSh.y - lSh.y) * h));
+      x = ax * w + pin.offsetX * refScale;
+      y = ay * h + pin.offsetY * refScale;
+      radius = Math.max(14, refScale * 0.19 * pin.scale);
+    }
+  }
+
+  const lifted = applyLiftToPoint({ x, y }, liftTransform);
+  return { x: lifted.x, y: lifted.y, radius };
+}
+
 /**
- * Silhouette-locked, velocity-driven blazing fire hands & burning arms engine locked live
- * to MediaPipe PoseLandmarker + ImageSegmenter silhouette snapping + real directional face
- * firelight reflection via MediaPipe FaceLandmarker.
+ * Silhouette-locked, velocity-driven blazing fire hands, burning arms, head crown,
+ * torso fire & click-pinned flames locked live to MediaPipe PoseLandmarker, FaceLandmarker,
+ * and ImageSegmenter silhouette snapping with clipped directional face firelight reflection.
  */
 export function drawFireHandsOverlay(
   ctx: CanvasRenderingContext2D,
@@ -726,7 +867,9 @@ export function drawFireHandsOverlay(
   subjectMaskCanvas?: HTMLCanvasElement | null,
   faceLandmarks?: FaceLandmarkPoint[][],
 ): boolean {
-  if (!settings.enabled || poseLandmarks.length === 0) {
+  const hasFaceForHead = Boolean(faceLandmarks && faceLandmarks.length > 0 && settings.coverage === 'head');
+  const hasPins = settings.pins.length > 0;
+  if (!settings.enabled || (poseLandmarks.length === 0 && !hasFaceForHead && !hasPins)) {
     if (!settings.enabled && state.particles.length > 0) {
       state.particles.length = 0;
       state.smoothJoints.clear();
@@ -750,21 +893,74 @@ export function drawFireHandsOverlay(
   const outerRgb = hexToRgb(settings.outerColor);
 
   const maskSnap = buildMaskSnapshot(subjectMaskCanvas, state);
+  const includeArms = settings.coverage !== 'head';
+  const includeFullArms = settings.coverage === 'fullArms' || settings.coverage === 'body';
+  const includeForearms = settings.coverage === 'forearms' || includeFullArms;
 
   const activeArms: ArmChain[] = [];
-  for (let p = 0; p < poseLandmarks.length; p += 1) {
-    const pose = poseLandmarks[p];
-    if (!pose || pose.length < 17) continue;
-    if (settings.target === 'both' || settings.target === 'left') {
-      const left = extractArmChain(pose, 'left', p, w, h, liftTransform, maskSnap, state, time);
-      if (left) activeArms.push(left);
-    }
-    if (settings.target === 'both' || settings.target === 'right') {
-      const right = extractArmChain(pose, 'right', p, w, h, liftTransform, maskSnap, state, time);
-      if (right) activeArms.push(right);
+  if (includeArms) {
+    for (let p = 0; p < poseLandmarks.length; p += 1) {
+      const pose = poseLandmarks[p];
+      if (!pose || pose.length < 17) continue;
+      if (settings.target === 'both' || settings.target === 'left') {
+        const left = extractArmChain(pose, 'left', p, w, h, liftTransform, maskSnap, state, time);
+        if (left) activeArms.push(left);
+      }
+      if (settings.target === 'both' || settings.target === 'right') {
+        const right = extractArmChain(pose, 'right', p, w, h, liftTransform, maskSnap, state, time);
+        if (right) activeArms.push(right);
+      }
     }
   }
-  if (activeArms.length === 0) return false;
+
+  // Head crown/hairline points when coverage is 'head'
+  const headAnchors: Array<{ x: number; y: number; radius: number }> = [];
+  if (settings.coverage === 'head' && faceLandmarks && faceLandmarks.length > 0) {
+    const face = faceLandmarks[0]!;
+    const lTemple = face[234];
+    const rTemple = face[454];
+    const faceW = lTemple && rTemple ? Math.max(30, Math.hypot((rTemple.x - lTemple.x) * w, (rTemple.y - lTemple.y) * h)) : Math.min(w, h) * 0.22;
+    const crownIndices = [10, 338, 297, 332, 284, 109, 67, 103, 54, 21, 251];
+    for (const idx of crownIndices) {
+      const lm = face[idx];
+      if (!lm) continue;
+      const lifted = applyLiftToPoint({ x: lm.x * w, y: lm.y * h }, liftTransform);
+      headAnchors.push({ x: lifted.x, y: lifted.y - faceW * 0.06, radius: faceW * 0.145 * settings.flameSize });
+    }
+  }
+
+  // Torso frame segments when coverage is 'body'
+  const torsoSegments: Array<{ a: Point2D; b: Point2D; radius: number }> = [];
+  if (settings.coverage === 'body' && poseLandmarks.length > 0) {
+    const pose = poseLandmarks[0]!;
+    const lSh = pose[11];
+    const rSh = pose[12];
+    const lHip = pose[23];
+    const rHip = pose[24];
+    if (lSh && rSh) {
+      const a = applyLiftToPoint({ x: lSh.x * w, y: lSh.y * h }, liftTransform);
+      const b = applyLiftToPoint({ x: rSh.x * w, y: rSh.y * h }, liftTransform);
+      const torsoScale = Math.max(16, Math.hypot(b.x - a.x, b.y - a.y) * 0.16 * settings.flameSize);
+      torsoSegments.push({ a, b, radius: torsoScale });
+      if (lHip && rHip) {
+        const lh = applyLiftToPoint({ x: lHip.x * w, y: lHip.y * h }, liftTransform);
+        const rh = applyLiftToPoint({ x: rHip.x * w, y: rHip.y * h }, liftTransform);
+        torsoSegments.push({ a, b: lh, radius: torsoScale * 0.9 });
+        torsoSegments.push({ a: b, b: rh, radius: torsoScale * 0.9 });
+        torsoSegments.push({ a: lh, b: rh, radius: torsoScale * 0.85 });
+      }
+    }
+  }
+
+  // User-pinned fire anchors that stick to face/body/screen
+  const resolvedPins = settings.pins.map((pin) => ({
+    id: pin.id,
+    ...resolveFirePinPosition(pin, faceLandmarks, poseLandmarks, w, h, liftTransform),
+  }));
+
+  if (activeArms.length === 0 && headAnchors.length === 0 && torsoSegments.length === 0 && resolvedPins.length === 0) {
+    return false;
+  }
 
   // Measure real motion velocity for each anchor and emit volumetric fire particles
   const maxParticles = 340;
@@ -865,7 +1061,7 @@ export function drawFireHandsOverlay(
       if (nextRand(state) < 0.45) emitEmber(arm.wrist.x, arm.wrist.y, handVel.vx, handVel.vy, r * 0.8);
     }
 
-    if ((settings.coverage === 'forearms' || settings.coverage === 'fullArms') && arm.elbow && arm.wrist) {
+    if (includeForearms && arm.elbow && arm.wrist) {
       const steps = 6;
       for (let s = 0; s <= steps; s += 1) {
         const t = s / steps;
@@ -882,7 +1078,7 @@ export function drawFireHandsOverlay(
       }
     }
 
-    if (settings.coverage === 'fullArms' && arm.shoulder && arm.elbow) {
+    if (includeFullArms && arm.shoulder && arm.elbow) {
       const steps = 5;
       for (let s = 0; s <= steps; s += 1) {
         const t = s / steps;
@@ -898,6 +1094,46 @@ export function drawFireHandsOverlay(
         }
       }
     }
+  }
+
+  // Emit particles for head crown fire
+  for (let i = 0; i < headAnchors.length; i += 1) {
+    const ha = headAnchors[i]!;
+    const vel = updateVel(`head-${i}`, ha);
+    if (nextRand(state) < 0.78) {
+      emitFlame(ha.x, ha.y, vel.vx, vel.vy, ha.radius * 0.92, 0.16, 0.34);
+    }
+    if (nextRand(state) < 0.26) emitEmber(ha.x, ha.y, vel.vx, vel.vy, ha.radius * 0.8);
+    if (i % 3 === 0 && nextRand(state) < 0.24) emitSmoke(ha.x, ha.y, vel.vx, vel.vy, ha.radius * 0.85);
+  }
+
+  // Emit particles for body/torso fire
+  for (let sIdx = 0; sIdx < torsoSegments.length; sIdx += 1) {
+    const seg = torsoSegments[sIdx]!;
+    const steps = 4;
+    for (let s = 0; s <= steps; s += 1) {
+      const t = s / steps;
+      const px = seg.a.x + (seg.b.x - seg.a.x) * t;
+      const py = seg.a.y + (seg.b.y - seg.a.y) * t;
+      const vel = updateVel(`torso-${sIdx}-${s}`, { x: px, y: py });
+      if (nextRand(state) < 0.48) {
+        emitFlame(px, py, vel.vx, vel.vy, seg.radius * 0.88, 0.15, 0.32);
+      }
+      if (s % 2 === 0 && nextRand(state) < 0.22) emitEmber(px, py, vel.vx, vel.vy, seg.radius * 0.75);
+    }
+  }
+
+  // Emit particles for user-pinned flames that stay glued to face or body
+  for (const pin of resolvedPins) {
+    const r = pin.radius * settings.flameSize;
+    const vel = updateVel(`pin-${pin.id}`, pin);
+    const speed = Math.hypot(vel.vx, vel.vy);
+    const boost = Math.min(2.0, 1 + speed / 600);
+    for (let i = 0; i < Math.round(2.5 * boost); i += 1) {
+      emitFlame(pin.x, pin.y, vel.vx, vel.vy, r * 0.95, 0.16, 0.34);
+    }
+    if (nextRand(state) < 0.55 * boost) emitEmber(pin.x, pin.y, vel.vx, vel.vy, r * 0.9);
+    if (nextRand(state) < 0.32) emitSmoke(pin.x, pin.y, vel.vx, vel.vy, r * 0.88);
   }
 
   for (let i = state.particles.length - 1; i >= 0; i -= 1) {
@@ -926,12 +1162,22 @@ export function drawFireHandsOverlay(
 
   ctx.save();
 
-  // Pass 0: REAL directional firelight reflection across the face, nose, chin & eyes!
-  if (settings.faceLight && faceLandmarks && faceLandmarks.length > 0) {
-    drawFaceFireReflection(ctx, faceLandmarks, activeArms, w, h, settings, time, coreRgb, midRgb, outerRgb, liftTransform);
+  // Gather extra firelight sources from head crown & pinned flames
+  const extraLights: Array<{ x: number; y: number; power: number }> = [];
+  if (headAnchors.length > 0) {
+    const midHead = headAnchors[0]!;
+    extraLights.push({ x: midHead.x, y: midHead.y, power: 1.05 * settings.flameSize });
+  }
+  for (const pin of resolvedPins) {
+    extraLights.push({ x: pin.x, y: pin.y, power: 0.95 * settings.flameSize });
   }
 
-  // Pass 1: Soft warm interactive light cast onto body & nearby background
+  // Pass 0: REAL directional firelight reflection strictly clipped inside the inset face oval!
+  if (settings.faceLight && faceLandmarks && faceLandmarks.length > 0) {
+    drawFaceFireReflection(ctx, faceLandmarks, activeArms, w, h, settings, time, coreRgb, midRgb, outerRgb, liftTransform, extraLights);
+  }
+
+  // Pass 1: Soft warm interactive light cast onto burning limbs & pinned spots
   if (settings.glow) {
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
@@ -950,7 +1196,7 @@ export function drawFireHandsOverlay(
         ctx.arc(anchor.x, anchor.y, glowR, 0, Math.PI * 2);
         ctx.fill();
       }
-      if ((settings.coverage === 'forearms' || settings.coverage === 'fullArms') && arm.elbow && arm.wrist) {
+      if (includeForearms && arm.elbow && arm.wrist) {
         const mx = (arm.elbow.x + arm.wrist.x) * 0.5;
         const my = (arm.elbow.y + arm.wrist.y) * 0.5;
         const glowR = r * 3.4;
@@ -962,6 +1208,18 @@ export function drawFireHandsOverlay(
         ctx.arc(mx, my, glowR, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
+    for (const pin of resolvedPins) {
+      const r = pin.radius * settings.flameSize;
+      const flicker = 0.88 + 0.12 * Math.sin(time * 20 + pin.id);
+      const glowR = r * 3.6 * flicker;
+      const g = ctx.createRadialGradient(pin.x, pin.y, r * 0.15, pin.x, pin.y, glowR);
+      g.addColorStop(0, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(0.34 * settings.intensity * flicker).toFixed(3)})`);
+      g.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(pin.x, pin.y, glowR, 0, Math.PI * 2);
+      ctx.fill();
     }
     ctx.restore();
   }
@@ -994,10 +1252,10 @@ export function drawFireHandsOverlay(
     const palmVel = state.velocities.get(`${arm.key}-palm`);
     const vx = palmVel?.vx ?? 0;
 
-    if (arm.elbow && arm.wrist && (settings.coverage === 'forearms' || settings.coverage === 'fullArms')) {
+    if (arm.elbow && arm.wrist && includeForearms) {
       drawArmFireSheath(ctx, arm.elbow, arm.wrist, r * 0.92, coreRgb, midRgb, outerRgb, 0.78 * settings.intensity, time);
     }
-    if (arm.shoulder && arm.elbow && settings.coverage === 'fullArms') {
+    if (arm.shoulder && arm.elbow && includeFullArms) {
       drawArmFireSheath(ctx, arm.shoulder, arm.elbow, r * 0.98, coreRgb, midRgb, outerRgb, 0.72 * settings.intensity, time + 1.2);
     }
     if (arm.wrist && arm.palm) {
@@ -1027,10 +1285,10 @@ export function drawFireHandsOverlay(
       }
     };
 
-    if (arm.elbow && arm.wrist && (settings.coverage === 'forearms' || settings.coverage === 'fullArms')) {
+    if (arm.elbow && arm.wrist && includeForearms) {
       drawSegmentTongues(arm.elbow, arm.wrist, 6, 0.86);
     }
-    if (arm.shoulder && arm.elbow && settings.coverage === 'fullArms') {
+    if (arm.shoulder && arm.elbow && includeFullArms) {
       drawSegmentTongues(arm.shoulder, arm.elbow, 5, 0.8);
     }
     if (palm) {
@@ -1052,6 +1310,45 @@ export function drawFireHandsOverlay(
           0.74 * settings.intensity,
         );
       }
+    }
+  }
+
+  // Head crown flame tongues
+  for (let i = 0; i < headAnchors.length; i += 1) {
+    const ha = headAnchors[i]!;
+    const r = ha.radius;
+    const ph = time * 17 + i * 1.85;
+    const sway = Math.sin(ph) * r * 0.55;
+    const tongueH = r * (2.4 + 0.85 * Math.sin(ph * 1.3));
+    drawVolumetricFlameTongue(ctx, ha.x, ha.y, r * 0.72, tongueH, sway, coreRgb, midRgb, outerRgb, 0.72 * settings.intensity);
+  }
+
+  // Body/torso fire sheath & tongues
+  for (let sIdx = 0; sIdx < torsoSegments.length; sIdx += 1) {
+    const seg = torsoSegments[sIdx]!;
+    drawArmFireSheath(ctx, seg.a, seg.b, seg.radius * 0.88, coreRgb, midRgb, outerRgb, 0.58 * settings.intensity, time + sIdx * 0.9);
+    for (let i = 0; i <= 4; i += 1) {
+      const t = i / 4;
+      const px = seg.a.x + (seg.b.x - seg.a.x) * t;
+      const py = seg.a.y + (seg.b.y - seg.a.y) * t;
+      const ph = time * 16 + i * 2.1 + sIdx;
+      const sway = Math.sin(ph) * seg.radius * 0.48;
+      const tongueH = seg.radius * (1.9 + 0.7 * Math.sin(ph * 1.4));
+      drawVolumetricFlameTongue(ctx, px, py, seg.radius * 0.65, tongueH, sway, coreRgb, midRgb, outerRgb, 0.56 * settings.intensity);
+    }
+  }
+
+  // User-pinned flames (glued to clicked face/body location)
+  for (const pin of resolvedPins) {
+    const r = pin.radius * settings.flameSize;
+    const vel = state.velocities.get(`pin-${pin.id}`);
+    const vx = vel?.vx ?? 0;
+    for (let f = 0; f < 3; f += 1) {
+      const ph = time * 18 + f * 2.2 + pin.id * 0.13;
+      const ox = (f - 1) * r * 0.34;
+      const sway = Math.sin(ph) * r * 0.52 - Math.max(-r * 1.4, Math.min(r * 1.4, vx * 0.04));
+      const tongueH = r * (2.3 + 0.85 * Math.sin(ph * 1.45));
+      drawVolumetricFlameTongue(ctx, pin.x + ox, pin.y, r * 0.82, tongueH, sway, coreRgb, midRgb, outerRgb, 0.78 * settings.intensity);
     }
   }
   ctx.restore();

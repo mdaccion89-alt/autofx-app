@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type, Volume2, Flame, Eye, Sparkle } from 'lucide-react';
+import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type, Volume2, Flame, Eye, Sparkle, Droplets } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
 import { ARTERIAL_BLOOD_WOUND_PRESETS, BODY_ZONE_OPTIONS, EYE_VFX_MODES, FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type BodyZoneId, type EyeVfxMode, type FiringAngle, type HollywoodVfxPreset, type VfxBlendMode, type VfxId, type VfxLayerOrder, type VfxMark, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
 import { MUZZLE_CATEGORIES, filterMuzzlePresets, type MuzzleCategory, type MuzzlePreset500 } from '../fx/muzzlePresets';
@@ -13,6 +13,8 @@ import LevitationPanel from './LevitationPanel';
 import type { LevitationSettings } from '../fx/levitation';
 import FireHandsPanel from './FireHandsPanel';
 import type { FireHandsSettings } from '../fx/fireHands';
+import BulletBloodPanel, { type BulletBloodZone } from './BulletBloodPanel';
+import type { BulletBloodSettings } from '../fx/bulletBlood';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
@@ -107,7 +109,16 @@ interface EffectsPanelProps {
   onLevitationChange: (patch: Partial<LevitationSettings>) => void;
   fireHands: FireHandsSettings;
   poseAiStatus: 'idle' | 'loading' | 'ready' | 'error';
+  firePinArmed: boolean;
   onFireHandsChange: (patch: Partial<FireHandsSettings>) => void;
+  onToggleFirePinArmed: () => void;
+  onClearFirePins: () => void;
+  bulletBlood: BulletBloodSettings;
+  bulletBloodArmed: boolean;
+  onBulletBloodChange: (patch: Partial<BulletBloodSettings>) => void;
+  onToggleBulletBloodArmed: () => void;
+  onAddBulletBloodZone: (zone: BulletBloodZone) => void;
+  onClearBulletBlood: () => void;
   backgroundChanger: BackgroundChangerSettings;
   onBackgroundChangerChange: (patch: Partial<BackgroundChangerSettings>) => void;
   qualityEnhancer: QualityEnhancerSettings;
@@ -276,7 +287,16 @@ export default function EffectsPanel({
   onLevitationChange,
   fireHands,
   poseAiStatus,
+  firePinArmed,
   onFireHandsChange,
+  onToggleFirePinArmed,
+  onClearFirePins,
+  bulletBlood,
+  bulletBloodArmed,
+  onBulletBloodChange,
+  onToggleBulletBloodArmed,
+  onAddBulletBloodZone,
+  onClearBulletBlood,
   backgroundChanger,
   onBackgroundChangerChange,
   qualityEnhancer,
@@ -327,6 +347,7 @@ export default function EffectsPanel({
   const mochaImportInputRef = useRef<HTMLInputElement | null>(null);
   const [mochaImportText, setMochaImportText] = useState('');
   const [mochaImportError, setMochaImportError] = useState<string | null>(null);
+  const [activeStudioTool, setActiveStudioTool] = useState<'fire' | 'blood' | 'eyes' | 'float' | null>('fire');
   const [presetQuery, setPresetQuery] = useState('');
   const [presetCategory, setPresetCategory] = useState<'all' | VfxPresetCategory>('all');
   const [presetLimit, setPresetLimit] = useState(36);
@@ -1489,25 +1510,83 @@ export default function EffectsPanel({
                 event.currentTarget.value = '';
               }}
             />
-            <FireHandsPanel
-              settings={fireHands}
-              hasVideo={hasVideo}
-              poseAiStatus={poseAiStatus}
-              onChange={onFireHandsChange}
-            />
-            <HorrorEyePanel
-              settings={horrorEyeColor}
-              hasVideo={hasVideo}
-              faceTrackingStatus={faceTrackingStatus}
-              onChange={onHorrorEyeColorChange}
-              onFocusEyes={onFocusEyes}
-            />
-            <LevitationPanel
-              settings={levitation}
-              hasVideo={hasVideo}
-              subjectAiStatus={subjectAiStatus}
-              onChange={onLevitationChange}
-            />
+            <div className="mb-3 rounded-lg border border-night-600/80 bg-night-950/90 p-2">
+              <div className="mb-1.5 flex items-center justify-between px-0.5">
+                <span className="text-[9px] font-bold uppercase tracking-widest text-gray-400">
+                  Herramientas de Estudio
+                </span>
+                <span className="text-[9px] text-gray-500">
+                  {[fireHands.enabled, bulletBlood.enabled, horrorEyeColor.enabled, levitation.enabled].filter(Boolean).length} activos
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {([
+                  { id: 'fire' as const, label: 'Fuego', Icon: Flame, on: fireHands.enabled, dot: 'bg-orange-400', activeCls: 'border-orange-400/70 bg-orange-500/20 text-orange-100' },
+                  { id: 'blood' as const, label: 'Sangre', Icon: Droplets, on: bulletBlood.enabled, dot: 'bg-rose-400', activeCls: 'border-rose-400/70 bg-rose-500/20 text-rose-100' },
+                  { id: 'eyes' as const, label: 'Ojos', Icon: Eye, on: horrorEyeColor.enabled, dot: 'bg-cyan-400', activeCls: 'border-cyan-400/70 bg-cyan-500/20 text-cyan-100' },
+                  { id: 'float' as const, label: 'Flotar', Icon: Sparkle, on: levitation.enabled, dot: 'bg-violet-400', activeCls: 'border-violet-400/70 bg-violet-500/20 text-violet-100' },
+                ]).map((tool) => {
+                  const selected = activeStudioTool === tool.id;
+                  const ToolIcon = tool.Icon;
+                  return (
+                    <button
+                      key={tool.id}
+                      type="button"
+                      onClick={() => setActiveStudioTool((prev) => (prev === tool.id ? null : tool.id))}
+                      aria-pressed={selected}
+                      className={`relative flex flex-col items-center gap-0.5 rounded-md border px-1 py-1.5 text-[10px] font-semibold transition ${
+                        selected
+                          ? tool.activeCls
+                          : 'border-night-700 bg-night-900/75 text-gray-300 hover:border-night-500 hover:text-white'
+                      }`}
+                    >
+                      <span className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${tool.on ? `${tool.dot} shadow-sm` : 'bg-night-700'}`} />
+                      <ToolIcon className="h-3.5 w-3.5" />
+                      <span className="truncate">{tool.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            {activeStudioTool === 'fire' && (
+              <FireHandsPanel
+                settings={fireHands}
+                hasVideo={hasVideo}
+                poseAiStatus={poseAiStatus}
+                pinPlacementArmed={firePinArmed}
+                onChange={onFireHandsChange}
+                onTogglePinPlacement={onToggleFirePinArmed}
+                onClearPins={onClearFirePins}
+              />
+            )}
+            {activeStudioTool === 'blood' && (
+              <BulletBloodPanel
+                settings={bulletBlood}
+                hasVideo={hasVideo}
+                placementArmed={bulletBloodArmed}
+                onChange={onBulletBloodChange}
+                onTogglePlacement={onToggleBulletBloodArmed}
+                onAddPresetZone={onAddBulletBloodZone}
+                onClearWounds={onClearBulletBlood}
+              />
+            )}
+            {activeStudioTool === 'eyes' && (
+              <HorrorEyePanel
+                settings={horrorEyeColor}
+                hasVideo={hasVideo}
+                faceTrackingStatus={faceTrackingStatus}
+                onChange={onHorrorEyeColorChange}
+                onFocusEyes={onFocusEyes}
+              />
+            )}
+            {activeStudioTool === 'float' && (
+              <LevitationPanel
+                settings={levitation}
+                hasVideo={hasVideo}
+                subjectAiStatus={subjectAiStatus}
+                onChange={onLevitationChange}
+              />
+            )}
             <div className="mb-4 rounded-lg border border-fuchsia-300/25 bg-fuchsia-950/20 p-3">
               <button
                 type="button"

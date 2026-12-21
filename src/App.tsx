@@ -23,12 +23,21 @@ import {
 } from './fx/levitation';
 import {
   createFireHandsState,
+  createFirePinAtPoint,
   DEFAULT_FIRE_HANDS,
   drawFireHandsOverlay,
   normalizeFireHands,
   type FireHandsSettings,
   type FireHandsState,
 } from './fx/fireHands';
+import {
+  createBulletWoundAtPoint,
+  createPresetBulletWound,
+  DEFAULT_BULLET_BLOOD,
+  drawBulletBloodOverlay,
+  normalizeBulletBlood,
+  type BulletBloodSettings,
+} from './fx/bulletBlood';
 import { createFxLayers, resizeFxLayers, applyFilter, drawOverlay, computeCameraTransform } from './fx/engine';
 import type { FilterId, OverlayId } from './fx/definitions';
 import {
@@ -542,6 +551,7 @@ interface AutoFxProject {
     horrorEyeColor?: HorrorEyeColorSettings;
     levitation?: LevitationSettings;
     fireHands?: FireHandsSettings;
+    bulletBlood?: BulletBloodSettings;
     backgroundChanger?: BackgroundChangerSettings;
     qualityEnhancer?: QualityEnhancerSettings;
     cinemaPacks?: CinemaPacksState;
@@ -1299,6 +1309,30 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [fireHands]);
+  const [firePinArmed, setFirePinArmed] = useState(false);
+  const firePinArmedRef = useRef(false);
+  firePinArmedRef.current = firePinArmed;
+
+  const [bulletBlood, setBulletBlood] = useState<BulletBloodSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem('autofx-bullet-blood');
+      return raw ? normalizeBulletBlood(JSON.parse(raw) as Partial<BulletBloodSettings>) : DEFAULT_BULLET_BLOOD;
+    } catch {
+      return DEFAULT_BULLET_BLOOD;
+    }
+  });
+  const bulletBloodRef = useRef<BulletBloodSettings>(bulletBlood);
+  bulletBloodRef.current = bulletBlood;
+  const [bulletBloodArmed, setBulletBloodArmed] = useState(false);
+  const bulletBloodArmedRef = useRef(false);
+  bulletBloodArmedRef.current = bulletBloodArmed;
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('autofx-bullet-blood', JSON.stringify(bulletBlood));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [bulletBlood]);
   const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
   const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
   const [cinemaPacks, setCinemaPacks] = useState<CinemaPacksState>(() => normalizeCinemaPacks(DEFAULT_CINEMA_PACKS));
@@ -1763,7 +1797,8 @@ export default function App() {
   useEffect(() => {
     const hasFaceEffects = activeVfx === 'zombieEyes' || activeVfx === 'eyeVfx'
       || horrorEyeColor.enabled
-      || (fireHands.enabled && fireHands.faceLight)
+      || bulletBlood.enabled
+      || (fireHands.enabled && (fireHands.faceLight || fireHands.coverage === 'head' || fireHands.pins.length > 0))
       || (muzzleRelightingEnabled && (activeVfx === 'muzzle' || vfxMarks.some((mark) => mark.vfx === 'muzzle')))
       || vfxMarks.some((mark) => mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx');
     if (hasFaceEffects) {
@@ -1774,7 +1809,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, ensureFaceLandmarker, fireHands.enabled, fireHands.faceLight, horrorEyeColor.enabled, muzzleRelightingEnabled, vfxMarks]);
+  }, [activeVfx, bulletBlood.enabled, ensureFaceLandmarker, fireHands.coverage, fireHands.enabled, fireHands.faceLight, fireHands.pins.length, horrorEyeColor.enabled, muzzleRelightingEnabled, vfxMarks]);
 
   const handleFocusEyes = useCallback(() => {
     const applyFocus = (faces: FaceLandmarkPoint[][]) => {
@@ -1830,6 +1865,7 @@ export default function App() {
   useEffect(() => {
     const needsPose = hasVideo
       || fireHands.enabled
+      || bulletBlood.enabled
       || showBodySkeletonOverlay
       || isBodyTrackableVfx(activeVfx)
       || vfxMarks.some((mark) => !!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx));
@@ -1841,7 +1877,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, ensurePoseLandmarker, fireHands.enabled, hasVideo, showBodySkeletonOverlay, vfxMarks]);
+  }, [activeVfx, bulletBlood.enabled, ensurePoseLandmarker, fireHands.enabled, hasVideo, showBodySkeletonOverlay, vfxMarks]);
 
   useEffect(() => {
     ensureRealVfxAssetsLoaded();
@@ -1944,6 +1980,7 @@ export default function App() {
       const frameTime = video.currentTime;
       const livePreviewFx = levitationRef.current.enabled
         || fireHandsRef.current.enabled
+        || (bulletBloodRef.current.enabled && bulletBloodRef.current.wounds.length > 0)
         || (horrorEyeColorRef.current.enabled && horrorEyeColorRef.current.lensPattern !== 'none' && Math.abs(horrorEyeColorRef.current.lensRotationSpeed) > 0.02);
       const renderContinuously = !video.paused || playbackActiveRef.current || isExportingRef.current || livePreviewFx;
       if (!renderDirtyRef.current && !renderContinuously && Math.abs(frameTime - lastRenderedVideoTime) < 0.001) return;
@@ -2047,13 +2084,16 @@ export default function App() {
       const editTime = getEditElapsed(time, activeSegments);
       const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes' || activeVfxRef.current === 'eyeVfx'
         || horrorEyeColorRef.current.enabled
-        || (fireHandsRef.current.enabled && fireHandsRef.current.faceLight)
+        || bulletBloodRef.current.enabled
+        || (fireHandsRef.current.enabled && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0))
         || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle')
         || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
       if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
         lastFaceVideoFrameTimeRef.current = time;
         faceVideoFrameCountRef.current += 1;
-        const everyFrameForEyes = horrorEyeColorRef.current.enabled || (fireHandsRef.current.enabled && fireHandsRef.current.faceLight);
+        const everyFrameForEyes = horrorEyeColorRef.current.enabled
+          || bulletBloodRef.current.enabled
+          || (fireHandsRef.current.enabled && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0));
         const shouldInferFace = everyFrameForEyes || (faceVideoFrameCountRef.current - 1) % 3 === 0;
         if (shouldInferFace) {
           faceInterpolationFromRef.current = copyFaceLandmarks(
@@ -2106,6 +2146,7 @@ export default function App() {
         }
       }
       const poseDetectionNeeded = fireHandsRef.current.enabled
+        || bulletBloodRef.current.enabled
         || isBodyTrackableVfx(activeVfxRef.current)
         || showBodySkeletonOverlayRef.current
         || marksRef.current.some((mark) => (!!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx)) && time >= mark.time);
@@ -2967,8 +3008,8 @@ export default function App() {
         liftTransform = drawSuperpowerLevitation(ctx, w, h, subjectMaskCanvasRef.current, levitationRef.current, liveFxTime, levitationBuffersRef.current);
       }
 
-      // Draw blazing fire hands & arms AFTER levitation using exact lift transform, live silhouette mask snapping, and real directional face firelight reflection
-      if (fireHandsRef.current.enabled && poseLandmarksRef.current.length > 0) {
+      // Draw blazing fire hands, arms, head crown & pinned face/body fire AFTER levitation using exact lift transform
+      if (fireHandsRef.current.enabled) {
         fireHandsStateRef.current ??= createFireHandsState();
         drawFireHandsOverlay(
           ctx,
@@ -2981,6 +3022,20 @@ export default function App() {
           liftTransform,
           subjectMaskCanvasRef.current,
           faceLandmarksRef.current,
+        );
+      }
+
+      // Draw live bullet impact sprays & gravity-pulled bleeding wounds locked to face/body & levitation
+      if (bulletBloodRef.current.enabled && bulletBloodRef.current.wounds.length > 0) {
+        drawBulletBloodOverlay(
+          ctx,
+          bulletBloodRef.current,
+          faceLandmarksRef.current,
+          poseLandmarksRef.current,
+          w,
+          h,
+          liveFxTime,
+          liftTransform,
         );
       }
 
@@ -6802,6 +6857,7 @@ export default function App() {
       setHorrorEyeColor(normalizeHorrorEyeColor(state.horrorEyeColor));
       setLevitation(normalizeLevitation(state.levitation));
       setFireHands(normalizeFireHands(state.fireHands));
+      setBulletBlood(normalizeBulletBlood(state.bulletBlood));
       setBackgroundChanger(state.backgroundChanger ? { ...DEFAULT_BACKGROUND_CHANGER, ...state.backgroundChanger } : DEFAULT_BACKGROUND_CHANGER);
       setQualityEnhancer(state.qualityEnhancer ? { ...DEFAULT_QUALITY_ENHANCER, ...state.qualityEnhancer } : DEFAULT_QUALITY_ENHANCER);
       setCinemaPacks(normalizeCinemaPacks(state.cinemaPacks));
@@ -6919,6 +6975,7 @@ export default function App() {
         horrorEyeColor,
         levitation,
         fireHands,
+        bulletBlood,
         backgroundChanger,
         qualityEnhancer,
         cinemaPacks,
@@ -6961,7 +7018,7 @@ export default function App() {
     activeBurstMode, activeEyeVfxMode, activeFilter, activeFiringAngle, activeHollywoodPreset, activeOverlay,
     activeVfx, activeWeapon, audioTrack, backgroundChanger, chromaBackgroundName, chromaEdgeSmoothness,
     chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaPreset, chromaSimilarity, cinemaPacks, currentTime,
-    exportFileName, exportFrameRate, exportQuality, exportResolution, fireHands, horrorEyeColor, levitation, motionTrackEnabled, muzzleRelightingEnabled,
+    exportFileName, exportFrameRate, exportQuality, exportResolution, bulletBlood, fireHands, horrorEyeColor, levitation, motionTrackEnabled, muzzleRelightingEnabled,
     pendingTelekinesis, projectAspectRatio, qualityEnhancer, segments, selectedAudioClipId,
     selectedMuzzlePresetId, selectedSegmentId, selectedVfxMarkId, shakeIntensity, studioAudioSettings, vfxMarks,
   ]);
@@ -7876,6 +7933,7 @@ export default function App() {
           }}
           fireHands={fireHands}
           poseAiStatus={poseAiStatus}
+          firePinArmed={firePinArmed}
           onFireHandsChange={(patch) => {
             setFireHands((prev) => {
               const next = normalizeFireHands({ ...prev, ...patch });
@@ -7888,6 +7946,49 @@ export default function App() {
               }
               return next;
             });
+            renderDirtyRef.current = true;
+          }}
+          onToggleFirePinArmed={() => {
+            setFirePinArmed((prev) => {
+              const next = !prev;
+              if (next) setBulletBloodArmed(false);
+              return next;
+            });
+          }}
+          onClearFirePins={() => {
+            setFireHands((prev) => ({ ...prev, pins: [] }));
+            setFirePinArmed(false);
+            renderDirtyRef.current = true;
+          }}
+          bulletBlood={bulletBlood}
+          bulletBloodArmed={bulletBloodArmed}
+          onBulletBloodChange={(patch) => {
+            setBulletBlood((prev) => normalizeBulletBlood({ ...prev, ...patch }));
+            lastFaceVideoFrameTimeRef.current = null;
+            lastPoseInferenceTimeRef.current = Number.NaN;
+            renderDirtyRef.current = true;
+          }}
+          onToggleBulletBloodArmed={() => {
+            setBulletBloodArmed((prev) => {
+              const next = !prev;
+              if (next) setFirePinArmed(false);
+              return next;
+            });
+          }}
+          onAddBulletBloodZone={(zone) => {
+            const video = videoRef.current;
+            const liveFxTime = video && !video.paused ? video.currentTime : performance.now() / 1000;
+            setBulletBlood((prev) => {
+              const wound = createPresetBulletWound(zone, liveFxTime, prev.defaultStyle, 1.0);
+              return { ...prev, enabled: true, wounds: [...prev.wounds, wound] };
+            });
+            lastFaceVideoFrameTimeRef.current = null;
+            lastPoseInferenceTimeRef.current = Number.NaN;
+            renderDirtyRef.current = true;
+          }}
+          onClearBulletBlood={() => {
+            setBulletBlood((prev) => ({ ...prev, wounds: [] }));
+            setBulletBloodArmed(false);
             renderDirtyRef.current = true;
           }}
           backgroundChanger={backgroundChanger}
@@ -8245,6 +8346,50 @@ export default function App() {
                     handleCanvasColorSample(e.clientX, e.clientY);
                     return;
                   }
+                  if (bulletBloodArmedRef.current) {
+                    const pt = canvasPoint(e.clientX, e.clientY);
+                    const c = canvasRef.current;
+                    if (pt && c && c.width > 0 && c.height > 0) {
+                      const video = videoRef.current;
+                      const liveFxTime = video && !video.paused ? video.currentTime : performance.now() / 1000;
+                      const nx = pt.x / c.width;
+                      const ny = pt.y / c.height;
+                      setBulletBlood((prev) => ({
+                        ...prev,
+                        enabled: true,
+                        wounds: [
+                          ...prev.wounds,
+                          createBulletWoundAtPoint(nx, ny, liveFxTime, prev.defaultStyle, 1.0, faceLandmarksRef.current, poseLandmarksRef.current),
+                        ],
+                      }));
+                      setBulletBloodArmed(false);
+                      lastFaceVideoFrameTimeRef.current = null;
+                      lastPoseInferenceTimeRef.current = Number.NaN;
+                      renderDirtyRef.current = true;
+                    }
+                    return;
+                  }
+                  if (firePinArmedRef.current) {
+                    const pt = canvasPoint(e.clientX, e.clientY);
+                    const c = canvasRef.current;
+                    if (pt && c && c.width > 0 && c.height > 0) {
+                      const nx = pt.x / c.width;
+                      const ny = pt.y / c.height;
+                      setFireHands((prev) => ({
+                        ...prev,
+                        enabled: true,
+                        pins: [
+                          ...prev.pins,
+                          createFirePinAtPoint(nx, ny, 1.0, faceLandmarksRef.current, poseLandmarksRef.current),
+                        ],
+                      }));
+                      setFirePinArmed(false);
+                      lastFaceVideoFrameTimeRef.current = null;
+                      lastPoseInferenceTimeRef.current = Number.NaN;
+                      renderDirtyRef.current = true;
+                    }
+                    return;
+                  }
                   if (isAutoEditing || isExporting) return;
                   if (activeVfx && activeVfx !== 'objectRemoval' && activeVfx !== 'title') addVfxMark(e.clientX, e.clientY);
                 }}
@@ -8255,7 +8400,7 @@ export default function App() {
                 }}
                 className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
                   hasVideo ? 'block' : 'hidden'
-                } touch-none ${viewerPanMode && viewerZoom > 1.01 ? 'cursor-grab active:cursor-grabbing' : mochaDrawMode || objectRemovalDraft || titlePlacementArmed ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
+                } touch-none ${viewerPanMode && viewerZoom > 1.01 ? 'cursor-grab active:cursor-grabbing' : mochaDrawMode || objectRemovalDraft || titlePlacementArmed || bulletBloodArmed || firePinArmed ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
               />
               {isPreviewDragOver && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-black/45 text-sm font-semibold text-cyan-100">Suelta para cargar en la vista previa</div>}
               {!isFullscreen && (

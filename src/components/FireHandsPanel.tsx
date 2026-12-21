@@ -1,4 +1,4 @@
-import { Flame } from 'lucide-react';
+import { Crosshair, Flame, Trash2 } from 'lucide-react';
 import {
   FIRE_HANDS_COVERAGES,
   FIRE_HANDS_PRESETS,
@@ -11,14 +11,20 @@ interface FireHandsPanelProps {
   settings: FireHandsSettings;
   hasVideo: boolean;
   poseAiStatus: 'idle' | 'loading' | 'ready' | 'error';
+  pinPlacementArmed: boolean;
   onChange: (patch: Partial<FireHandsSettings>) => void;
+  onTogglePinPlacement: () => void;
+  onClearPins: () => void;
 }
 
 export default function FireHandsPanel({
   settings,
   hasVideo,
   poseAiStatus,
+  pinPlacementArmed,
   onChange,
+  onTogglePinPlacement,
+  onClearPins,
 }: FireHandsPanelProps) {
   return (
     <div className="mb-4 rounded-lg border border-orange-500/45 bg-gradient-to-br from-orange-950/40 via-red-950/25 to-night-950 p-3">
@@ -100,9 +106,36 @@ export default function FireHandsPanel({
         </div>
       </div>
 
+      <div className="mb-2.5 flex gap-1.5">
+        <button
+          type="button"
+          disabled={!hasVideo}
+          onClick={onTogglePinPlacement}
+          className={`flex flex-1 items-center justify-center gap-1.5 rounded-md border px-2 py-1.5 text-[10px] font-bold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+            pinPlacementArmed
+              ? 'border-amber-200 bg-orange-500/40 text-white ring-1 ring-amber-300/60'
+              : 'border-orange-400/45 bg-orange-950/60 text-orange-100 hover:border-orange-300 hover:bg-orange-900/55'
+          }`}
+        >
+          <Crosshair className="h-3.5 w-3.5" />
+          {pinPlacementArmed ? 'Toca rostro o cuerpo…' : '+ Fijar fuego en rostro/cuerpo'}
+        </button>
+        {settings.pins.length > 0 && (
+          <button
+            type="button"
+            onClick={onClearPins}
+            title="Quitar puntos fijados"
+            className="flex items-center justify-center gap-1 rounded-md border border-night-600 bg-night-900 px-2 py-1.5 text-[10px] font-semibold text-gray-300 hover:border-orange-400/60 hover:text-orange-200"
+          >
+            <Trash2 className="h-3 w-3" />
+            {settings.pins.length}
+          </button>
+        )}
+      </div>
+
       <div className="mb-2.5">
         <p className="mb-1 text-[9px] font-semibold uppercase tracking-wider text-gray-400">Dónde se enciende</p>
-        <div className="grid grid-cols-3 gap-1">
+        <div className="grid grid-cols-2 gap-1">
           {FIRE_HANDS_COVERAGES.map((cov: { id: FireHandsCoverage; label: string }) => (
             <button
               key={cov.id}
