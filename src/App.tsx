@@ -97,6 +97,13 @@ import {
   type MochaQuad,
   type MochaTrackRecord,
 } from './fx/mochaOpenCvTracker';
+import {
+  createAfterEffectsTrackScript,
+  createMochaExchangeDocument,
+  mapMochaTrackToCanvas,
+  mapTransformKeyframesToCanvas,
+  parseMochaTrackingData,
+} from './fx/mochaExchange';
 import type { ActionPack50Preset } from './fx/actionPack50';
 import { bakeOcclusionMasks, generateSmartMotionTrack } from './fx/tracker';
 import {
@@ -4419,6 +4426,104 @@ export default function App() {
     renderDirtyRef.current = true;
   }, []);
 
+  const importMochaTrackingData = (contents: string) => {
+    const selectedId = selectedVfxMarkIdRef.current;
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
+    if (!mark || !video || !canvas) {
+      setMochaStatusMessage('Selecciona un efecto y carga un video antes de importar el tracking.');
+      return;
+    }
+
+    try {
+      const parsed = parseMochaTrackingData(contents, {
+        width: video.videoWidth || canvas.width,
+        height: video.videoHeight || canvas.height,
+        frameRate: 30,
+      });
+      const source = { width: parsed.source.width, height: parsed.source.height };
+      const target = { width: canvas.width, height: canvas.height };
+      const planarTrack = parsed.mochaTrack ? mapMochaTrackToCanvas(parsed.mochaTrack, source, target) : undefined;
+      const transformKeyframes = mapTransformKeyframesToCanvas(parsed.transformKeyframes, source, target);
+      if (!planarTrack && transformKeyframes.length === 0) {
+        throw new Error('El archivo no contiene keyframes compatibles para este efecto.');
+      }
+
+      const updateMark = (candidate: VfxMark): VfxMark => {
+        if (candidate.id !== selectedId) return candidate;
+        if (planarTrack) {
+          const firstFrame = planarTrack.keyframes[0];
+          const center = quadBounds(firstFrame?.quad ?? planarTrack.initialQuad);
+          return {
+            ...candidate,
+            x: center.cx,
+            y: center.cy,
+            mochaTrack: planarTrack,
+            keyframes: undefined,
+            keyframeMode: false,
+            motionTrack: false,
+            bodyAnchor: undefined,
+            surfaceTrack: undefined,
+            faceAnchor: undefined,
+          };
+        }
+        const withoutOtherTrackers = {
+          ...candidate,
+          mochaTrack: undefined,
+          motionTrack: false,
+          bodyAnchor: undefined,
+          surfaceTrack: undefined,
+          faceAnchor: undefined,
+        };
+        return {
+          ...replaceVfxMarkKeyframes(withoutOtherTrackers, transformKeyframes),
+          keyframeMode: true,
+        };
+      };
+
+      marksRef.current = marksRef.current.map(updateMark);
+      setVfxMarks((previous) => previous.map(updateMark));
+      const count = planarTrack?.keyframes.length ?? transformKeyframes.length;
+      setMochaStatusMessage(planarTrack
+        ? `Importado Corner Pin: ${count} keyframes de Mocha Pro/After Effects. El warp se aplica en preview y exportación.`
+        : `Importados ${count} keyframes de After Effects (posición, escala y rotación).`);
+      setProjectError(null);
+      renderDirtyRef.current = true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'No se pudo leer el archivo de tracking.';
+      setMochaStatusMessage(`Importación fallida: ${message}`);
+      renderDirtyRef.current = true;
+    }
+  };
+
+  const downloadMochaExchange = (extension: 'json' | 'jsx') => {
+    const selectedId = selectedVfxMarkIdRef.current;
+    const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
+    const canvas = canvasRef.current;
+    if (!mark || !canvas) {
+      setMochaStatusMessage('Selecciona un efecto antes de exportar el tracking.');
+      return;
+    }
+    const source = { width: canvas.width, height: canvas.height, frameRate: 30 };
+    const exchange = createMochaExchangeDocument(mark, source);
+    const content = extension === 'json'
+      ? JSON.stringify(exchange, null, 2)
+      : createAfterEffectsTrackScript(exchange);
+    const mime = extension === 'json' ? 'application/json' : 'text/javascript';
+    const url = URL.createObjectURL(new Blob([content], { type: `${mime};charset=utf-8` }));
+    const download = document.createElement('a');
+    download.href = url;
+    download.download = `autofx-track-${mark.id}.${extension}`;
+    document.body.appendChild(download);
+    download.click();
+    download.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setMochaStatusMessage(extension === 'jsx'
+      ? 'JSX listo: ejecútalo en After Effects con File > Scripts > Run Script File. También puedes reimportarlo en AutoFX.'
+      : 'Track JSON exportado para guardarlo, compartirlo o reimportarlo en AutoFX.');
+  };
+
   const lockSelectedMarkToBody = useCallback(async () => {
     const selectedId = selectedVfxMarkIdRef.current;
     const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
@@ -6750,11 +6855,15 @@ export default function App() {
           mochaTrackedPoints={vfxMarks.find((m) => m.id === selectedVfxMarkId)?.mochaTrack?.trackedPoints ?? 0}
           mochaKeyframeCount={vfxMarks.find((m) => m.id === selectedVfxMarkId)?.mochaTrack?.keyframes.length ?? 0}
           mochaStatusMessage={mochaStatusMessage}
+          mochaHasSelectedMark={vfxMarks.some((mark) => mark.id === selectedVfxMarkId)}
           onMochaStartDraw={startMochaDrawQuad}
           onMochaCancelDraw={cancelMochaDrawQuad}
           onMochaTrack={() => void startMochaTrack()}
           onMochaStop={stopMochaTrack}
           onMochaClearTrack={clearMochaTrack}
+          onMochaImportTrackingData={importMochaTrackingData}
+          onMochaExportJson={() => downloadMochaExchange('json')}
+          onMochaExportAfterEffects={() => downloadMochaExchange('jsx')}
           bodyLockZoneLabel={(() => {
             const selected = vfxMarks.find((m) => m.id === selectedVfxMarkId);
             return selected?.bodyAnchor ? BODY_SEGMENT_LABELS_ES[selected.bodyAnchor.segment] : null;

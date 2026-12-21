@@ -1,7 +1,7 @@
 {
   "name": "autofx-desktop",
   "private": true,
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "AutoFX desktop video effects editor",
   "author": "AutoFX",
   "type": "module",
@@ -14,7 +14,7 @@
     "desktop": "electron .",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test:leo-engine": "node --test tests/leo-engine.test.mjs",
+    "test:leo-engine": "node --experimental-strip-types --test tests/leo-engine.test.mjs tests/mocha-exchange.test.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.app.json"
   },
   "build": {

@@ -42,7 +42,7 @@ export default function Header({
             <h1 className="font-display text-xl font-bold tracking-tight text-white">
               Auto<span className="bg-gradient-to-r from-neon-violet to-neon-blue bg-clip-text text-transparent">FX</span>
             </h1>
-            <span className="font-mono text-[10px] font-medium text-gray-500">v1.8.0</span>
+            <span className="font-mono text-[10px] font-medium text-gray-500">v1.9.0</span>
           </div>
           <p className="text-[11px] text-gray-400">Editor de video automático</p>
         </div>

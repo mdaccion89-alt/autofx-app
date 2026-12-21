@@ -111,11 +111,15 @@ interface EffectsPanelProps {
   mochaTrackedPoints: number;
   mochaKeyframeCount: number;
   mochaStatusMessage: string;
+  mochaHasSelectedMark: boolean;
   onMochaStartDraw: () => void;
   onMochaCancelDraw: () => void;
   onMochaTrack: () => void;
   onMochaStop: () => void;
   onMochaClearTrack: () => void;
+  onMochaImportTrackingData: (contents: string) => void;
+  onMochaExportJson: () => void;
+  onMochaExportAfterEffects: () => void;
   bodyLockZoneLabel: string | null;
   bodyLockStatus: string;
   bodyLockBusy: boolean;
@@ -246,11 +250,15 @@ export default function EffectsPanel({
   mochaTrackedPoints,
   mochaKeyframeCount,
   mochaStatusMessage,
+  mochaHasSelectedMark,
   onMochaStartDraw,
   onMochaCancelDraw,
   onMochaTrack,
   onMochaStop,
   onMochaClearTrack,
+  onMochaImportTrackingData,
+  onMochaExportJson,
+  onMochaExportAfterEffects,
   bodyLockZoneLabel,
   bodyLockStatus,
   bodyLockBusy,
@@ -261,6 +269,9 @@ export default function EffectsPanel({
 }: EffectsPanelProps) {
   const tab = activeTab;
   const pngOverlayInputRef = useRef<HTMLInputElement | null>(null);
+  const mochaImportInputRef = useRef<HTMLInputElement | null>(null);
+  const [mochaImportText, setMochaImportText] = useState('');
+  const [mochaImportError, setMochaImportError] = useState<string | null>(null);
   const [presetQuery, setPresetQuery] = useState('');
   const [presetCategory, setPresetCategory] = useState<'all' | VfxPresetCategory>('all');
   const [presetLimit, setPresetLimit] = useState(36);
@@ -313,7 +324,7 @@ export default function EffectsPanel({
       >
         <CircleCheck className="h-3.5 w-3.5 flex-shrink-0" />
         <span className="min-w-0 flex-1 truncate">
-          LEO AUTO VFX ENGINE v1.8.0 • Offline GPU/CPU
+          LEO AUTO VFX ENGINE v1.9.0 • Offline GPU/CPU
         </span>
       </div>
       {faceTrackingStatus !== 'idle' && (
@@ -499,11 +510,92 @@ export default function EffectsPanel({
                     </button>
                   )}
                 </div>
-                <p className={`mt-1.5 text-[10px] leading-snug ${mochaIsLost ? 'font-medium text-amber-200' : 'text-gray-400'}`}>
+                <p
+                  role={mochaStatusMessage.startsWith('Importación fallida:') ? 'alert' : 'status'}
+                  className={`mt-1.5 text-[10px] leading-snug ${
+                    mochaStatusMessage.startsWith('Importación fallida:')
+                      ? 'font-medium text-rose-200'
+                      : mochaIsLost
+                        ? 'font-medium text-amber-200'
+                        : 'text-gray-400'
+                  }`}
+                >
                   {mochaStatusMessage || (mochaHasQuad
                     ? `Superficie fijada (${mochaTrackedPoints} puntos LK · ${mochaKeyframeCount} frames con warpPerspective).`
                     : 'Dibuja 4 esquinas sobre la superficie (ej. pecho) y pulsa Track para deformar con homografía RANSAC.')}
                 </p>
+                <div className="mt-3 space-y-2 border-t border-violet-400/20 pt-3">
+                  <input
+                    ref={mochaImportInputRef}
+                    type="file"
+                    accept=".json,.txt,.tsv,.csv,.jsx,application/json,text/plain,text/javascript"
+                    className="hidden"
+                    onChange={async (event) => {
+                      const file = event.currentTarget.files?.[0];
+                      event.currentTarget.value = '';
+                      if (!file) return;
+                      try {
+                        const contents = await file.text();
+                        setMochaImportText(contents);
+                        setMochaImportError(null);
+                        onMochaImportTrackingData(contents);
+                      } catch (error) {
+                        setMochaImportError(error instanceof Error ? error.message : 'No se pudo leer el archivo.');
+                      }
+                    }}
+                  />
+                  <div>
+                    <h4 className="text-[10px] font-semibold uppercase tracking-wider text-violet-100">Intercambio Mocha Pro · After Effects</h4>
+                    <p className="mt-1 text-[10px] leading-relaxed text-gray-400">En Mocha Pro, exporta “After Effects Corner Pin” y pega el keyframe data aquí. También admite texto Position/Scale/Rotation de After Effects y JSON de AutoFX.</p>
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={mochaImportText}
+                    onChange={(event) => {
+                      setMochaImportText(event.target.value);
+                      setMochaImportError(null);
+                    }}
+                    placeholder={'Pega aquí “Adobe After Effects Keyframe Data”…'}
+                    aria-label="Datos de tracking Mocha Pro o After Effects"
+                    className="w-full resize-y rounded-md border border-night-600 bg-night-950/80 px-2.5 py-2 font-mono text-[10px] leading-relaxed text-gray-200 outline-none placeholder:text-gray-600 focus:border-violet-300/60"
+                  />
+                  {mochaImportError && <p className="text-[10px] text-rose-200" role="alert">{mochaImportError}</p>}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onMochaImportTrackingData(mochaImportText)}
+                      disabled={!hasVideo || !mochaHasSelectedMark || !mochaImportText.trim() || mochaIsTracking}
+                      className="rounded-md border border-violet-300/45 bg-violet-500/15 px-2 py-1.5 text-[10px] font-semibold text-violet-100 transition enabled:hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Importar datos
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => mochaImportInputRef.current?.click()}
+                      disabled={!hasVideo || !mochaHasSelectedMark || mochaIsTracking}
+                      className="rounded-md border border-night-600 bg-night-900/80 px-2 py-1.5 text-[10px] font-semibold text-gray-200 transition enabled:hover:border-violet-300/45 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Abrir archivo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onMochaExportJson}
+                      disabled={!mochaHasSelectedMark || mochaIsTracking}
+                      className="rounded-md border border-cyan-300/35 bg-cyan-500/10 px-2 py-1.5 text-[10px] font-semibold text-cyan-100 transition enabled:hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Exportar JSON AutoFX
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onMochaExportAfterEffects}
+                      disabled={!mochaHasSelectedMark || mochaIsTracking}
+                      className="rounded-md border border-amber-300/35 bg-amber-500/10 px-2 py-1.5 text-[10px] font-semibold text-amber-100 transition enabled:hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Exportar JSX para AE
+                    </button>
+                  </div>
+                  <p className="text-[10px] leading-relaxed text-gray-500">El JSX se ejecuta en After Effects con File → Scripts → Run Script File y aplica Corner Pin al layer seleccionado (o crea uno). Los proyectos nativos .mocha no se modifican.</p>
+                </div>
               </div>
               <p className="text-[10px] leading-relaxed text-gray-400">Al colocar un efecto se ancla automáticamente a los píxeles del objetivo. Pulsa “Fijar al objetivo” para hornear malla 4×4 y oclusión en todo el clip ({selectedMarkKeyframeCount} keyframe{selectedMarkKeyframeCount === 1 ? '' : 's'}).</p>
               {autoVfxStage !== 'idle' && (

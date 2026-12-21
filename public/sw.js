@@ -1,4 +1,4 @@
-const CACHE_NAME = 'autofx-shell-v6';
+const CACHE_NAME = 'autofx-shell-v7';
 const STATIC_PATHS = [
   'manifest.json',
   'icons/autofx-192.svg',
