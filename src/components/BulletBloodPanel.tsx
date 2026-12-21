@@ -135,6 +135,21 @@ export default function BulletBloodPanel({
       <div className="space-y-1.5">
         <label className="block">
           <span className="flex justify-between text-[9px] text-gray-300">
+            <span>Duración de nuevas marcas</span>
+            <span className="font-mono text-rose-200">{settings.duration.toFixed(1)} s</span>
+          </span>
+          <input
+            type="range"
+            min="0.5"
+            max="20"
+            step="0.5"
+            value={settings.duration}
+            onChange={(e) => onChange({ duration: Number(e.target.value) })}
+            className="w-full accent-rose-500"
+          />
+        </label>
+        <label className="block">
+          <span className="flex justify-between text-[9px] text-gray-300">
             <span>Intensidad</span>
             <span className="font-mono text-rose-200">{Math.round(settings.intensity * 100)}%</span>
           </span>
@@ -194,7 +209,7 @@ export default function BulletBloodPanel({
       </div>
 
       <p className="mt-2 text-[9px] leading-relaxed text-gray-400">
-        Pulsa &ldquo;Marcar impacto&rdquo; y haz clic donde quieras en el video. La herida y la sangre se quedan fijas al movimiento.
+        Pon el cabezal donde debe comenzar, marca el punto exacto y ajusta cuánto dura. El efecto no se reproduce fuera de ese intervalo.
       </p>
     </div>
   );

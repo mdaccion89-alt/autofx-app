@@ -3,6 +3,9 @@ import type { ArmPosePoint, FaceLandmarkPoint } from './vfx';
 export type FireHandsCoverage = 'hands' | 'forearms' | 'fullArms' | 'head' | 'body';
 export type FireHandsTarget = 'both' | 'left' | 'right';
 export type FireHandsStyle = 'classic' | 'hellfire' | 'blueGas' | 'spectralGreen' | 'purpleVoid' | 'golden';
+export type FireHandsPlacementMode = 'body' | 'pins';
+
+export const DEFAULT_FIRE_HANDS_DURATION = 4.5;
 
 export interface FirePin {
   id: number;
@@ -14,10 +17,18 @@ export interface FirePin {
   fallbackX: number;
   fallbackY: number;
   scale: number;
+  /** Video playhead time when this precise flame anchor starts. */
+  triggerTime?: number;
+  /** Seconds this precise flame anchor remains active. */
+  duration?: number;
 }
 
 export interface FireHandsSettings {
   enabled: boolean;
+  /** Body-wide fire uses a bounded playhead range; pins have per-point timing. */
+  startTime: number;
+  duration: number;
+  placementMode: FireHandsPlacementMode;
   style: FireHandsStyle;
   coverage: FireHandsCoverage;
   target: FireHandsTarget;
@@ -37,6 +48,9 @@ export interface FireHandsSettings {
 
 export const DEFAULT_FIRE_HANDS: FireHandsSettings = {
   enabled: false,
+  startTime: 0,
+  duration: DEFAULT_FIRE_HANDS_DURATION,
+  placementMode: 'body',
   style: 'classic',
   coverage: 'forearms',
   target: 'both',
@@ -96,11 +110,20 @@ export function normalizeFireHands(input?: Partial<FireHandsSettings> | null): F
   const target: FireHandsTarget = input?.target === 'both' || input?.target === 'left' || input?.target === 'right'
     ? input.target
     : DEFAULT_FIRE_HANDS.target;
+  const duration = clamp(input?.duration, 0.2, 20, DEFAULT_FIRE_HANDS.duration);
   const pins = Array.isArray(input?.pins)
     ? input.pins.filter((p): p is FirePin => Boolean(p && typeof p.id === 'number' && typeof p.fallbackX === 'number' && typeof p.fallbackY === 'number'))
+      .map((pin) => ({
+        ...pin,
+        triggerTime: clamp(pin.triggerTime, 0, 36000, 0),
+        duration: clamp(pin.duration, 0.2, 20, duration),
+      }))
     : [];
   return {
     enabled: Boolean(input?.enabled),
+    startTime: clamp(input?.startTime, 0, 36000, DEFAULT_FIRE_HANDS.startTime),
+    duration,
+    placementMode: input?.placementMode === 'pins' || (!input?.placementMode && pins.length > 0) ? 'pins' : 'body',
     style,
     coverage,
     target,
@@ -117,6 +140,25 @@ export function normalizeFireHands(input?: Partial<FireHandsSettings> | null): F
     outerColor: isHex(input?.outerColor) ? input.outerColor : DEFAULT_FIRE_HANDS.outerColor,
     pins,
   };
+}
+
+export function isFireHandsBodyActiveAtTime(settings: FireHandsSettings, time: number): boolean {
+  return settings.enabled
+    && settings.placementMode === 'body'
+    && Number.isFinite(time)
+    && time >= settings.startTime
+    && time <= settings.startTime + settings.duration;
+}
+
+export function isFirePinActiveAtTime(pin: FirePin, time: number): boolean {
+  const startTime = Number.isFinite(pin.triggerTime) ? pin.triggerTime! : 0;
+  const duration = Number.isFinite(pin.duration) ? Math.max(0.2, pin.duration!) : DEFAULT_FIRE_HANDS_DURATION;
+  return Number.isFinite(time) && time >= startTime && time <= startTime + duration;
+}
+
+export function isFireHandsActiveAtTime(settings: FireHandsSettings, time: number): boolean {
+  return isFireHandsBodyActiveAtTime(settings, time)
+    || (settings.enabled && settings.pins.some((pin) => isFirePinActiveAtTime(pin, time)));
 }
 
 export function createFirePinAtPoint(
@@ -867,13 +909,17 @@ export function drawFireHandsOverlay(
   subjectMaskCanvas?: HTMLCanvasElement | null,
   faceLandmarks?: FaceLandmarkPoint[][],
 ): boolean {
-  const hasFaceForHead = Boolean(faceLandmarks && faceLandmarks.length > 0 && settings.coverage === 'head');
-  const hasPins = settings.pins.length > 0;
-  if (!settings.enabled || (poseLandmarks.length === 0 && !hasFaceForHead && !hasPins)) {
-    if (!settings.enabled && state.particles.length > 0) {
-      state.particles.length = 0;
-      state.smoothJoints.clear();
-    }
+  const bodyActive = isFireHandsBodyActiveAtTime(settings, time);
+  const activePins = settings.enabled ? settings.pins.filter((pin) => isFirePinActiveAtTime(pin, time)) : [];
+  const hasFaceForHead = Boolean(bodyActive && faceLandmarks && faceLandmarks.length > 0 && settings.coverage === 'head');
+  if (!settings.enabled || (!bodyActive && activePins.length === 0)) {
+    state.particles.length = 0;
+    state.velocities.clear();
+    state.smoothJoints.clear();
+    state.lastTime = Number.NaN;
+    return false;
+  }
+  if (poseLandmarks.length === 0 && !hasFaceForHead && activePins.length === 0) {
     return false;
   }
 
@@ -893,8 +939,8 @@ export function drawFireHandsOverlay(
   const outerRgb = hexToRgb(settings.outerColor);
 
   const maskSnap = buildMaskSnapshot(subjectMaskCanvas, state);
-  const includeArms = settings.coverage !== 'head';
-  const includeFullArms = settings.coverage === 'fullArms' || settings.coverage === 'body';
+  const includeArms = bodyActive && settings.coverage !== 'head';
+  const includeFullArms = bodyActive && (settings.coverage === 'fullArms' || settings.coverage === 'body');
   const includeForearms = settings.coverage === 'forearms' || includeFullArms;
 
   const activeArms: ArmChain[] = [];
@@ -915,7 +961,7 @@ export function drawFireHandsOverlay(
 
   // Head crown/hairline points when coverage is 'head'
   const headAnchors: Array<{ x: number; y: number; radius: number }> = [];
-  if (settings.coverage === 'head' && faceLandmarks && faceLandmarks.length > 0) {
+  if (bodyActive && settings.coverage === 'head' && faceLandmarks && faceLandmarks.length > 0) {
     const face = faceLandmarks[0]!;
     const lTemple = face[234];
     const rTemple = face[454];
@@ -931,7 +977,7 @@ export function drawFireHandsOverlay(
 
   // Torso frame segments when coverage is 'body'
   const torsoSegments: Array<{ a: Point2D; b: Point2D; radius: number }> = [];
-  if (settings.coverage === 'body' && poseLandmarks.length > 0) {
+  if (bodyActive && settings.coverage === 'body' && poseLandmarks.length > 0) {
     const pose = poseLandmarks[0]!;
     const lSh = pose[11];
     const rSh = pose[12];
@@ -953,7 +999,7 @@ export function drawFireHandsOverlay(
   }
 
   // User-pinned fire anchors that stick to face/body/screen
-  const resolvedPins = settings.pins.map((pin) => ({
+  const resolvedPins = activePins.map((pin) => ({
     id: pin.id,
     ...resolveFirePinPosition(pin, faceLandmarks, poseLandmarks, w, h, liftTransform),
   }));
@@ -1173,7 +1219,8 @@ export function drawFireHandsOverlay(
   }
 
   // Pass 0: REAL directional firelight reflection strictly clipped inside the inset face oval!
-  if (settings.faceLight && faceLandmarks && faceLandmarks.length > 0) {
+  const faceLightActive = bodyActive || activePins.some((pin) => pin.anchorType !== 'screen');
+  if (settings.faceLight && faceLightActive && faceLandmarks && faceLandmarks.length > 0) {
     drawFaceFireReflection(ctx, faceLandmarks, activeArms, w, h, settings, time, coreRgb, midRgb, outerRgb, liftTransform, extraLights);
   }
 

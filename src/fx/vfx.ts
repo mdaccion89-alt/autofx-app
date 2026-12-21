@@ -106,11 +106,15 @@ export function getVfxNominalDuration(id: VfxId): number {
   return VFX_EFFECTS.find((effect) => effect.id === id)?.duration ?? 4.5;
 }
 
-export function getVfxDefaultDuration(id: VfxId, remainingDuration = 4.5): number {
+export const DEFAULT_PERSISTENT_VFX_DURATION = 4.5;
+
+export function getVfxDefaultDuration(id: VfxId, remainingDuration = DEFAULT_PERSISTENT_VFX_DURATION): number {
   const duration = getVfxNominalDuration(id);
-  return Number.isFinite(duration)
-    ? Math.max(0.2, duration)
-    : Math.max(0.2, remainingDuration);
+  if (Number.isFinite(duration)) return Math.max(0.2, duration);
+  const remaining = Number.isFinite(remainingDuration) && remainingDuration > 0
+    ? remainingDuration
+    : DEFAULT_PERSISTENT_VFX_DURATION;
+  return Math.max(0.2, Math.min(DEFAULT_PERSISTENT_VFX_DURATION, remaining));
 }
 
 VFX_EFFECTS.push(
@@ -540,7 +544,7 @@ export interface VfxMark {
   y: number;
   /** Segundo del video donde se activa. */
   time: number;
-  /** Visible timeline duration; persistent effects default to the remaining clip duration. */
+  /** Visible timeline duration; persistent effects start with a short editable 4.5-second range. */
   duration?: number;
   /** Uniform manual scale, constrained to 0.2x–4x. */
   scale?: number;
@@ -614,6 +618,22 @@ export interface VfxMark {
   opacity?: number;
   /** Per-mark canvas blend mode for realistic compositing. */
   blendMode?: VfxBlendMode;
+}
+
+export function getVfxMarkDuration(mark: Pick<VfxMark, 'vfx' | 'duration' | 'title'>): number {
+  if (mark.vfx === 'title') {
+    const titleDuration = mark.title?.duration;
+    return typeof titleDuration === 'number' && Number.isFinite(titleDuration)
+      ? Math.max(0.2, titleDuration)
+      : DEFAULT_PERSISTENT_VFX_DURATION;
+  }
+  return typeof mark.duration === 'number' && Number.isFinite(mark.duration)
+    ? Math.max(0.2, mark.duration)
+    : getVfxDefaultDuration(mark.vfx);
+}
+
+export function isVfxMarkActiveAtTime(mark: VfxMark, time: number): boolean {
+  return Number.isFinite(time) && time >= mark.time && time <= mark.time + getVfxMarkDuration(mark);
 }
 
 function keyframeValue(frame: VfxKeyframe, key: 'x' | 'y' | 'scale' | 'rotation', mark: VfxMark): number {
@@ -1789,7 +1809,7 @@ export function getVfxBounds(
     shatteredGlass: [280, 280],
     flyingDebris: [230, 230],
     dustPlume: [300, 380],
-    cinematicRain: [width, height],
+    cinematicRain: [Math.min(width, height) * 0.56, Math.min(width, height) * 0.68],
     embers: [230, 280],
     laserBeam: [Math.max(width, height), 70],
     forcePush: [360, 360],
@@ -5197,19 +5217,27 @@ function drawAtmosphereAction(
       }
       break;
     case 'cinematicRain': {
+      const radiusX = Math.min(width, height) * 0.28;
+      const radiusY = Math.min(width, height) * 0.34;
       ctx.strokeStyle = `rgba(190,220,255,${0.42 * intensity})`;
       ctx.lineWidth = 1 + intensity * 0.7;
-      const wind = (rnd(seed) - 0.5) * 80;
+      const wind = (rnd(seed) - 0.5) * 56;
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(mark.x, mark.y, radiusX, radiusY, 0, 0, Math.PI * 2);
+      ctx.clip();
       for (let i = 0; i < 96; i += 1) {
-        const cycle = ((elapsed * (340 + rnd(seed + i * 7) * 240) + rnd(seed + i * 13) * height) % (height + 100)) - 50;
-        const x = (rnd(seed + i * 19) * width + wind * cycle / Math.max(1, height) + width) % width;
+        const cycle = ((elapsed * (340 + rnd(seed + i * 7) * 240) + rnd(seed + i * 13) * radiusY * 2) % (radiusY * 2)) - radiusY;
+        const x = mark.x + (rnd(seed + i * 19) * 2 - 1) * radiusX + wind * cycle / Math.max(1, radiusY);
+        const y = mark.y + cycle;
         const length = 8 + rnd(seed + i * 23) * 20;
         ctx.globalAlpha = (0.45 + rnd(seed + i * 29) * 0.45) * (0.65 + 0.35 * fade);
         ctx.beginPath();
-        ctx.moveTo(x, cycle);
-        ctx.lineTo(x + wind * 0.04, cycle + length);
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + wind * 0.04, y + length);
         ctx.stroke();
       }
+      ctx.restore();
       break;
     }
     case 'embers':
@@ -7412,7 +7440,7 @@ export function drawVfxMarks(frame: VfxFrame): void {
       continue;
     }
     const nominalDuration = getVfxNominalDuration(m.vfx);
-    const duration = m.duration ?? nominalDuration;
+    const duration = getVfxMarkDuration(m);
     if (rawElapsed > duration) continue;
     const e = Number.isFinite(nominalDuration) && Number.isFinite(duration)
       ? Math.min(nominalDuration * 0.999, rawElapsed / Math.max(0.2, duration) * nominalDuration)
@@ -7771,7 +7799,7 @@ export function getVfxCamera(marks: VfxMark[], videoTime: number): VfxCamera {
   for (const m of marks) {
     const rawElapsed = videoTime - m.time;
     const nominalDuration = getVfxNominalDuration(m.vfx);
-    const duration = m.vfx === 'title' ? m.title?.duration ?? 4.5 : m.duration ?? nominalDuration;
+    const duration = getVfxMarkDuration(m);
     if (rawElapsed < 0 || rawElapsed > duration) continue;
     const e = Number.isFinite(nominalDuration) && Number.isFinite(duration)
       ? rawElapsed / Math.max(0.2, duration) * nominalDuration

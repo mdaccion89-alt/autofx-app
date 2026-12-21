@@ -19,12 +19,16 @@ export interface BulletBloodWound {
   fallbackY: number;
   /** Time when the shot triggered (video timestamp or preview clock) */
   triggerTime: number;
+  /** Seconds this wound remains visible from its placement time. */
+  duration?: number;
   style: BulletBloodStyle;
   scale: number;
 }
 
 export interface BulletBloodSettings {
   enabled: boolean;
+  /** Default duration assigned to each newly placed impact. */
+  duration: number;
   defaultStyle: BulletBloodStyle;
   intensity: number;
   scale: number;
@@ -35,6 +39,7 @@ export interface BulletBloodSettings {
 
 export const DEFAULT_BULLET_BLOOD: BulletBloodSettings = {
   enabled: false,
+  duration: 4.5,
   defaultStyle: 'impact',
   intensity: 0.95,
   scale: 1.0,
@@ -56,11 +61,18 @@ export function normalizeBulletBlood(input?: Partial<BulletBloodSettings> | null
   const defaultStyle: BulletBloodStyle = input?.defaultStyle && BULLET_BLOOD_STYLES.some((s) => s.id === input.defaultStyle)
     ? input.defaultStyle
     : DEFAULT_BULLET_BLOOD.defaultStyle;
+  const duration = clamp(input?.duration, 0.2, 20, DEFAULT_BULLET_BLOOD.duration);
   const wounds = Array.isArray(input?.wounds)
     ? input.wounds.filter((w): w is BulletBloodWound => Boolean(w && typeof w.id === 'number' && typeof w.fallbackX === 'number' && typeof w.fallbackY === 'number'))
+      .map((wound) => ({
+        ...wound,
+        triggerTime: clamp(wound.triggerTime, 0, 36000, 0),
+        duration: clamp(wound.duration, 0.2, 20, duration),
+      }))
     : [];
   return {
     enabled: Boolean(input?.enabled),
+    duration,
     defaultStyle,
     intensity: clamp(input?.intensity, 0.2, 1, DEFAULT_BULLET_BLOOD.intensity),
     scale: clamp(input?.scale, 0.4, 2.2, DEFAULT_BULLET_BLOOD.scale),
@@ -68,6 +80,17 @@ export function normalizeBulletBlood(input?: Partial<BulletBloodSettings> | null
     loopSpray: input?.loopSpray ?? DEFAULT_BULLET_BLOOD.loopSpray,
     wounds,
   };
+}
+
+export function isBulletBloodWoundActiveAtTime(wound: BulletBloodWound, time: number): boolean {
+  const duration = typeof wound.duration === 'number' && Number.isFinite(wound.duration)
+    ? Math.max(0.2, wound.duration)
+    : DEFAULT_BULLET_BLOOD.duration;
+  return Number.isFinite(time) && time >= wound.triggerTime && time <= wound.triggerTime + duration;
+}
+
+export function isBulletBloodActiveAtTime(settings: BulletBloodSettings, time: number): boolean {
+  return settings.enabled && settings.wounds.some((wound) => isBulletBloodWoundActiveAtTime(wound, time));
 }
 
 function seededRand(seed: number): number {
@@ -302,12 +325,12 @@ export function drawBulletBloodOverlay(
   if (!settings.enabled || settings.wounds.length === 0) return;
 
   for (const wound of settings.wounds) {
+    const elapsed = time - wound.triggerTime;
+    if (elapsed < 0 || !isBulletBloodWoundActiveAtTime(wound, time)) continue;
     const { x, y, radius } = resolveWoundPosition(wound, faceLandmarks, poseLandmarks, w, h, liftTransform);
     const r = radius * settings.scale;
     const seed = wound.id % 997;
 
-    let elapsed = time - wound.triggerTime;
-    if (elapsed < 0) elapsed = Math.abs(elapsed);
     const cycleDuration = wound.style === 'arterial' ? 1.15 : 2.8;
     const burstAge = settings.loopSpray ? (elapsed % cycleDuration) : elapsed;
     const alpha = settings.intensity;

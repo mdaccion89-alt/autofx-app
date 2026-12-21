@@ -55,7 +55,7 @@ export default function FireHandsPanel({
 
       {settings.enabled && (
         <div className="mb-2 flex items-center justify-between rounded bg-night-950/75 px-2 py-1 text-[9px] text-orange-100">
-          <span>Seguimiento IA de brazos</span>
+          <span>{settings.placementMode === 'pins' ? 'Fuego en puntos marcados' : 'Seguimiento IA de brazos'}</span>
           <span className="font-semibold uppercase text-orange-300">
             {poseAiStatus === 'ready'
               ? 'IA LISTA'
@@ -106,6 +106,33 @@ export default function FireHandsPanel({
         </div>
       </div>
 
+      <div className="mb-2.5 grid grid-cols-2 gap-1">
+        <button
+          type="button"
+          disabled={!hasVideo}
+          onClick={() => onChange({ enabled: true, placementMode: 'body' })}
+          className={`rounded border px-1.5 py-1.5 text-[9px] font-semibold transition disabled:opacity-40 ${
+            settings.placementMode === 'body'
+              ? 'border-orange-300 bg-orange-500/25 text-white'
+              : 'border-night-700 bg-night-900/80 text-gray-300 hover:border-orange-400/50'
+          }`}
+        >
+          Seguir cuerpo
+        </button>
+        <button
+          type="button"
+          disabled={!hasVideo}
+          onClick={() => onChange({ enabled: true, placementMode: 'pins' })}
+          className={`rounded border px-1.5 py-1.5 text-[9px] font-semibold transition disabled:opacity-40 ${
+            settings.placementMode === 'pins'
+              ? 'border-orange-300 bg-orange-500/25 text-white'
+              : 'border-night-700 bg-night-900/80 text-gray-300 hover:border-orange-400/50'
+          }`}
+        >
+          Solo puntos marcados
+        </button>
+      </div>
+
       <div className="mb-2.5 flex gap-1.5">
         <button
           type="button"
@@ -118,7 +145,7 @@ export default function FireHandsPanel({
           }`}
         >
           <Crosshair className="h-3.5 w-3.5" />
-          {pinPlacementArmed ? 'Toca rostro o cuerpo…' : '+ Fijar fuego en rostro/cuerpo'}
+          {pinPlacementArmed ? 'Toca el punto exacto…' : '+ Fijar fuego en un punto'}
         </button>
         {settings.pins.length > 0 && (
           <button
@@ -134,13 +161,13 @@ export default function FireHandsPanel({
       </div>
 
       <div className="mb-2.5">
-        <p className="mb-1 text-[9px] font-semibold uppercase tracking-wider text-gray-400">Dónde se enciende</p>
+        <p className="mb-1 text-[9px] font-semibold uppercase tracking-wider text-gray-400">Zona del cuerpo</p>
         <div className="grid grid-cols-2 gap-1">
           {FIRE_HANDS_COVERAGES.map((cov: { id: FireHandsCoverage; label: string }) => (
             <button
               key={cov.id}
               type="button"
-              onClick={() => onChange({ enabled: true, coverage: cov.id })}
+              onClick={() => onChange({ enabled: true, placementMode: 'body', coverage: cov.id })}
               className={`rounded border px-1.5 py-1 text-[9px] font-semibold transition ${
                 settings.coverage === cov.id
                   ? 'border-orange-300 bg-orange-500/25 text-white'
@@ -178,6 +205,21 @@ export default function FireHandsPanel({
       </div>
 
       <div className="space-y-1.5">
+        <label className="block">
+          <span className="flex justify-between text-[9px] text-gray-300">
+            <span>{settings.placementMode === 'pins' ? 'Duración del próximo punto' : 'Duración desde el cabezal'}</span>
+            <span className="font-mono text-orange-200">{settings.duration.toFixed(1)} s</span>
+          </span>
+          <input
+            type="range"
+            min="0.5"
+            max="20"
+            step="0.5"
+            value={settings.duration}
+            onChange={(e) => onChange({ duration: Number(e.target.value) })}
+            className="w-full accent-orange-400"
+          />
+        </label>
         <label className="block">
           <span className="flex justify-between text-[9px] text-gray-300">
             <span>Intensidad</span>
@@ -266,7 +308,7 @@ export default function FireHandsPanel({
       </div>
 
       <p className="mt-2 text-[9px] leading-relaxed text-gray-400">
-        Se ajusta automáticamente a la silueta real del brazo y refleja luz del fuego en el rostro y los ojos.
+        Coloca el cabezal del video y elige un punto o el seguimiento corporal. Cada efecto termina según su duración; puedes volver a marcarlo en otro momento.
       </p>
     </div>
   );

@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { Film, Sparkles, Video, Trash2, Scissors, Music2, Volume2, X, Plus, Gauge, Keyboard } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
-import { getVfxDefaultDuration, vfxColor, vfxLabel, type VfxMark } from '../fx/vfx';
+import { getVfxMarkDuration, vfxColor, vfxLabel, type VfxMark } from '../fx/vfx';
 
 export interface VideoSegment {
   id: number;
@@ -296,7 +296,7 @@ export default function Timeline(props: TimelineProps) {
         <div ref={vfxLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-7 touch-none overflow-hidden rounded-md border border-night-600 bg-night-850" aria-label={language === 'es' ? 'Pista de efectos VFX; arrastra los bordes para alargar o recortar' : 'VFX effects track; drag the edges to stretch or trim'}>
           <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-medium text-gray-500">VFX</span>
           {duration > 0 && vfxMarks.filter((mark) => mark.vfx !== 'title').map((mark) => {
-            const markDuration = Math.max(0.2, Math.min(duration - mark.time, mark.duration ?? getVfxDefaultDuration(mark.vfx, duration - mark.time)));
+            const markDuration = Math.max(0.2, Math.min(duration - mark.time, getVfxMarkDuration(mark)));
             const left = Math.min(100, mark.time / duration * 100);
             const clipWidth = Math.max(markDuration / duration * 100, 2.2);
             return <div key={mark.id} role="group" aria-label={`${vfxLabel(mark.vfx)} · ${markDuration.toFixed(1)}s`} title={`${vfxLabel(mark.vfx)} · ${mark.time.toFixed(2)}s–${(mark.time + markDuration).toFixed(2)}s`} onClick={() => onSelectVfxMark(mark.id)} onPointerDown={(event) => beginDrag(event, 'vfx', mark.id, mark.time)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-1 touch-none overflow-hidden rounded-sm border border-white/15 text-[9px] leading-6 text-white/90 ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${mark.id === selectedVfxMarkId ? 'ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, width: `${Math.min(100 - left, clipWidth)}%`, minWidth: 18, backgroundColor: vfxColor(mark.vfx) }}>

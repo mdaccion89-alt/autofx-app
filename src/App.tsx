@@ -26,6 +26,7 @@ import {
   createFirePinAtPoint,
   DEFAULT_FIRE_HANDS,
   drawFireHandsOverlay,
+  isFireHandsActiveAtTime,
   normalizeFireHands,
   type FireHandsSettings,
   type FireHandsState,
@@ -35,6 +36,7 @@ import {
   createPresetBulletWound,
   DEFAULT_BULLET_BLOOD,
   drawBulletBloodOverlay,
+  isBulletBloodActiveAtTime,
   normalizeBulletBlood,
   type BulletBloodSettings,
 } from './fx/bulletBlood';
@@ -81,6 +83,8 @@ import {
   findTrackedFace,
   getVfxSelectionGeometry,
   getVfxDefaultDuration,
+  getVfxMarkDuration,
+  isVfxMarkActiveAtTime,
   isBodyTrackableVfx,
   isOpticalSurfaceVfx,
   isOpticalSurfaceTrackableVfx,
@@ -2040,10 +2044,12 @@ export default function App() {
       if (video.readyState < 2) return;
       const frameTime = video.currentTime;
       const livePreviewFx = levitationRef.current.enabled
-        || fireHandsRef.current.enabled
+        || isFireHandsActiveAtTime(fireHandsRef.current, frameTime)
+        || firePinArmedRef.current
+        || bulletBloodArmedRef.current
         || teleportRef.current.enabled
         || horrorFxRef.current.enabled
-        || (bulletBloodRef.current.enabled && bulletBloodRef.current.wounds.length > 0)
+        || isBulletBloodActiveAtTime(bulletBloodRef.current, frameTime)
         || (horrorEyeColorRef.current.enabled && horrorEyeColorRef.current.lensPattern !== 'none' && Math.abs(horrorEyeColorRef.current.lensRotationSpeed) > 0.02);
       const renderContinuously = !video.paused || playbackActiveRef.current || isExportingRef.current || livePreviewFx;
       if (!renderDirtyRef.current && !renderContinuously && Math.abs(frameTime - lastRenderedVideoTime) < 0.001) return;
@@ -2145,20 +2151,26 @@ export default function App() {
         }
       }
       const editTime = getEditElapsed(time, activeSegments);
+      const fireHandsActiveAtTime = isFireHandsActiveAtTime(fireHandsRef.current, time);
+      const bulletBloodActiveAtTime = isBulletBloodActiveAtTime(bulletBloodRef.current, time);
       const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes' || activeVfxRef.current === 'eyeVfx'
         || horrorEyeColorRef.current.enabled
-        || bulletBloodRef.current.enabled
+        || bulletBloodArmedRef.current
+        || firePinArmedRef.current
+        || bulletBloodActiveAtTime
         || horrorFxRef.current.enabled
-        || (fireHandsRef.current.enabled && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0))
+        || (fireHandsActiveAtTime && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0))
         || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle')
-        || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
+        || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && isVfxMarkActiveAtTime(mark, time));
       if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
         lastFaceVideoFrameTimeRef.current = time;
         faceVideoFrameCountRef.current += 1;
         const everyFrameForEyes = horrorEyeColorRef.current.enabled
-          || bulletBloodRef.current.enabled
+          || bulletBloodArmedRef.current
+          || firePinArmedRef.current
+          || bulletBloodActiveAtTime
           || horrorFxRef.current.enabled
-          || (fireHandsRef.current.enabled && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0));
+          || (fireHandsActiveAtTime && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0));
         const shouldInferFace = everyFrameForEyes || (faceVideoFrameCountRef.current - 1) % 3 === 0;
         if (shouldInferFace) {
           faceInterpolationFromRef.current = copyFaceLandmarks(
@@ -2210,13 +2222,15 @@ export default function App() {
           setHasDetectedEyes(detected);
         }
       }
-      const poseDetectionNeeded = fireHandsRef.current.enabled
-        || bulletBloodRef.current.enabled
+      const poseDetectionNeeded = fireHandsActiveAtTime
+        || bulletBloodArmedRef.current
+        || firePinArmedRef.current
+        || bulletBloodActiveAtTime
         || teleportRef.current.enabled
         || horrorFxRef.current.enabled
         || isBodyTrackableVfx(activeVfxRef.current)
         || showBodySkeletonOverlayRef.current
-        || marksRef.current.some((mark) => (!!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx)) && time >= mark.time);
+        || marksRef.current.some((mark) => (!!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx)) && isVfxMarkActiveAtTime(mark, time));
       if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && poseDetectionNeeded && poseLandmarkerRef.current && time !== lastPoseInferenceTimeRef.current) {
         lastPoseInferenceTimeRef.current = time;
         poseInferenceFrameRef.current += 1;
@@ -2251,15 +2265,15 @@ export default function App() {
         || id === 'pumpedBlood' || id === 'opticalInvisibility' || id === 'armFireWrap';
       const subjectEffectNeeded = backgroundChangerRef.current.enabled
         || levitationRef.current.enabled
-        || fireHandsRef.current.enabled
+        || fireHandsActiveAtTime
         || teleportRef.current.enabled
         || horrorFxRef.current.enabled
         || isSubjectPipelineEffect(activeVfxRef.current)
-        || marksRef.current.some((mark) => isSubjectPipelineEffect(mark.vfx) && time >= mark.time);
+        || marksRef.current.some((mark) => isSubjectPipelineEffect(mark.vfx) && isVfxMarkActiveAtTime(mark, time));
       if (!mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
         lastSubjectInferenceTimeRef.current = time;
         subjectInferenceFrameRef.current += 1;
-        const shouldInferSubject = (levitationRef.current.enabled || fireHandsRef.current.enabled || teleportRef.current.enabled || horrorFxRef.current.enabled)
+        const shouldInferSubject = (levitationRef.current.enabled || fireHandsActiveAtTime || teleportRef.current.enabled || horrorFxRef.current.enabled)
           ? true
           : (subjectInferenceFrameRef.current - 1) % 3 === 0;
         if (shouldInferSubject) {
@@ -2600,8 +2614,7 @@ export default function App() {
       }
 
       const activeSurfaceMarks = marksRef.current.filter((mark) => !mark.mochaTrack && !hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)
-        && time >= mark.time
-        && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY));
+        && isVfxMarkActiveAtTime(mark, time));
       const surfaceTargets = new Map<number, VfxSurfaceTarget>();
       for (const mark of activeSurfaceMarks) {
         const target = surfaceTargetsRef.current.get(mark.id);
@@ -2609,8 +2622,7 @@ export default function App() {
       }
       const shouldTrack = !autoTrackBusyRef.current && !mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && marksRef.current.some(
         (mark) => !mark.mochaTrack && (usesMotionTracking(mark) || (!hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)))
-          && time >= mark.time
-          && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY),
+          && isVfxMarkActiveAtTime(mark, time),
       );
       let trackingFrame = latestTrackingFrameRef.current;
       const hasUninitializedSurface = activeSurfaceMarks.some((mark) =>
@@ -2662,7 +2674,7 @@ export default function App() {
         surfaceTargetsRef.current = new Map(surfaceTargets);
 
         for (const mark of marksRef.current) {
-          if (!usesMotionTracking(mark) || motionTrackersRef.current.has(mark.id) || time < mark.time) continue;
+          if (!usesMotionTracking(mark) || motionTrackersRef.current.has(mark.id) || !isVfxMarkActiveAtTime(mark, time)) continue;
           const point = mark.vfx === 'objectRemoval'
             ? mapVideoPointToRender(mark.x, mark.y, renderTransform)
             : { x: mark.x, y: mark.y };
@@ -2685,7 +2697,7 @@ export default function App() {
         if (recalibrateTrackersRef.current) {
           for (const mark of marksRef.current) {
             const tracker = motionTrackersRef.current.get(mark.id);
-            if (!usesMotionTracking(mark) || !tracker || time < mark.time) continue;
+            if (!usesMotionTracking(mark) || !tracker || !isVfxMarkActiveAtTime(mark, time)) continue;
             tracker.template = captureMotionTemplate(image, tracker.x, tracker.y) ?? tracker.template;
             tracker.scale = 1;
             tracker.velocityX = 0;
@@ -2717,6 +2729,7 @@ export default function App() {
               trackedPositionsRef.current.set(mark.id, { x: mark.x, y: mark.y });
               continue;
             }
+            if (!isVfxMarkActiveAtTime(mark, time)) continue;
             if (Math.abs(time - tracker.lastVideoTime) <= 0.0001) continue;
 
             const deltaFrames = Math.max(1, Math.min(6, Math.round(Math.abs(time - tracker.lastVideoTime) * 30)));
@@ -2762,7 +2775,7 @@ export default function App() {
 
       for (const mark of marksRef.current) {
         if (mark.vfx !== 'objectRemoval' || !mark.objectRemoval) continue;
-        if (time < mark.time || time > mark.time + (mark.duration ?? Number.POSITIVE_INFINITY)) continue;
+        if (!isVfxMarkActiveAtTime(mark, time)) continue;
         const position = mark.motionTrack ? trackedPositionsRef.current.get(mark.id) : undefined;
         applyObjectRemovalMask(
           ctx,
@@ -2776,7 +2789,7 @@ export default function App() {
       // Marcas VFX se dibujan sin la transformación de cámara, en coordenadas del video
       const faceTargets = new Map<number, FaceVfxTarget>();
       for (const mark of frameMarks) {
-        if (!isFaceVfx(mark.vfx) || hasVfxMotionKeyframes(mark) || isOpticalSurfaceVfx(mark.vfx) || time < mark.time || faceLandmarksRef.current.length === 0) continue;
+        if (!isFaceVfx(mark.vfx) || hasVfxMotionKeyframes(mark) || isOpticalSurfaceVfx(mark.vfx) || !isVfxMarkActiveAtTime(mark, time) || faceLandmarksRef.current.length === 0) continue;
         const anchor = mark.faceAnchor ?? createFaceVfxAnchor(faceLandmarksRef.current, mark.x, mark.y, w, h);
         let tracker = faceTrackersRef.current.get(mark.id);
         if (!tracker) {
@@ -2806,7 +2819,7 @@ export default function App() {
       const bodyTargets = new Map<number, BodyVfxTarget>();
       const hybridSnapLimit = Math.max(22, Math.min(w, h) * 0.048);
       for (const mark of frameMarks) {
-        if (!isBodyAnchorLive(mark) || time < mark.time || !mark.bodyAnchor) continue;
+        if (!isBodyAnchorLive(mark) || !isVfxMarkActiveAtTime(mark, time) || !mark.bodyAnchor) continue;
         let resolved: BodyVfxTarget | null = null;
         if (bodyPoseLandmarksRef.current.length > 0) {
           let tracker = bodyTrackersRef.current.get(mark.id);
@@ -2884,7 +2897,7 @@ export default function App() {
       }
       latestBodyTargetsRef.current = bodyTargets;
 
-      const speedEchoActive = frameMarks.some((mark) => mark.vfx === 'speedEcho' && time >= mark.time && time - mark.time <= 2.4);
+      const speedEchoActive = frameMarks.some((mark) => mark.vfx === 'speedEcho' && isVfxMarkActiveAtTime(mark, time));
       if (speedEchoActive) {
         motionEchoBufferRef.current ??= createMotionEchoBuffer();
         captureMotionEchoFrame(motionEchoBufferRef.current, ctx.canvas, time);
@@ -3008,7 +3021,7 @@ export default function App() {
             const record = mark.mochaTrack;
             if (!record) continue;
             const rawElapsed = time - mark.time;
-            const maxDur = mark.duration ?? Number.POSITIVE_INFINITY;
+            const maxDur = getVfxMarkDuration(mark);
             if (rawElapsed < 0 || rawElapsed > maxDur) continue;
             const bounds = quadBounds(record.initialQuad);
             const baseTransform = getVfxMarkTransformAtTime(mark, time);
@@ -3062,9 +3075,7 @@ export default function App() {
         }
       }
 
-      const liveFxTime = (!video.paused || playbackActiveRef.current || isExportingRef.current)
-        ? time
-        : performance.now() / 1000;
+      const liveFxTime = time;
 
       // Paint horror contact lenses BEFORE levitation so the glowing eyes lift and tilt locked with the floating face
       if (horrorEyeColorRef.current.enabled && faceLandmarksRef.current.length > 0) {
@@ -3095,7 +3106,7 @@ export default function App() {
       }
 
       // Draw blazing fire hands, arms, head crown & pinned face/body fire AFTER levitation using exact lift transform
-      if (fireHandsRef.current.enabled) {
+      if (isFireHandsActiveAtTime(fireHandsRef.current, liveFxTime)) {
         fireHandsStateRef.current ??= createFireHandsState();
         drawFireHandsOverlay(
           ctx,
@@ -3112,7 +3123,7 @@ export default function App() {
       }
 
       // Draw live bullet impact sprays & gravity-pulled bleeding wounds locked to face/body & levitation
-      if (bulletBloodRef.current.enabled && bulletBloodRef.current.wounds.length > 0) {
+      if (isBulletBloodActiveAtTime(bulletBloodRef.current, liveFxTime)) {
         drawBulletBloodOverlay(
           ctx,
           bulletBloodRef.current,
@@ -3914,7 +3925,7 @@ export default function App() {
   const moveVfxMark = (id: number, time: number) => {
     setVfxMarks((previous) => previous.map((mark) => {
       if (mark.id !== id) return mark;
-      const markDuration = mark.vfx === 'title' ? mark.title?.duration ?? 4.5 : mark.duration ?? getVfxDefaultDuration(mark.vfx, duration - mark.time);
+      const markDuration = getVfxMarkDuration(mark);
       const nextTime = Math.max(0, Math.min(Math.max(0, duration - markDuration), time));
       return { ...mark, time: nextTime };
     }));
@@ -3923,7 +3934,7 @@ export default function App() {
   const trimVfxMark = (id: number, edge: 'start' | 'end', time: number) => {
     setVfxMarks((previous) => previous.map((mark) => {
       if (mark.id !== id || mark.vfx === 'title') return mark;
-      const oldDuration = Math.max(0.2, mark.duration ?? getVfxDefaultDuration(mark.vfx, duration - mark.time));
+      const oldDuration = getVfxMarkDuration(mark);
       const oldEnd = Math.min(duration, mark.time + oldDuration);
       if (edge === 'start') {
         const nextTime = Math.max(0, Math.min(oldEnd - 0.2, time));
@@ -4906,7 +4917,7 @@ export default function App() {
     if (!mark?.mochaTrack) return;
 
     const clipEnd = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Math.max(duration || 0, mark.time + 1);
-    const maxDur = mark.duration ?? Math.max(0.2, clipEnd - mark.time);
+    const maxDur = Math.min(Math.max(0.2, clipEnd - mark.time), getVfxMarkDuration(mark));
     const markEndTime = Math.min(clipEnd - 0.02, Math.max(mark.time + 0.15, mark.time + maxDur));
     // If playhead is parked at the end, rewind to anchorTime automatically so Track always runs cleanly
     let startTime = video.currentTime;
@@ -5121,7 +5132,7 @@ export default function App() {
     if (!targetMark) {
       const nowTime = video.currentTime;
       targetMark = marksRef.current.find(
-        (candidate) => nowTime >= candidate.time && nowTime <= candidate.time + (candidate.duration ?? Number.POSITIVE_INFINITY),
+        (candidate) => isVfxMarkActiveAtTime(candidate, nowTime),
       ) ?? marksRef.current[marksRef.current.length - 1];
       if (!targetMark) {
         setMochaStatusMessage('Primero coloca un efecto en el video y luego pulsa Seguir automático.');
@@ -5135,7 +5146,7 @@ export default function App() {
     setIsPlaying(false);
 
     const clipEnd = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Math.max(duration || 0, targetMark.time + 1);
-    const maxDur = targetMark.duration ?? Math.max(0.2, clipEnd - targetMark.time);
+    const maxDur = Math.min(Math.max(0.2, clipEnd - targetMark.time), getVfxMarkDuration(targetMark));
     const markEndTime = Math.min(clipEnd - 0.02, Math.max(targetMark.time + 0.15, targetMark.time + maxDur));
     let anchorTime = video.currentTime;
     if (anchorTime < targetMark.time || anchorTime >= markEndTime - 0.06 || anchorTime >= clipEnd - 0.08) {
@@ -5602,7 +5613,7 @@ export default function App() {
       const clipEnd = Math.max(0.2, duration || 10);
       const currentDur = mark.vfx === 'title' && mark.title
         ? mark.title.duration
-        : mark.duration ?? getVfxDefaultDuration(mark.vfx, Math.max(0.2, clipEnd - mark.time));
+        : getVfxMarkDuration(mark);
       if (edge === 'start') {
         const nextTime = Math.max(0, Math.min(clipEnd - 0.2, playhead));
         const maxDur = Math.max(0.2, clipEnd - nextTime);
@@ -5650,7 +5661,7 @@ export default function App() {
       const clipEnd = Math.max(mark.time + 0.2, video.duration || duration || mark.time + 2);
       const dur = Math.min(
         clipEnd - mark.time,
-        mark.duration ?? getVfxDefaultDuration(mark.vfx, clipEnd - mark.time),
+        getVfxMarkDuration(mark),
       );
       const startTime = Math.max(0, mark.time);
       const endTime = Math.max(startTime + 0.1, Math.min(clipEnd - 0.02, startTime + dur));
@@ -5847,9 +5858,7 @@ export default function App() {
       affine: startingTransform.affine,
     };
     const maxDuration = Math.max(0.2, duration - mark.time);
-    const currentDuration = mark.vfx === 'title'
-      ? mark.title?.duration ?? 4.5
-      : mark.duration ?? getVfxDefaultDuration(mark.vfx, maxDuration);
+    const currentDuration = getVfxMarkDuration(mark);
     const neededDuration = Math.max(0.2, pending.startTime + pathDuration - mark.time);
     const nextDuration = Math.min(maxDuration, Math.max(currentDuration, neededDuration));
     setVfxMarks((previous) => previous.map((candidate) => {
@@ -5895,7 +5904,7 @@ export default function App() {
     const canvas = canvasRef.current;
     if (!mark || !video || !canvas || mark.vfx === 'title' || mark.vfx === 'objectRemoval' || !video.src || video.duration <= 0) return;
 
-    const markDuration = mark.duration ?? getVfxDefaultDuration(mark.vfx, Math.max(0.2, video.duration - mark.time));
+    const markDuration = getVfxMarkDuration(mark);
     const startTime = Math.max(0, Math.min(mark.time, video.duration));
     const endTime = Math.max(startTime, Math.min(video.duration, mark.time + markDuration));
     if (endTime - startTime < 0.04) return;
@@ -8041,9 +8050,16 @@ export default function App() {
           poseAiStatus={poseAiStatus}
           firePinArmed={firePinArmed}
           onFireHandsChange={(patch) => {
+            const playheadTime = videoRef.current?.currentTime ?? 0;
             setFireHands((prev) => {
-              const next = normalizeFireHands({ ...prev, ...patch });
-              if (!prev.enabled && next.enabled) {
+              const restartBodyRange = (!prev.enabled && patch.enabled === true)
+                || patch.placementMode === 'body';
+              const next = normalizeFireHands({
+                ...prev,
+                ...patch,
+                ...(restartBodyRange ? { startTime: playheadTime } : {}),
+              });
+              if (!isFireHandsActiveAtTime(prev, playheadTime) && isFireHandsActiveAtTime(next, playheadTime)) {
                 lastPoseInferenceTimeRef.current = Number.NaN;
                 lastSubjectInferenceTimeRef.current = Number.NaN;
                 lastFaceVideoFrameTimeRef.current = null;
@@ -8055,11 +8071,12 @@ export default function App() {
             renderDirtyRef.current = true;
           }}
           onToggleFirePinArmed={() => {
-            setFirePinArmed((prev) => {
-              const next = !prev;
-              if (next) setBulletBloodArmed(false);
-              return next;
-            });
+            const next = !firePinArmed;
+            setFirePinArmed(next);
+            if (next) {
+              setBulletBloodArmed(false);
+              setFireHands((firePrev) => ({ ...firePrev, enabled: true, placementMode: 'pins' }));
+            }
           }}
           onClearFirePins={() => {
             setFireHands((prev) => ({ ...prev, pins: [] }));
@@ -8075,17 +8092,17 @@ export default function App() {
             renderDirtyRef.current = true;
           }}
           onToggleBulletBloodArmed={() => {
-            setBulletBloodArmed((prev) => {
-              const next = !prev;
-              if (next) setFirePinArmed(false);
-              return next;
-            });
+            const next = !bulletBloodArmed;
+            setBulletBloodArmed(next);
+            if (next) setFirePinArmed(false);
           }}
           onAddBulletBloodZone={(zone) => {
-            const video = videoRef.current;
-            const liveFxTime = video && !video.paused ? video.currentTime : performance.now() / 1000;
+            const placementTime = videoRef.current?.currentTime ?? 0;
             setBulletBlood((prev) => {
-              const wound = createPresetBulletWound(zone, liveFxTime, prev.defaultStyle, 1.0);
+              const wound = {
+                ...createPresetBulletWound(zone, placementTime, prev.defaultStyle, 1.0),
+                duration: prev.duration,
+              };
               return { ...prev, enabled: true, wounds: [...prev.wounds, wound] };
             });
             lastFaceVideoFrameTimeRef.current = null;
@@ -8110,8 +8127,7 @@ export default function App() {
             renderDirtyRef.current = true;
           }}
           onTeleportTriggerNow={() => {
-            const video = videoRef.current;
-            const liveFxTime = video && !video.paused ? video.currentTime : performance.now() / 1000;
+            const liveFxTime = videoRef.current?.currentTime ?? 0;
             setTeleport((prev) => normalizeTeleport({
               ...prev,
               enabled: true,
@@ -8309,9 +8325,7 @@ export default function App() {
             const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
             if (!selected) return null;
             const maxDuration = Math.max(0.2, duration - selected.time);
-            const selectedDuration = selected.vfx === 'title'
-              ? selected.title?.duration ?? 4.5
-              : selected.duration ?? getVfxDefaultDuration(selected.vfx, maxDuration);
+            const selectedDuration = getVfxMarkDuration(selected);
             return Math.max(0.2, Math.min(maxDuration, selectedDuration));
           })()}
           selectedMarkMaxDuration={(() => {
@@ -8493,8 +8507,7 @@ export default function App() {
                     const pt = canvasPoint(e.clientX, e.clientY);
                     const c = canvasRef.current;
                     if (pt && c && c.width > 0 && c.height > 0) {
-                      const video = videoRef.current;
-                      const liveFxTime = video && !video.paused ? video.currentTime : performance.now() / 1000;
+                      const placementTime = videoRef.current?.currentTime ?? 0;
                       const nx = pt.x / c.width;
                       const ny = pt.y / c.height;
                       setBulletBlood((prev) => ({
@@ -8502,7 +8515,10 @@ export default function App() {
                         enabled: true,
                         wounds: [
                           ...prev.wounds,
-                          createBulletWoundAtPoint(nx, ny, liveFxTime, prev.defaultStyle, 1.0, faceLandmarksRef.current, poseLandmarksRef.current),
+                          {
+                            ...createBulletWoundAtPoint(nx, ny, placementTime, prev.defaultStyle, 1.0, faceLandmarksRef.current, poseLandmarksRef.current),
+                            duration: prev.duration,
+                          },
                         ],
                       }));
                       setBulletBloodArmed(false);
@@ -8518,12 +8534,18 @@ export default function App() {
                     if (pt && c && c.width > 0 && c.height > 0) {
                       const nx = pt.x / c.width;
                       const ny = pt.y / c.height;
+                      const placementTime = videoRef.current?.currentTime ?? 0;
                       setFireHands((prev) => ({
                         ...prev,
                         enabled: true,
+                        placementMode: 'pins',
                         pins: [
                           ...prev.pins,
-                          createFirePinAtPoint(nx, ny, 1.0, faceLandmarksRef.current, poseLandmarksRef.current),
+                          {
+                            ...createFirePinAtPoint(nx, ny, 1.0, faceLandmarksRef.current, poseLandmarksRef.current),
+                            triggerTime: placementTime,
+                            duration: prev.duration,
+                          },
                         ],
                       }));
                       setFirePinArmed(false);
