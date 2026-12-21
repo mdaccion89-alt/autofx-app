@@ -4231,14 +4231,12 @@ export default function App() {
       return existing;
     }
     setMochaOpenCvStatus('loading');
-    setMochaStatusMessage('Cargando OpenCV.js desde CDN para planar tracking...');
     try {
       const cv = await loadOpenCvFromCdn();
       setMochaOpenCvStatus('ready');
       return cv;
-    } catch (err) {
+    } catch {
       setMochaOpenCvStatus('error');
-      setMochaStatusMessage(err instanceof Error ? err.message : 'No se pudo cargar OpenCV.js desde CDN.');
       return null;
     }
   }, []);
@@ -4425,6 +4423,9 @@ export default function App() {
 
     const controller = new AbortController();
     mochaTrackAbortRef.current = controller;
+    mochaTrackingMarkIdRef.current = selectedId;
+    setMochaTrackingMarkId(selectedId);
+    setMochaStatusMessage('Preparando tracking planar…');
     video.pause();
     setIsPlaying(false);
 

@@ -150,15 +150,22 @@
           if (progress >= 88) return;
           update(progress + Math.max(0.8, (88 - progress) * 0.08));
         }, 150);
+        let finished = false;
         window.__afxUpdateSplash = update;
         window.__afxFinishSplash = () => {
+          if (finished) return;
+          finished = true;
           window.clearInterval(timer);
+          window.clearTimeout(fallbackTimer);
           update(100);
           window.setTimeout(() => {
             screen?.classList.add('is-hidden');
             window.setTimeout(() => screen?.remove(), 600);
           }, 180);
         };
+        const fallbackTimer = window.setTimeout(() => {
+          window.__afxFinishSplash?.();
+        }, 4500);
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>

@@ -100,7 +100,7 @@ export interface OpenCvModule {
 
 declare global {
   interface Window {
-    cv?: OpenCvModule | (() => Promise<OpenCvModule>);
+    cv?: OpenCvModule | Promise<OpenCvModule> | (() => Promise<OpenCvModule>);
   }
 }
 
@@ -164,6 +164,7 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 1000
     let pollId: number | null = null;
     let timeoutId: number | null = null;
     let factoryTriggered = false;
+    let promiseAttached = false;
 
     const cleanup = () => {
       if (pollId !== null) window.clearInterval(pollId);
@@ -186,10 +187,25 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 1000
       reject(new Error(message));
     };
 
+    const attachPromise = (promise: PromiseLike<unknown>) => {
+      if (promiseAttached) return;
+      promiseAttached = true;
+      Promise.resolve(promise).then((resolved) => {
+        if (isOpenCvReady(resolved)) finish(resolved);
+        else fail('OpenCV.js se cargó pero sin soporte de planar tracking.');
+      }).catch((err: unknown) => {
+        fail(err instanceof Error ? err.message : 'Error inicializando WASM de OpenCV.js.');
+      });
+    };
+
     const checkReady = (): boolean => {
       const candidate = window.cv;
       if (isOpenCvReady(candidate)) {
         finish(candidate);
+        return true;
+      }
+      if (candidate && (typeof candidate === 'object' || typeof candidate === 'function') && typeof (candidate as PromiseLike<unknown>).then === 'function') {
+        attachPromise(candidate as PromiseLike<unknown>);
         return true;
       }
       if (typeof candidate === 'function' && !factoryTriggered) {
@@ -197,12 +213,7 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 1000
         try {
           const maybePromise = candidate();
           if (maybePromise && typeof maybePromise.then === 'function') {
-            maybePromise.then((resolved) => {
-              if (isOpenCvReady(resolved)) finish(resolved);
-              else fail('OpenCV.js se cargó pero sin soporte de planar tracking.');
-            }).catch((err: unknown) => {
-              fail(err instanceof Error ? err.message : 'Error inicializando WASM de OpenCV.js.');
-            });
+            attachPromise(maybePromise);
             return true;
           }
         } catch {
@@ -230,9 +241,16 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 1000
 
     const startPolling = () => {
       if (checkReady()) return;
-      if (window.cv && typeof window.cv === 'object' && !isOpenCvReady(window.cv)) {
-        const prevInit = (window.cv as OpenCvModule).onRuntimeInitialized;
-        (window.cv as OpenCvModule).onRuntimeInitialized = () => {
+      const cvObj = window.cv;
+      if (
+        cvObj
+        && typeof cvObj === 'object'
+        && typeof (cvObj as PromiseLike<unknown>).then !== 'function'
+        && !isOpenCvReady(cvObj)
+      ) {
+        const runtimeObj = cvObj as Partial<OpenCvModule>;
+        const prevInit = runtimeObj.onRuntimeInitialized;
+        runtimeObj.onRuntimeInitialized = () => {
           prevInit?.();
           checkReady();
         };
