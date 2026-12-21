@@ -497,7 +497,8 @@ export function renderCinemaCompositeFrame(
   const backgroundMarks: VfxMark[] = [];
   const frontMarks: VfxMark[] = [];
   for (const mark of marks) {
-    const plane = classifyVfxDepthPlane(mark.vfx, mark, depthEstimate, width, height);
+    const livePos = bodyTargets?.get(mark.id) ?? surfaceTargets?.get(mark.id) ?? null;
+    const plane = classifyVfxDepthPlane(mark.vfx, mark, depthEstimate, width, height, livePos);
     if (plane === 'background' && featheredMatte && mark.vfx !== 'cinemaBokeh' && mark.vfx !== 'cloneScene') {
       backgroundMarks.push(mark);
     } else {

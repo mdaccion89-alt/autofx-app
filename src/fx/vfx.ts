@@ -392,6 +392,7 @@ export interface PoseLandmarkPoint extends FaceLandmarkPoint {
 }
 
 export type PoseBodySegment =
+  | 'head'
   | 'shoulders'
   | 'hips'
   | 'leftTorso'
@@ -404,6 +405,23 @@ export type PoseBodySegment =
   | 'leftShin'
   | 'rightThigh'
   | 'rightShin';
+
+export type BodyZoneId =
+  | 'chest'
+  | 'abdomen'
+  | 'shoulders'
+  | 'head'
+  | 'leftUpperArm'
+  | 'leftForearm'
+  | 'rightUpperArm'
+  | 'rightForearm'
+  | 'leftThigh'
+  | 'leftShin'
+  | 'rightThigh'
+  | 'rightShin';
+
+export type VfxLayerOrder = 'auto' | 'front' | 'back';
+export type VfxBlendMode = 'normal' | 'multiply' | 'screen' | 'lighter' | 'overlay' | 'soft-light';
 
 /** A point bound to a skeletal segment using a ratio and signed perpendicular offset. */
 export interface BodyVfxAnchor {
@@ -579,6 +597,23 @@ export interface VfxMark {
   keyframeMode?: boolean;
   /** Baked OpenCV.js Mocha Pro 4-corner planar perspective track for warpPerspective compositing. */
   mochaTrack?: MochaTrackRecord;
+  /** Layer depth override so body effects can stay guaranteed on top ('front') or behind ('back') the subject cutout. */
+  layerOrder?: VfxLayerOrder;
+  /** Persistent screen-space offset applied on top of a live bodyAnchor without breaking tracking. */
+  bodyOffsetX?: number;
+  bodyOffsetY?: number;
+  /** Per-mark EMA stabilizer strength (0 = raw, up to 0.92 = heavily smoothed). */
+  bodySmoothing?: number;
+  /** When false, suppresses skeletal rotation/shear so the effect stays upright while following the body. */
+  followRotation?: boolean;
+  /** When false, keeps effect size constant instead of scaling dynamically with limb/torso distance. */
+  followScale?: boolean;
+  /** When false, relies purely on the 33-pt AI skeleton without optical fabric patch snapping. */
+  hybridPixelLock?: boolean;
+  /** Per-mark render opacity (0.05..1). */
+  opacity?: number;
+  /** Per-mark canvas blend mode for realistic compositing. */
+  blendMode?: VfxBlendMode;
 }
 
 function keyframeValue(frame: VfxKeyframe, key: 'x' | 'y' | 'scale' | 'rotation', mark: VfxMark): number {
@@ -847,6 +882,11 @@ export function hasVfxMotionKeyframes(mark: VfxMark): boolean {
   return !!mark.keyframeMode || !!mark.keyframePath || (mark.keyframes?.length ?? 0) > 1;
 }
 
+/** True when a mark should keep following its live 33-pt skeletal anchor (unaffected by manual rotation/scale tweaks). */
+export function isBodyAnchorLive(mark: VfxMark): boolean {
+  return !!mark.bodyAnchor && !mark.mochaTrack && !mark.keyframeMode && !mark.keyframePath;
+}
+
 export function upsertVfxMarkKeyframe(mark: VfxMark, frame: VfxKeyframe): VfxMark {
   const normalized = mark.keyframes?.length ? mark.keyframes : normalizeVfxMarkKeyframes(mark).keyframes ?? [];
   const nextFrames = normalized.map((candidate) => ({ ...candidate }));
@@ -965,6 +1005,7 @@ export function isOpticalSurfaceTrackableVfx(id: VfxId | null): boolean {
 }
 
 const POSE_BODY_SEGMENTS: Array<{ id: PoseBodySegment; start: number; end: number }> = [
+  { id: 'head', start: 7, end: 8 },
   { id: 'shoulders', start: 11, end: 12 },
   { id: 'hips', start: 23, end: 24 },
   { id: 'leftTorso', start: 11, end: 23 },
@@ -1095,6 +1136,7 @@ function torsoAffineBetween(initial: TorsoQuad, current: TorsoQuad, u: number, v
 }
 
 export const BODY_SEGMENT_LABELS_ES: Record<PoseBodySegment, string> = {
+  head: 'Cabeza',
   shoulders: 'Hombros',
   hips: 'Cadera',
   leftTorso: 'Pecho / Torso',
@@ -1108,6 +1150,143 @@ export const BODY_SEGMENT_LABELS_ES: Record<PoseBodySegment, string> = {
   rightThigh: 'Muslo Der.',
   rightShin: 'Pierna Der.',
 };
+
+export const BODY_ZONE_OPTIONS: Array<{ id: BodyZoneId; label: string }> = [
+  { id: 'head', label: 'Cabeza' },
+  { id: 'shoulders', label: 'Hombros' },
+  { id: 'chest', label: 'Pecho' },
+  { id: 'abdomen', label: 'Abdomen' },
+  { id: 'leftUpperArm', label: 'Brazo I.' },
+  { id: 'rightUpperArm', label: 'Brazo D.' },
+  { id: 'leftForearm', label: 'Antebr. I.' },
+  { id: 'rightForearm', label: 'Antebr. D.' },
+  { id: 'leftThigh', label: 'Muslo I.' },
+  { id: 'rightThigh', label: 'Muslo D.' },
+  { id: 'leftShin', label: 'Pierna I.' },
+  { id: 'rightShin', label: 'Pierna D.' },
+];
+
+export const MIRROR_BODY_SEGMENT: Partial<Record<PoseBodySegment, PoseBodySegment>> = {
+  leftTorso: 'rightTorso',
+  rightTorso: 'leftTorso',
+  leftUpperArm: 'rightUpperArm',
+  rightUpperArm: 'leftUpperArm',
+  leftForearm: 'rightForearm',
+  rightForearm: 'leftForearm',
+  leftThigh: 'rightThigh',
+  rightThigh: 'leftThigh',
+  leftShin: 'rightShin',
+  rightShin: 'leftShin',
+};
+
+/** Creates a body anchor snapped cleanly to an explicit anatomical zone from detected MediaPipe 33-pt poses. */
+export function createBodyAnchorForZone(
+  poses: PoseLandmarkPoint[][],
+  zone: BodyZoneId,
+  referenceX: number,
+  referenceY: number,
+  width: number,
+  height: number,
+): BodyVfxAnchor | null {
+  const nearest = findTrackedBodyPose(poses, referenceX, referenceY, width, height)
+    ?? (poses.length > 0 ? (() => {
+      const c = getPoseCenter(poses[0]);
+      return c ? { landmarks: poses[0], centerX: c.x, centerY: c.y } : null;
+    })() : null);
+  if (!nearest) return null;
+  const { landmarks, centerX, centerY } = nearest;
+
+  if (zone === 'chest' || zone === 'abdomen') {
+    const torso = getTorsoQuad(landmarks);
+    if (!torso) return null;
+    const u = 0.5;
+    const v = zone === 'chest' ? 0.28 : 0.7;
+    const leftShoulder = landmarks[11];
+    const rightShoulder = landmarks[12];
+    const dx = rightShoulder.x - leftShoulder.x;
+    const dy = rightShoulder.y - leftShoulder.y;
+    const length = Math.max(8, Math.hypot(dx, dy));
+    return {
+      segment: zone === 'chest' ? 'shoulders' : 'hips',
+      ratio: 0.5,
+      normalOffset: 0,
+      initialSegmentLength: length,
+      initialAngle: Math.atan2(dy, dx),
+      poseCenterX: centerX,
+      poseCenterY: centerY,
+      torsoUv: { u, v },
+      initialTorsoCorners: [
+        { x: torso[0].x, y: torso[0].y },
+        { x: torso[1].x, y: torso[1].y },
+        { x: torso[2].x, y: torso[2].y },
+        { x: torso[3].x, y: torso[3].y },
+      ],
+    };
+  }
+
+  const segmentId: PoseBodySegment = zone;
+  const def = POSE_BODY_SEGMENTS.find((s) => s.id === segmentId);
+  if (!def) return null;
+  const start = segmentId === 'head'
+    ? (isVisiblePosePoint(landmarks[7]) ? landmarks[7] : landmarks[3])
+    : landmarks[def.start];
+  const end = segmentId === 'head'
+    ? (isVisiblePosePoint(landmarks[8]) ? landmarks[8] : landmarks[6])
+    : landmarks[def.end];
+  if (!isVisiblePosePoint(start) || !isVisiblePosePoint(end)) return null;
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const length = Math.hypot(dx, dy);
+  if (length < 6) return null;
+  return {
+    segment: segmentId,
+    ratio: 0.5,
+    normalOffset: 0,
+    initialSegmentLength: length,
+    initialAngle: Math.atan2(dy, dx),
+    poseCenterX: centerX,
+    poseCenterY: centerY,
+  };
+}
+
+/** Mirrors a body anchor to the opposite limb or opposite torso side for symmetric VFX placement. */
+export function mirrorBodyAnchor(
+  anchor: BodyVfxAnchor,
+  poses?: PoseLandmarkPoint[][],
+): BodyVfxAnchor {
+  if (anchor.torsoUv) {
+    return {
+      ...anchor,
+      torsoUv: { u: Math.max(0, Math.min(1, 1 - anchor.torsoUv.u)), v: anchor.torsoUv.v },
+      normalOffset: -anchor.normalOffset,
+    };
+  }
+  const mirroredSegment = MIRROR_BODY_SEGMENT[anchor.segment] ?? anchor.segment;
+  let initialAngle = anchor.initialAngle;
+  let initialSegmentLength = anchor.initialSegmentLength;
+  if (poses && poses.length > 0 && mirroredSegment !== anchor.segment) {
+    const def = POSE_BODY_SEGMENTS.find((s) => s.id === mirroredSegment);
+    const pose = poses[0];
+    if (def && pose) {
+      const s = pose[def.start];
+      const e = pose[def.end];
+      if (isVisiblePosePoint(s) && isVisiblePosePoint(e)) {
+        const len = Math.hypot(e.x - s.x, e.y - s.y);
+        if (len >= 6) {
+          initialSegmentLength = len;
+          initialAngle = Math.atan2(e.y - s.y, e.x - s.x);
+        }
+      }
+    }
+  }
+  return {
+    ...anchor,
+    segment: mirroredSegment,
+    normalOffset: -anchor.normalOffset,
+    initialAngle,
+    initialSegmentLength,
+  };
+}
 
 export function isBodyTrackableVfx(id: VfxId | null): boolean {
   if (!id) return false;
@@ -1293,8 +1472,12 @@ export function resolveBodyVfxAnchor(
     };
   }
   const segment = POSE_BODY_SEGMENTS.find((candidate) => candidate.id === anchor.segment);
-  const start = segment ? landmarks[segment.start] : undefined;
-  const end = segment ? landmarks[segment.end] : undefined;
+  const start = anchor.segment === 'head'
+    ? (isVisiblePosePoint(landmarks[7]) ? landmarks[7] : landmarks[3])
+    : (segment ? landmarks[segment.start] : undefined);
+  const end = anchor.segment === 'head'
+    ? (isVisiblePosePoint(landmarks[8]) ? landmarks[8] : landmarks[6])
+    : (segment ? landmarks[segment.end] : undefined);
   const center = getPoseCenter(landmarks);
   if (!isVisiblePosePoint(start) || !isVisiblePosePoint(end) || !center) return null;
 
@@ -1775,14 +1958,23 @@ function transformMarkPoint(point: { x: number; y: number }, mark: VfxMark, offs
 }
 
 function applyVfxTransform(ctx: CanvasRenderingContext2D, mark: VfxMark, target?: BodyVfxTarget | VfxSurfaceTarget): void {
+  const followRotation = mark.followRotation !== false;
+  const followScale = mark.followScale !== false;
   ctx.translate(target?.x ?? mark.x, target?.y ?? mark.y);
   const surfaceAffine = target?.affine ?? mark.affine;
-  if (surfaceAffine) {
+  if (surfaceAffine && followRotation && followScale) {
     const [a, b, c, d] = surfaceAffine;
     ctx.transform(a, b, c, d, 0, 0);
+  } else if (surfaceAffine && (followRotation || followScale)) {
+    const [a, b, c, d] = surfaceAffine;
+    const scaleX = Math.max(0.45, Math.min(2.2, Math.hypot(a, b)));
+    const scaleY = Math.max(0.45, Math.min(2.2, Math.hypot(c, d)));
+    const uniformScale = (scaleX + scaleY) * 0.5;
+    if (followRotation) ctx.rotate(Math.atan2(b, a));
+    if (followScale) ctx.scale(uniformScale, uniformScale);
   } else if (target) {
-    ctx.rotate(target.rotation);
-    ctx.scale(target.scale, target.scale);
+    if (followRotation) ctx.rotate(target.rotation);
+    if (followScale) ctx.scale(target.scale, target.scale);
   }
   ctx.rotate((mark.rotation ?? 0) * Math.PI / 180);
   ctx.scale(mark.flipX ? -1 : 1, mark.flipY ? -1 : 1);
@@ -7200,9 +7392,10 @@ export function drawVfxMarks(frame: VfxFrame): void {
     if (skipMochaIds?.has(sourceMark.id)) continue;
     const transform = getVfxMarkTransformAtTime(sourceMark, videoTime);
     const m = { ...sourceMark, ...transform };
-    const canUseTrackTargets = !sourceMark.mochaTrack && !hasVfxMotionKeyframes(sourceMark) && (!isStaticLockedWoundVfx(sourceMark.vfx) || !!sourceMark.bodyAnchor);
+    const canUseBodyTarget = isBodyAnchorLive(sourceMark);
+    const canUseTrackTargets = canUseBodyTarget || (!sourceMark.mochaTrack && !hasVfxMotionKeyframes(sourceMark) && !isStaticLockedWoundVfx(sourceMark.vfx));
     // AI Body Skeleton lock takes priority over flat optical patches so effects stay glued to moving people!
-    const bodyTarget = canUseTrackTargets ? bodyTargets?.get(sourceMark.id) : undefined;
+    const bodyTarget = canUseBodyTarget ? bodyTargets?.get(sourceMark.id) : undefined;
     const surfaceTarget = bodyTarget || !canUseTrackTargets ? undefined : surfaceTargets?.get(sourceMark.id);
     const activeTarget = bodyTarget ?? surfaceTarget;
     const keyframeVelocity = getVfxMarkVelocityAtTime(sourceMark, videoTime);
@@ -7277,6 +7470,12 @@ export function drawVfxMarks(frame: VfxFrame): void {
       }
     }
     ctx.save();
+    if (m.opacity !== undefined && m.opacity < 0.999) {
+      ctx.globalAlpha = Math.max(0.05, Math.min(1, m.opacity));
+    }
+    if (m.blendMode && m.blendMode !== 'normal') {
+      ctx.globalCompositeOperation = m.blendMode;
+    }
     applyVfxTransform(ctx, m, activeTarget);
     const realisticBlend = m.realisticBlend ?? frame.automaticEffectIntegration ?? true;
     switch (m.vfx) {
@@ -7462,8 +7661,9 @@ export function drawVfxMarks(frame: VfxFrame): void {
       }
       const selectedTransform = getVfxMarkTransformAtTime(selected, videoTime);
       const selectedMark = { ...selected, ...selectedTransform };
-      const canUseTrackTargets = !selected.mochaTrack && !hasVfxMotionKeyframes(selected) && (!isStaticLockedWoundVfx(selected.vfx) || !!selected.bodyAnchor);
-      const selectedBodyTarget = canUseTrackTargets ? bodyTargets?.get(selected.id) : undefined;
+      const canUseBodyTarget = isBodyAnchorLive(selected);
+      const canUseTrackTargets = canUseBodyTarget || (!selected.mochaTrack && !hasVfxMotionKeyframes(selected) && !isStaticLockedWoundVfx(selected.vfx));
+      const selectedBodyTarget = canUseBodyTarget ? bodyTargets?.get(selected.id) : undefined;
       const selectedSurfaceTarget = selectedBodyTarget || !canUseTrackTargets ? undefined : surfaceTargets?.get(selected.id);
       const selectedTarget = selectedBodyTarget ?? selectedSurfaceTarget;
       const selectionMark = selectedTarget

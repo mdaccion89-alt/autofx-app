@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type, Volume2, Flame, Eye, Sparkle } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
-import { ARTERIAL_BLOOD_WOUND_PRESETS, EYE_VFX_MODES, FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type EyeVfxMode, type FiringAngle, type HollywoodVfxPreset, type VfxId, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
+import { ARTERIAL_BLOOD_WOUND_PRESETS, BODY_ZONE_OPTIONS, EYE_VFX_MODES, FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type BodyZoneId, type EyeVfxMode, type FiringAngle, type HollywoodVfxPreset, type VfxBlendMode, type VfxId, type VfxLayerOrder, type VfxMark, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
 import { MUZZLE_CATEGORIES, filterMuzzlePresets, type MuzzleCategory, type MuzzlePreset500 } from '../fx/muzzlePresets';
 import { QUALITY_PRESETS, VIRTUAL_SCENES, type BackgroundChangerSettings, type QualityEnhancerSettings, type QualityPresetId, type VirtualSceneId } from '../fx/postProcessor';
 import { CINEMA_PACK_CATALOG, type CinemaPackId, type CinemaPackMeta, type CinemaPackSettings, type CinemaPacksState } from '../fx/cinemaPacks';
@@ -127,6 +127,25 @@ interface EffectsPanelProps {
   onToggleBodySkeletonOverlay: () => void;
   onLockSelectedMarkToBody: () => void;
   onUnlockSelectedMarkFromBody: () => void;
+  selectedMarkBodySettings: {
+    hasBodyAnchor: boolean;
+    layerOrder: VfxLayerOrder;
+    bodyOffsetX: number;
+    bodyOffsetY: number;
+    bodySmoothing: number;
+    followRotation: boolean;
+    followScale: boolean;
+    hybridPixelLock: boolean;
+    opacity: number;
+    blendMode: VfxBlendMode;
+  } | null;
+  bodyBakeBusy: boolean;
+  onSnapSelectedMarkToBodyZone: (zone: BodyZoneId) => void;
+  onUpdateSelectedMarkProps: (patch: Partial<VfxMark>) => void;
+  onMirrorSelectedMark: () => void;
+  onSnapSelectedMarkTiming: (edge: 'start' | 'end') => void;
+  onBakeBodyTrack: () => void;
+  onCancelBodyBake: () => void;
 }
 
 export type EffectsPanelTab = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio';
@@ -266,6 +285,14 @@ export default function EffectsPanel({
   onToggleBodySkeletonOverlay,
   onLockSelectedMarkToBody,
   onUnlockSelectedMarkFromBody,
+  selectedMarkBodySettings,
+  bodyBakeBusy,
+  onSnapSelectedMarkToBodyZone,
+  onUpdateSelectedMarkProps,
+  onMirrorSelectedMark,
+  onSnapSelectedMarkTiming,
+  onBakeBodyTrack,
+  onCancelBodyBake,
 }: EffectsPanelProps) {
   const tab = activeTab;
   const pngOverlayInputRef = useRef<HTMLInputElement | null>(null);
@@ -442,6 +469,199 @@ export default function EffectsPanel({
                     ? `Anclado al esqueleto real (${bodyLockZoneLabel}). Sigue posición, giro y escala aunque el personaje camine o gire.`
                     : 'Usa PoseLandmarker local (offline) para pegar el efecto al pecho, torso, brazos o piernas en vista previa y exportación.')}
                 </p>
+
+                {selectedMarkBodySettings && (
+                  <div className="mt-2.5 space-y-2.5 border-t border-emerald-400/25 pt-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[9px] font-bold uppercase tracking-wider text-cyan-200">10 Herramientas de Edición Corporal</span>
+                      <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[8px] font-semibold text-cyan-200">REAL</span>
+                    </div>
+
+                    {/* 1. Anclaje Anatómico por Zona (12 zonas) */}
+                    <div>
+                      <div className="mb-1 text-[9px] font-semibold uppercase tracking-wide text-gray-300">1. Zona del cuerpo (IA 33 pts)</div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {BODY_ZONE_OPTIONS.map((zone) => (
+                          <button
+                            key={zone.id}
+                            type="button"
+                            disabled={!hasVideo || bodyLockBusy || bodyBakeBusy}
+                            onClick={() => onSnapSelectedMarkToBodyZone(zone.id)}
+                            className="rounded border border-night-600 bg-night-900/80 px-1.5 py-1 text-[9px] font-medium text-gray-200 transition hover:border-emerald-400/60 hover:bg-emerald-500/15 hover:text-white disabled:opacity-40"
+                          >
+                            {zone.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 2. Capa Forzada (Siempre encima / Auto / Detrás) */}
+                    <div>
+                      <div className="mb-1 text-[9px] font-semibold uppercase tracking-wide text-gray-300">2. Capa sobre el personaje</div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {([
+                          { id: 'front' as const, label: 'Encima' },
+                          { id: 'auto' as const, label: 'Auto' },
+                          { id: 'back' as const, label: 'Detrás' },
+                        ]).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            aria-pressed={selectedMarkBodySettings.layerOrder === opt.id}
+                            onClick={() => onUpdateSelectedMarkProps({ layerOrder: opt.id })}
+                            className={`rounded border px-1.5 py-1 text-[9px] font-semibold transition ${
+                              selectedMarkBodySettings.layerOrder === opt.id
+                                ? 'border-emerald-300 bg-emerald-500/25 text-white'
+                                : 'border-night-600 bg-night-900/80 text-gray-300 hover:border-emerald-400/40'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 3. Ajuste fino anclado (Offset X/Y + D-pad) */}
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-[9px] font-semibold uppercase tracking-wide text-gray-300">
+                        <span>3. Ajuste fino sin soltar</span>
+                        <span className="font-mono tabular-nums text-cyan-200">
+                          {selectedMarkBodySettings.bodyOffsetX}px, {selectedMarkBodySettings.bodyOffsetY}px
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1">
+                        <button type="button" onClick={() => onUpdateSelectedMarkProps({ bodyOffsetX: selectedMarkBodySettings.bodyOffsetX - 6 })} className="rounded border border-night-600 bg-night-900/80 py-1 text-[10px] text-gray-200 hover:border-cyan-400/60" title="Mover izquierda">←</button>
+                        <button type="button" onClick={() => onUpdateSelectedMarkProps({ bodyOffsetY: selectedMarkBodySettings.bodyOffsetY - 6 })} className="rounded border border-night-600 bg-night-900/80 py-1 text-[10px] text-gray-200 hover:border-cyan-400/60" title="Mover arriba">↑</button>
+                        <button type="button" onClick={() => onUpdateSelectedMarkProps({ bodyOffsetY: selectedMarkBodySettings.bodyOffsetY + 6 })} className="rounded border border-night-600 bg-night-900/80 py-1 text-[10px] text-gray-200 hover:border-cyan-400/60" title="Mover abajo">↓</button>
+                        <button type="button" onClick={() => onUpdateSelectedMarkProps({ bodyOffsetX: selectedMarkBodySettings.bodyOffsetX + 6 })} className="rounded border border-night-600 bg-night-900/80 py-1 text-[10px] text-gray-200 hover:border-cyan-400/60" title="Mover derecha">→</button>
+                        <button type="button" onClick={() => onUpdateSelectedMarkProps({ bodyOffsetX: 0, bodyOffsetY: 0 })} className="rounded border border-night-600 bg-night-900/80 py-1 text-[9px] text-amber-200 hover:border-amber-400/60" title="Re-centrar en hueso">⟲</button>
+                      </div>
+                    </div>
+
+                    {/* 4. Estabilizador anti-temblor */}
+                    <label className="block">
+                      <span className="mb-0.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-wide text-gray-300">
+                        <span>4. Estabilizador (anti-temblor)</span>
+                        <span className="font-mono tabular-nums text-emerald-200">{Math.round(selectedMarkBodySettings.bodySmoothing * 100)}%</span>
+                      </span>
+                      <input
+                        type="range"
+                        min="0"
+                        max="0.92"
+                        step="0.04"
+                        value={selectedMarkBodySettings.bodySmoothing}
+                        onChange={(e) => onUpdateSelectedMarkProps({ bodySmoothing: Number(e.target.value) })}
+                        className="w-full accent-emerald-400"
+                      />
+                    </label>
+
+                    {/* 5 & 6. Bloquear giro/escala + Refuerzo híbrido píxel */}
+                    <div>
+                      <div className="mb-1 text-[9px] font-semibold uppercase tracking-wide text-gray-300">5–6. Seguimiento de giro, escala y píxel</div>
+                      <div className="grid grid-cols-3 gap-1">
+                        <button
+                          type="button"
+                          aria-pressed={selectedMarkBodySettings.followRotation}
+                          onClick={() => onUpdateSelectedMarkProps({ followRotation: !selectedMarkBodySettings.followRotation })}
+                          className={`rounded border px-1 py-1 text-[9px] font-semibold transition ${selectedMarkBodySettings.followRotation ? 'border-cyan-300 bg-cyan-500/20 text-cyan-100' : 'border-night-600 bg-night-900/80 text-gray-400'}`}
+                        >
+                          Giro {selectedMarkBodySettings.followRotation ? 'ON' : 'OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={selectedMarkBodySettings.followScale}
+                          onClick={() => onUpdateSelectedMarkProps({ followScale: !selectedMarkBodySettings.followScale })}
+                          className={`rounded border px-1 py-1 text-[9px] font-semibold transition ${selectedMarkBodySettings.followScale ? 'border-cyan-300 bg-cyan-500/20 text-cyan-100' : 'border-night-600 bg-night-900/80 text-gray-400'}`}
+                        >
+                          Escala {selectedMarkBodySettings.followScale ? 'ON' : 'OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={selectedMarkBodySettings.hybridPixelLock}
+                          onClick={() => onUpdateSelectedMarkProps({ hybridPixelLock: !selectedMarkBodySettings.hybridPixelLock })}
+                          className={`rounded border px-1 py-1 text-[9px] font-semibold transition ${selectedMarkBodySettings.hybridPixelLock ? 'border-emerald-300 bg-emerald-500/20 text-emerald-100' : 'border-night-600 bg-night-900/80 text-gray-400'}`}
+                        >
+                          Híbrido {selectedMarkBodySettings.hybridPixelLock ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 7. Opacidad y Modo de mezcla real */}
+                    <div className="space-y-1.5">
+                      <label className="block">
+                        <span className="mb-0.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-wide text-gray-300">
+                          <span>7. Opacidad y mezcla realista</span>
+                          <span className="font-mono tabular-nums text-cyan-200">{Math.round(selectedMarkBodySettings.opacity * 100)}%</span>
+                        </span>
+                        <input
+                          type="range"
+                          min="0.05"
+                          max="1"
+                          step="0.05"
+                          value={selectedMarkBodySettings.opacity}
+                          onChange={(e) => onUpdateSelectedMarkProps({ opacity: Number(e.target.value) })}
+                          className="w-full accent-cyan-400"
+                        />
+                      </label>
+                      <select
+                        value={selectedMarkBodySettings.blendMode}
+                        onChange={(e) => onUpdateSelectedMarkProps({ blendMode: e.target.value as VfxBlendMode })}
+                        aria-label="Modo de mezcla del efecto"
+                        className="w-full rounded border border-night-600 bg-night-950 px-2 py-1 text-[10px] text-gray-100 focus:border-cyan-400 focus:outline-none"
+                      >
+                        <option value="normal">Normal (Directo)</option>
+                        <option value="multiply">Multiplicar (Sangre/Sombra en tela)</option>
+                        <option value="screen">Trama (Fuego/Brillo limpio)</option>
+                        <option value="lighter">Sumar (Energía/Destello intenso)</option>
+                        <option value="overlay">Superponer (Integración contraste)</option>
+                        <option value="soft-light">Luz suave (Piel/Textura natural)</option>
+                      </select>
+                    </div>
+
+                    {/* 8. Espejar / Duplicar al lado opuesto */}
+                    <div className="grid grid-cols-1 gap-1">
+                      <div className="text-[9px] font-semibold uppercase tracking-wide text-gray-300">8. Simetría corporal</div>
+                      <button
+                        type="button"
+                        disabled={!selectedMarkBodySettings.hasBodyAnchor || bodyBakeBusy}
+                        onClick={onMirrorSelectedMark}
+                        className="rounded border border-violet-400/45 bg-violet-500/15 px-2 py-1.5 text-[10px] font-semibold text-violet-100 transition hover:bg-violet-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        ⇄ Espejar y duplicar al lado opuesto
+                      </button>
+                    </div>
+
+                    {/* 9. Ajuste exacto al cabezal */}
+                    <div>
+                      <div className="mb-1 text-[9px] font-semibold uppercase tracking-wide text-gray-300">9. Recorte al cabezal actual</div>
+                      <div className="grid grid-cols-2 gap-1">
+                        <button type="button" onClick={() => onSnapSelectedMarkTiming('start')} className="rounded border border-night-600 bg-night-900/80 px-2 py-1 text-[9px] font-semibold text-gray-200 hover:border-cyan-400/50">
+                          ⇥ Iniciar aquí
+                        </button>
+                        <button type="button" onClick={() => onSnapSelectedMarkTiming('end')} className="rounded border border-night-600 bg-night-900/80 px-2 py-1 text-[9px] font-semibold text-gray-200 hover:border-cyan-400/50">
+                          ⇤ Terminar aquí
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 10. Hornear rastreo a keyframes editables */}
+                    <div>
+                      <div className="mb-1 text-[9px] font-semibold uppercase tracking-wide text-gray-300">10. Congelar rastreo (Anti-fallo)</div>
+                      <button
+                        type="button"
+                        disabled={!hasVideo || (!selectedMarkBodySettings.hasBodyAnchor && !bodyBakeBusy)}
+                        onClick={bodyBakeBusy ? onCancelBodyBake : onBakeBodyTrack}
+                        className={`w-full rounded border px-2 py-1.5 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                          bodyBakeBusy
+                            ? 'border-rose-400/60 bg-rose-500/20 text-rose-100'
+                            : 'border-amber-300/50 bg-amber-400/15 text-amber-100 hover:bg-amber-400/25'
+                        }`}
+                      >
+                        {bodyBakeBusy ? '✕ Cancelar horneado' : '🔒 Hornear cuerpo a Keyframes'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
               <button type="button" onClick={autoTrackBusy ? onCancelAutoTrack : onAutoTrackSelectedMark} disabled={!autoTrackBusy && !canAutoTrackSelectedMark} className="rounded-md border border-emerald-300/40 bg-emerald-500/10 px-3 py-2 text-left text-xs font-semibold text-emerald-100 transition enabled:hover:border-emerald-200 enabled:hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45">
                 {autoTrackBusy ? '✕ Cancelar AUTO VFX' : '⚡ Fijar al objetivo (AUTO VFX 4×4)'}

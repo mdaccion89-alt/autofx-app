@@ -190,10 +190,17 @@ export function classifyVfxDepthPlane(
   depthEstimate?: DepthEstimate | null,
   canvasWidth = 1280,
   canvasHeight = 720,
+  livePosition?: { x: number; y: number } | null,
 ): DepthPlane {
+  if (mark?.layerOrder === 'front') return 'foreground';
+  if (mark?.layerOrder === 'back') return 'background';
+  // Keep body-locked effects reliably on top of the actor cutout unless explicitly sent behind.
+  if (mark?.bodyAnchor) return 'foreground';
+  const sampleX = livePosition?.x ?? mark?.x ?? canvasWidth * 0.5;
+  const sampleY = livePosition?.y ?? mark?.y ?? canvasHeight * 0.5;
   if (vfx === 'bulletHole') {
     if (depthEstimate?.subjectMaskPresent && mark) {
-      const localDepth = sampleDepthAt(depthEstimate, mark.x, mark.y, canvasWidth, canvasHeight);
+      const localDepth = sampleDepthAt(depthEstimate, sampleX, sampleY, canvasWidth, canvasHeight);
       return localDepth >= depthEstimate.subjectDepth - 0.18 ? 'foreground' : 'background';
     }
     return 'foreground';
@@ -205,7 +212,7 @@ export function classifyVfxDepthPlane(
     return 'foreground';
   }
   if (depthEstimate && mark) {
-    const localDepth = sampleDepthAt(depthEstimate, mark.x, mark.y, canvasWidth, canvasHeight);
+    const localDepth = sampleDepthAt(depthEstimate, sampleX, sampleY, canvasWidth, canvasHeight);
     if (localDepth >= depthEstimate.subjectDepth - 0.14) return 'foreground';
     return 'midground';
   }
