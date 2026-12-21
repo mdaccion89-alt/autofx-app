@@ -847,6 +847,30 @@ function seekVideoTo(video: HTMLVideoElement, time: number): Promise<void> {
   });
 }
 
+function seekVideoFrameNonBlocking(video: HTMLVideoElement, time: number, signal: AbortSignal, timeoutMs = 650): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  if (video.readyState >= 2 && Math.abs(video.currentTime - time) < 0.004) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      video.removeEventListener('seeked', done);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timeout = window.setTimeout(done, timeoutMs);
+    video.addEventListener('seeked', done, { once: true });
+    signal.addEventListener('abort', done, { once: true });
+    try {
+      video.currentTime = time;
+    } catch {
+      done();
+    }
+  });
+}
+
 async function analyzeMediaElementAudioPeaks(videoUrl: string, duration: number): Promise<TimedPeak[]> {
   if (typeof window === 'undefined' || typeof window.AudioContext === 'undefined' || !videoUrl) return [];
   const context = new window.AudioContext();
@@ -1087,6 +1111,7 @@ export default function App() {
   const mochaEffectCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mochaWarpCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mochaLastUiSyncRef = useRef(0);
+  const mochaTrackAbortRef = useRef<AbortController | null>(null);
   const mochaDraggingCornerRef = useRef<{ markId: number; cornerIndex: number; pointerId: number } | null>(null);
   const [bodyLockBusy, setBodyLockBusy] = useState(false);
   const [bodyLockStatus, setBodyLockStatus] = useState('');
@@ -1400,6 +1425,7 @@ export default function App() {
 
   useEffect(() => () => {
     autoTrackAbortControllerRef.current?.abort();
+    mochaTrackAbortRef.current?.abort();
     if (autoEditToastTimerRef.current !== null) window.clearTimeout(autoEditToastTimerRef.current);
     if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     projectMediaRef.current.forEach((item) => URL.revokeObjectURL(item.url));
@@ -1770,7 +1796,7 @@ export default function App() {
       const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes' || activeVfxRef.current === 'eyeVfx'
         || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle')
         || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
-      if (!autoTrackBusyRef.current && faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
+      if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
         lastFaceVideoFrameTimeRef.current = time;
         faceVideoFrameCountRef.current += 1;
         const shouldInferFace = (faceVideoFrameCountRef.current - 1) % 3 === 0;
@@ -1812,7 +1838,7 @@ export default function App() {
       const poseDetectionNeeded = isBodyTrackableVfx(activeVfxRef.current)
         || showBodySkeletonOverlayRef.current
         || marksRef.current.some((mark) => (!!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx)) && time >= mark.time);
-      if (!autoTrackBusyRef.current && poseDetectionNeeded && poseLandmarkerRef.current && time !== lastPoseInferenceTimeRef.current) {
+      if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && poseDetectionNeeded && poseLandmarkerRef.current && time !== lastPoseInferenceTimeRef.current) {
         lastPoseInferenceTimeRef.current = time;
         poseInferenceFrameRef.current += 1;
         try {
@@ -1847,7 +1873,7 @@ export default function App() {
       const subjectEffectNeeded = backgroundChangerRef.current.enabled
         || isSubjectPipelineEffect(activeVfxRef.current)
         || marksRef.current.some((mark) => isSubjectPipelineEffect(mark.vfx) && time >= mark.time);
-      if (subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
+      if (!mochaTrackAbortRef.current && subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
         lastSubjectInferenceTimeRef.current = time;
         subjectInferenceFrameRef.current += 1;
         const shouldInferSubject = (subjectInferenceFrameRef.current - 1) % 3 === 0;
@@ -2101,9 +2127,9 @@ export default function App() {
         return cleanCanvas;
       };
 
-      // Step Mocha Pro planar tracking synced with requestAnimationFrame (clean video frame, zero shake/zoom/VFX, zero per-frame React choke)
+      // Step Mocha Pro planar tracking only if NOT driven by the deterministic non-blocking stepper
       const activeMochaId = mochaTrackingMarkIdRef.current;
-      if (activeMochaId !== null && !isExportingRef.current) {
+      if (activeMochaId !== null && !mochaTrackAbortRef.current && !isExportingRef.current) {
         const cv = getLoadedOpenCv();
         const session = mochaSessionsRef.current.get(activeMochaId);
         const clipEnd = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
@@ -2196,7 +2222,7 @@ export default function App() {
         const target = surfaceTargetsRef.current.get(mark.id);
         if (target) surfaceTargets.set(mark.id, target);
       }
-      const shouldTrack = !autoTrackBusyRef.current && marksRef.current.some(
+      const shouldTrack = !autoTrackBusyRef.current && !mochaTrackAbortRef.current && marksRef.current.some(
         (mark) => !mark.mochaTrack && (usesMotionTracking(mark) || (!hasVfxMotionKeyframes(mark) && isOpticalSurfaceTrackableVfx(mark.vfx)))
           && time >= mark.time
           && time <= mark.time + (mark.duration ?? Number.POSITIVE_INFINITY),
@@ -4171,6 +4197,8 @@ export default function App() {
   );
 
   const clearVfxMarks = () => {
+    mochaTrackAbortRef.current?.abort();
+    mochaTrackAbortRef.current = null;
     mochaSessionsRef.current.forEach((session) => disposeMochaSession(session));
     mochaSessionsRef.current.clear();
     mochaTrackingMarkIdRef.current = null;
@@ -4376,78 +4404,205 @@ export default function App() {
   }, [captureCleanFrameCanvasNow, ensureMochaOpenCvLoaded]);
 
   const startMochaTrack = useCallback(async () => {
+    if (mochaTrackAbortRef.current) {
+      mochaTrackAbortRef.current.abort();
+      return;
+    }
     const selectedId = selectedVfxMarkIdRef.current;
     const video = videoRef.current;
     if (selectedId === null || !video) return;
     const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
     if (!mark?.mochaTrack) return;
-    const cleanCanvas = captureCleanFrameCanvasNow();
-    if (!cleanCanvas) {
-      setMochaStatusMessage('No hay frame de video disponible para iniciar el tracking.');
-      return;
+
+    const clipEnd = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Math.max(duration || 0, mark.time + 1);
+    const maxDur = mark.duration ?? Math.max(0.2, clipEnd - mark.time);
+    const markEndTime = Math.min(clipEnd - 0.02, Math.max(mark.time + 0.15, mark.time + maxDur));
+    // If playhead is parked at the end, rewind to anchorTime automatically so Track always runs cleanly
+    let startTime = video.currentTime;
+    if (startTime >= markEndTime - 0.06 || startTime >= clipEnd - 0.08) {
+      startTime = Math.max(0, Math.min(markEndTime - 0.08, mark.mochaTrack.anchorTime));
     }
 
-    // Use OpenCV.js if already loaded (or give it a brief moment), otherwise seamlessly fall back to pure-JS planar tracking!
-    const cv = getLoadedOpenCv();
-    if (!cv) {
-      void ensureMochaOpenCvLoaded();
-    }
+    const controller = new AbortController();
+    mochaTrackAbortRef.current = controller;
+    video.pause();
+    setIsPlaying(false);
 
-    let session = mochaSessionsRef.current.get(selectedId);
-    const engineMismatch = !!session && !!cv && session.engine !== 'opencv';
-    if (!session || engineMismatch || Math.abs(session.lastTime - video.currentTime) > 0.12) {
-      if (session) disposeMochaSession(session);
-      const baseQuad = interpolateMochaQuad(mark.mochaTrack, video.currentTime);
-      const init = initMochaOpenCvSession(cv, cleanCanvas, baseQuad, video.currentTime);
-      if (!init.session) {
-        setMochaStatusMessage(init.error ?? 'No se encontraron puntos suficientes para rastrear.');
-        setVfxMarks((previous) => previous.map((candidate) => (
-          candidate.id === selectedId && candidate.mochaTrack
-            ? { ...candidate, mochaTrack: { ...candidate.mochaTrack, status: 'lost', trackedPoints: init.pointCount, lostReason: init.error } }
-            : candidate
-        )));
+    try {
+      await seekVideoFrameNonBlocking(video, startTime, controller.signal, 750);
+      if (controller.signal.aborted) return;
+
+      const cleanCanvas = captureCleanFrameCanvasNow();
+      if (!cleanCanvas) {
+        setMochaStatusMessage('No hay frame de video disponible para iniciar el tracking.');
         return;
       }
-      session = init.session;
-      mochaSessionsRef.current.set(selectedId, session);
-    }
 
-    mochaLastUiSyncRef.current = performance.now();
-    mochaTrackingMarkIdRef.current = selectedId;
-    setMochaTrackingMarkId(selectedId);
-    setMochaStatusMessage(
-      `Tracking ${session.engine === 'opencv' ? 'OpenCV.js' : 'JS Planar'} activo (${session.prevPts.length} puntos LK · RANSAC)...`,
-    );
-    const nextRecord: MochaTrackRecord = {
-      ...mark.mochaTrack,
-      status: 'tracking',
-      lostReason: undefined,
-      engine: session.engine,
-      trackedPoints: session.prevPts.length,
-    };
-    mark.mochaTrack = nextRecord;
-    setVfxMarks((previous) => previous.map((candidate) => (
-      candidate.id === selectedId && candidate.mochaTrack
-        ? { ...candidate, mochaTrack: nextRecord }
-        : candidate
-    )));
-    try {
-      await video.play();
-      setIsPlaying(true);
-    } catch {
-      setMochaStatusMessage('Reproduce el video manualmente o pulsa Play para avanzar el tracking.');
+      // Use OpenCV.js immediately if already loaded; otherwise track instantly with the fast offline JS engine (never block!)
+      const cv = getLoadedOpenCv();
+      if (!cv && mochaOpenCvStatus === 'idle') {
+        void ensureMochaOpenCvLoaded();
+      }
+
+      let session = mochaSessionsRef.current.get(selectedId);
+      const engineMismatch = !!session && !!cv && session.engine !== 'opencv';
+      if (!session || engineMismatch || Math.abs(session.lastTime - startTime) > 0.12) {
+        if (session) disposeMochaSession(session);
+        const baseQuad = interpolateMochaQuad(mark.mochaTrack, startTime);
+        const init = initMochaOpenCvSession(cv, cleanCanvas, baseQuad, startTime);
+        if (!init.session) {
+          setMochaStatusMessage(init.error ?? 'No se encontraron puntos suficientes para rastrear.');
+          setVfxMarks((previous) => previous.map((candidate) => (
+            candidate.id === selectedId && candidate.mochaTrack
+              ? { ...candidate, mochaTrack: { ...candidate.mochaTrack, status: 'lost', trackedPoints: init.pointCount, lostReason: init.error } }
+              : candidate
+          )));
+          return;
+        }
+        session = init.session;
+        mochaSessionsRef.current.set(selectedId, session);
+      }
+
+      const engineLabel = session.engine === 'opencv' ? 'OpenCV.js' : 'JS Planar';
+      mochaTrackingMarkIdRef.current = selectedId;
+      setMochaTrackingMarkId(selectedId);
+      mochaLastUiSyncRef.current = performance.now();
+
+      // Build sorted keyframe array once without sorting on every frame
+      const baseRecord = mark.mochaTrack;
+      const keyframes = baseRecord.keyframes
+        .filter((kf) => kf.time < startTime - 0.015)
+        .sort((a, b) => a.time - b.time);
+      const anchorQuad = session.currentQuad.map((p) => ({
+        x: p.x / session!.scaleX,
+        y: p.y / session!.scaleY,
+      })) as MochaQuad;
+      keyframes.push({
+        time: startTime,
+        quad: anchorQuad,
+        trackedPoints: session.prevPts.length,
+      });
+
+      const commitRecord = (status: MochaTrackRecord['status'], trackedPoints: number, lastPoints?: MochaPoint[], lostReason?: string) => {
+        const nextRecord: MochaTrackRecord = {
+          ...baseRecord,
+          status,
+          trackedPoints,
+          engine: session!.engine,
+          lastPoints,
+          lostReason,
+          keyframes: keyframes.slice(),
+        };
+        const live = marksRef.current.find((c) => c.id === selectedId);
+        if (live) live.mochaTrack = nextRecord;
+        setVfxMarks((previous) => previous.map((candidate) => (
+          candidate.id === selectedId ? { ...candidate, mochaTrack: nextRecord } : candidate
+        )));
+        return nextRecord;
+      };
+
+      commitRecord('tracking', session.prevPts.length);
+      setMochaStatusMessage(`Tracking ${engineLabel} · 0% · ${session.prevPts.length} puntos`);
+
+      // Deterministic frame stepping (15 Hz keyframes interpolated smoothly at 60 FPS) prevents skipped frames & UI freezes
+      const stepSec = 1 / 15;
+      const endTime = Math.max(startTime + stepSec, Math.min(clipEnd - 0.02, markEndTime));
+      const totalDuration = Math.max(0.05, endTime - startTime);
+      let lost = false;
+      let lostReason = '';
+      let lastPoints: MochaPoint[] = [];
+      let lastCount = session.prevPts.length;
+      let prevSampleTime = startTime;
+
+      for (let t = startTime + stepSec; t <= endTime + 0.001; t += stepSec) {
+        if (controller.signal.aborted) break;
+        const clampedT = Math.min(endTime, t);
+        if (clampedT <= prevSampleTime + 0.004) break;
+        prevSampleTime = clampedT;
+
+        await seekVideoFrameNonBlocking(video, clampedT, controller.signal, 650);
+        if (controller.signal.aborted) break;
+
+        const frameCanvas = captureCleanFrameCanvasNow();
+        if (!frameCanvas) continue;
+
+        const liveCv = getLoadedOpenCv();
+        const step = stepMochaOpenCvSession(liveCv, frameCanvas, session, clampedT);
+        lastCount = step.trackedPoints;
+        lastPoints = step.points;
+
+        if (step.lost) {
+          lost = true;
+          lostReason = step.reason ?? 'Se perdieron los puntos de tracking. Vuelve a dibujar el cuadro.';
+          break;
+        }
+
+        const newQuad = step.quad.map((p) => ({ x: p.x, y: p.y })) as MochaQuad;
+        const tail = keyframes[keyframes.length - 1];
+        if (tail && Math.abs(tail.time - clampedT) < 0.012) {
+          keyframes[keyframes.length - 1] = { time: clampedT, quad: newQuad, trackedPoints: step.trackedPoints };
+        } else {
+          keyframes.push({ time: clampedT, quad: newQuad, trackedPoints: step.trackedPoints });
+        }
+
+        const nowMs = performance.now();
+        if (nowMs - mochaLastUiSyncRef.current > 180) {
+          mochaLastUiSyncRef.current = nowMs;
+          const pct = Math.min(99, Math.round(((clampedT - startTime) / totalDuration) * 100));
+          setCurrentTime(clampedT);
+          commitRecord('tracking', step.trackedPoints, step.points);
+          setMochaStatusMessage(
+            `Tracking ${step.engine === 'opencv' ? 'OpenCV.js' : 'JS Planar'} · ${pct}% · ${step.trackedPoints} puntos · ${keyframes.length} frames`,
+          );
+          renderDirtyRef.current = true;
+        }
+
+        // Yield to the browser event loop every frame so Stop button and UI never freeze!
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      }
+
+      if (controller.signal.aborted) {
+        const finalRec = commitRecord('paused', lastCount, lastPoints);
+        setMochaStatusMessage(`Tracking detenido (${finalRec.keyframes.length} frames guardados).`);
+      } else if (lost) {
+        commitRecord('lost', lastCount, lastPoints, lostReason);
+        setMochaStatusMessage(lostReason);
+      } else {
+        const finalRec = commitRecord('paused', lastCount, lastPoints);
+        setCurrentTime(Math.min(endTime, prevSampleTime));
+        setMochaStatusMessage(
+          `Tracking completado (${finalRec.keyframes.length} frames · ${finalRec.engine === 'opencv' ? 'OpenCV.js' : 'JS Planar'}).`,
+        );
+      }
+      renderDirtyRef.current = true;
+    } finally {
+      if (mochaTrackAbortRef.current === controller) {
+        mochaTrackAbortRef.current = null;
+      }
+      if (mochaTrackingMarkIdRef.current === selectedId) {
+        mochaTrackingMarkIdRef.current = null;
+        setMochaTrackingMarkId(null);
+      }
+      const existingSession = mochaSessionsRef.current.get(selectedId);
+      if (existingSession) {
+        disposeMochaSession(existingSession);
+        mochaSessionsRef.current.delete(selectedId);
+      }
+      renderDirtyRef.current = true;
     }
-    renderDirtyRef.current = true;
-  }, [captureCleanFrameCanvasNow, ensureMochaOpenCvLoaded]);
+  }, [captureCleanFrameCanvasNow, duration, ensureMochaOpenCvLoaded, mochaOpenCvStatus]);
 
   const stopMochaTrack = useCallback(() => {
     const activeId = mochaTrackingMarkIdRef.current;
     const video = videoRef.current;
+    if (mochaTrackAbortRef.current) {
+      mochaTrackAbortRef.current.abort();
+    }
     if (video) {
       video.pause();
       setIsPlaying(false);
     }
-    if (activeId !== null) {
+    if (activeId !== null && !mochaTrackAbortRef.current) {
       const session = mochaSessionsRef.current.get(activeId);
       if (session) {
         disposeMochaSession(session);
@@ -4477,6 +4632,10 @@ export default function App() {
   const clearMochaTrack = useCallback(() => {
     const selectedId = selectedVfxMarkIdRef.current;
     if (selectedId === null) return;
+    if (mochaTrackingMarkIdRef.current === selectedId && mochaTrackAbortRef.current) {
+      mochaTrackAbortRef.current.abort();
+      mochaTrackAbortRef.current = null;
+    }
     const session = mochaSessionsRef.current.get(selectedId);
     if (session) {
       disposeMochaSession(session);

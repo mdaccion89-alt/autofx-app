@@ -115,12 +115,32 @@ export const OPENCV_CDN_URLS: ReadonlyArray<{ url: string; crossOrigin?: string 
 
 export const OPENCV_CDN_URL = OPENCV_CDN_URLS[0]!.url;
 
-const TRACK_MAX_WIDTH = 640;
+const OPENCV_TRACK_MAX_WIDTH = 480;
+const JS_TRACK_MAX_WIDTH = 420;
+const LK_HALF_WIN = 4;
+const LK_WIN_LEN = (LK_HALF_WIN * 2 + 1) * (LK_HALF_WIN * 2 + 1);
+const MAX_TRANSIENT_MISSES = 3;
 
 let cachedCv: OpenCvModule | null = null;
 let loadPromise: Promise<OpenCvModule> | null = null;
 let workCanvas: HTMLCanvasElement | null = null;
 let workMaskCanvas: HTMLCanvasElement | null = null;
+let warpInputCanvas: HTMLCanvasElement | null = null;
+let fallbackCropCanvas: HTMLCanvasElement | null = null;
+// Reusable typed-array scratch buffers keep pure-JS LK tracking allocation-free per frame.
+const lkPatchBuf = new Float32Array(LK_WIN_LEN);
+const lkIxBuf = new Float32Array(LK_WIN_LEN);
+const lkIyBuf = new Float32Array(LK_WIN_LEN);
+
+function disposeCvObject(obj: unknown): void {
+  if (obj && typeof (obj as { delete?: () => void }).delete === 'function') {
+    try {
+      (obj as { delete: () => void }).delete();
+    } catch {
+      // ignore already-freed Emscripten handle
+    }
+  }
+}
 
 function isOpenCvReady(candidate: unknown): candidate is OpenCvModule {
   return !!candidate
@@ -133,7 +153,7 @@ function isOpenCvReady(candidate: unknown): candidate is OpenCvModule {
     && typeof (candidate as OpenCvModule).getPerspectiveTransform === 'function';
 }
 
-function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 24000): Promise<OpenCvModule> {
+function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 10000): Promise<OpenCvModule> {
   return new Promise<OpenCvModule>((resolve, reject) => {
     if (typeof document === 'undefined') {
       reject(new Error('OpenCV.js requiere navegador.'));
@@ -143,10 +163,13 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 2400
     let settled = false;
     let pollId: number | null = null;
     let timeoutId: number | null = null;
+    let factoryTriggered = false;
 
     const cleanup = () => {
       if (pollId !== null) window.clearInterval(pollId);
       if (timeoutId !== null) window.clearTimeout(timeoutId);
+      pollId = null;
+      timeoutId = null;
     };
     const finish = (cv: OpenCvModule) => {
       if (settled) return;
@@ -155,10 +178,11 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 2400
       cachedCv = cv;
       resolve(cv);
     };
-    const fail = (message: string) => {
+    const fail = (message: string, removeScript?: HTMLScriptElement) => {
       if (settled) return;
       settled = true;
       cleanup();
+      if (removeScript?.parentNode) removeScript.parentNode.removeChild(removeScript);
       reject(new Error(message));
     };
 
@@ -168,7 +192,8 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 2400
         finish(candidate);
         return true;
       }
-      if (typeof candidate === 'function') {
+      if (typeof candidate === 'function' && !factoryTriggered) {
+        factoryTriggered = true;
         try {
           const maybePromise = candidate();
           if (maybePromise && typeof maybePromise.then === 'function') {
@@ -181,7 +206,7 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 2400
             return true;
           }
         } catch {
-          // keep polling until runtime finishes booting
+          factoryTriggered = false;
         }
       }
       return false;
@@ -189,13 +214,19 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 2400
 
     if (checkReady()) return;
 
-    timeoutId = window.setTimeout(() => {
-      fail(`Tiempo de espera agotado al cargar OpenCV.js (${url}).`);
-    }, timeoutMs);
-
     const existing = Array.from(document.querySelectorAll<HTMLScriptElement>('script[data-autofx-opencv="1"]'))
       .find((el) => el.src === url);
-    const script = existing ?? document.createElement('script');
+    if (existing && existing.getAttribute('data-autofx-opencv-failed') === '1') {
+      existing.parentNode?.removeChild(existing);
+    }
+    const activeExisting = Array.from(document.querySelectorAll<HTMLScriptElement>('script[data-autofx-opencv="1"]'))
+      .find((el) => el.src === url);
+    const script = activeExisting ?? document.createElement('script');
+
+    timeoutId = window.setTimeout(() => {
+      script.setAttribute('data-autofx-opencv-failed', '1');
+      fail(`Tiempo de espera agotado al cargar OpenCV.js (${url}).`, script);
+    }, timeoutMs);
 
     const startPolling = () => {
       if (checkReady()) return;
@@ -206,17 +237,20 @@ function loadSingleOpenCvUrl(url: string, crossOrigin?: string, timeoutMs = 2400
           checkReady();
         };
       }
-      pollId = window.setInterval(() => {
-        checkReady();
-      }, 60);
+      if (pollId === null) {
+        pollId = window.setInterval(() => {
+          checkReady();
+        }, 80);
+      }
     };
 
     script.addEventListener('load', startPolling, { once: true });
     script.addEventListener('error', () => {
-      fail(`No se pudo descargar OpenCV.js desde ${url}.`);
+      script.setAttribute('data-autofx-opencv-failed', '1');
+      fail(`No se pudo descargar OpenCV.js desde ${url}.`, script);
     }, { once: true });
 
-    if (existing) {
+    if (activeExisting) {
       startPolling();
       return;
     }
@@ -378,7 +412,7 @@ export function interpolateMochaQuad(record: MochaTrackRecord, time: number): Mo
   return kfs[kfs.length - 1]!.quad;
 }
 
-function getWorkCanvas(source: HTMLCanvasElement, maxWidth = TRACK_MAX_WIDTH): {
+function getWorkCanvas(source: HTMLCanvasElement, maxWidth = OPENCV_TRACK_MAX_WIDTH): {
   canvas: HTMLCanvasElement;
   scaleX: number;
   scaleY: number;
@@ -470,8 +504,8 @@ function detectOpenCvFeaturesInQuad(
   const corners = new cv.Mat();
   try {
     cv.cvtColor(maskRgba, mask, cv.COLOR_RGBA2GRAY);
-    // First pass: crisp high-contrast Shi-Tomasi features
-    cv.goodFeaturesToTrack(gray, corners, 180, 0.01, 4, mask);
+    // First pass: crisp high-contrast Shi-Tomasi features (capped at 85 for fast smooth LK)
+    cv.goodFeaturesToTrack(gray, corners, 85, 0.01, 5, mask);
     let pts: MochaPoint[] = [];
     for (let i = 0; i < corners.rows; i += 1) {
       const px = corners.data32F[i * 2];
@@ -479,8 +513,8 @@ function detectOpenCvFeaturesInQuad(
       if (Number.isFinite(px) && Number.isFinite(py)) pts.push({ x: px, y: py });
     }
     // Second pass with relaxed threshold for smoother clothing/skin surfaces
-    if (pts.length < 16) {
-      cv.goodFeaturesToTrack(gray, corners, 180, 0.0025, 3, mask);
+    if (pts.length < 14) {
+      cv.goodFeaturesToTrack(gray, corners, 85, 0.0025, 4, mask);
       pts = [];
       for (let i = 0; i < corners.rows; i += 1) {
         const px = corners.data32F[i * 2];
@@ -496,10 +530,13 @@ function detectOpenCvFeaturesInQuad(
   }
 }
 
+export type GrayPyramid = Array<{ data: Float32Array; w: number; h: number }>;
+
 export interface MochaOpenCvSession {
   engine: 'opencv' | 'js';
   prevGray: OpenCvMat | null;
   prevLuma: Float32Array | null;
+  prevPyr: GrayPyramid | null;
   prevPts: MochaPoint[];
   initialQuad: MochaQuad;
   currentQuad: MochaQuad;
@@ -511,6 +548,7 @@ export interface MochaOpenCvSession {
   scaleX: number;
   scaleY: number;
   lastTime: number;
+  missedFrames: number;
 }
 
 export function disposeMochaSession(session: MochaOpenCvSession | null): void {
@@ -521,6 +559,8 @@ export function disposeMochaSession(session: MochaOpenCvSession | null): void {
     // ignore already-freed mat
   }
   session.prevGray = null;
+  session.prevPyr = null;
+  session.prevLuma = null;
 }
 
 export interface MochaStepResult {
@@ -560,13 +600,13 @@ function pointInQuad(pt: MochaPoint, quad: MochaQuad): boolean {
   return sign !== 0;
 }
 
-function detectJsCornersInQuad(luma: Float32Array, width: number, height: number, quad: MochaQuad, maxCount = 96): MochaPoint[] {
+function detectJsCornersInQuad(luma: Float32Array, width: number, height: number, quad: MochaQuad, maxCount = 56): MochaPoint[] {
   const b = quadBounds(quad);
   const minX = Math.max(4, Math.floor(b.minX));
   const maxX = Math.min(width - 5, Math.ceil(b.maxX));
   const minY = Math.max(4, Math.floor(b.minY));
   const maxY = Math.min(height - 5, Math.ceil(b.maxY));
-  const step = Math.max(2, Math.floor(Math.min(b.width, b.height) / 26));
+  const step = Math.max(2, Math.floor(Math.min(b.width, b.height) / 18));
   const candidates: Array<{ x: number; y: number; score: number }> = [];
 
   for (let y = minY; y <= maxY; y += step) {
@@ -666,16 +706,16 @@ function buildPyramid(luma: Float32Array, w: number, h: number, levels = 3) {
 }
 
 function trackSinglePointLk(
-  prevPyr: Array<{ data: Float32Array; w: number; h: number }>,
-  nextPyr: Array<{ data: Float32Array; w: number; h: number }>,
+  prevPyr: GrayPyramid,
+  nextPyr: GrayPyramid,
   pt: MochaPoint,
 ): MochaPoint | null {
   let gx = pt.x;
   let gy = pt.y;
-  const r = 6;
+  const r = LK_HALF_WIN;
   const top = Math.min(prevPyr.length, nextPyr.length) - 1;
   for (let lvl = top; lvl >= 0; lvl -= 1) {
-    const scale = 1 / Math.pow(2, lvl);
+    const scale = 1 / (1 << lvl);
     const pImg = prevPyr[lvl]!;
     const nImg = nextPyr[lvl]!;
     const px = pt.x * scale;
@@ -687,18 +727,15 @@ function trackSinglePointLk(
     let gxx = 0;
     let gyy = 0;
     let gxy = 0;
-    const patch = new Float32Array((2 * r + 1) * (2 * r + 1));
-    const ixArr = new Float32Array(patch.length);
-    const iyArr = new Float32Array(patch.length);
     let k = 0;
     for (let dy = -r; dy <= r; dy += 1) {
       for (let dx = -r; dx <= r; dx += 1) {
         const val = sampleBilinear(pImg.data, pImg.w, pImg.h, px + dx, py + dy);
         const ix = 0.5 * (sampleBilinear(pImg.data, pImg.w, pImg.h, px + dx + 1, py + dy) - sampleBilinear(pImg.data, pImg.w, pImg.h, px + dx - 1, py + dy));
         const iy = 0.5 * (sampleBilinear(pImg.data, pImg.w, pImg.h, px + dx, py + dy + 1) - sampleBilinear(pImg.data, pImg.w, pImg.h, px + dx, py + dy - 1));
-        patch[k] = val;
-        ixArr[k] = ix;
-        iyArr[k] = iy;
+        lkPatchBuf[k] = val;
+        lkIxBuf[k] = ix;
+        lkIyBuf[k] = iy;
         gxx += ix * ix;
         gyy += iy * iy;
         gxy += ix * iy;
@@ -706,8 +743,8 @@ function trackSinglePointLk(
       }
     }
     const det = gxx * gyy - gxy * gxy;
-    if (det < 25) return null;
-    for (let iter = 0; iter < 8; iter += 1) {
+    if (det < 18) return null;
+    for (let iter = 0; iter < 5; iter += 1) {
       let bx = 0;
       let by = 0;
       let idx = 0;
@@ -715,9 +752,9 @@ function trackSinglePointLk(
         for (let dx = -r; dx <= r; dx += 1) {
           const nx = px + dx + dxEst;
           const ny = py + dy + dyEst;
-          const err = patch[idx]! - sampleBilinear(nImg.data, nImg.w, nImg.h, nx, ny);
-          bx += err * ixArr[idx]!;
-          by += err * iyArr[idx]!;
+          const err = lkPatchBuf[idx]! - sampleBilinear(nImg.data, nImg.w, nImg.h, nx, ny);
+          bx += err * lkIxBuf[idx]!;
+          by += err * lkIyBuf[idx]!;
           idx += 1;
         }
       }
@@ -725,8 +762,8 @@ function trackSinglePointLk(
       const stepY = (-gxy * bx + gxx * by) / det;
       dxEst += stepX;
       dyEst += stepY;
-      if (Math.abs(stepX) < 0.04 && Math.abs(stepY) < 0.04) break;
-      if (Math.abs(dxEst) > 40 || Math.abs(dyEst) > 40) return null;
+      if (Math.abs(stepX) < 0.06 && Math.abs(stepY) < 0.06) break;
+      if (Math.abs(dxEst) > 42 || Math.abs(dyEst) > 42) return null;
     }
     gx = (px + dxEst) / scale;
     gy = (py + dyEst) / scale;
@@ -808,30 +845,45 @@ function computeHomographyFromPairs(src: MochaPoint[], dst: MochaPoint[]): numbe
 }
 
 function ransacHomographyJs(src: MochaPoint[], dst: MochaPoint[], threshold = 3.2): { H: number[]; inliers: number[] } | null {
-  if (src.length < 4) return null;
+  const count = src.length;
+  if (count < 4) return null;
   let bestInliers: number[] = [];
   let seed = 1337;
   const rand = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
     return seed / 4294967296;
   };
-  const iters = Math.min(80, Math.max(24, src.length * 2));
+  const iters = Math.min(36, Math.max(16, count));
+  const earlyExitCount = Math.ceil(count * 0.85);
+  const thrSq = threshold * threshold;
+  const s4: MochaPoint[] = [src[0]!, src[1]!, src[2]!, src[3]!];
+  const d4: MochaPoint[] = [dst[0]!, dst[1]!, dst[2]!, dst[3]!];
   for (let it = 0; it < iters; it += 1) {
-    const picked = new Set<number>();
-    while (picked.size < 4) picked.add(Math.floor(rand() * src.length));
-    const idx = Array.from(picked);
-    const H = computeHomographyFromPairs(
-      idx.map((i) => src[i]!),
-      idx.map((i) => dst[i]!),
-    );
+    const i0 = Math.floor(rand() * count);
+    let i1 = Math.floor(rand() * count);
+    if (i1 === i0) i1 = (i1 + 1) % count;
+    let i2 = Math.floor(rand() * count);
+    let guard = 0;
+    while ((i2 === i0 || i2 === i1) && guard++ < 8) i2 = (i2 + 1) % count;
+    let i3 = Math.floor(rand() * count);
+    guard = 0;
+    while ((i3 === i0 || i3 === i1 || i3 === i2) && guard++ < 8) i3 = (i3 + 1) % count;
+    s4[0] = src[i0]!; s4[1] = src[i1]!; s4[2] = src[i2]!; s4[3] = src[i3]!;
+    d4[0] = dst[i0]!; d4[1] = dst[i1]!; d4[2] = dst[i2]!; d4[3] = dst[i3]!;
+    const H = computeHomographyFromPairs(s4, d4);
     if (!H) continue;
     const inliers: number[] = [];
-    for (let i = 0; i < src.length; i += 1) {
+    for (let i = 0; i < count; i += 1) {
       const p = applyHomography3x3(H, src[i]!);
       if (!p) continue;
-      if (Math.hypot(p.x - dst[i]!.x, p.y - dst[i]!.y) <= threshold) inliers.push(i);
+      const dx = p.x - dst[i]!.x;
+      const dy = p.y - dst[i]!.y;
+      if (dx * dx + dy * dy <= thrSq) inliers.push(i);
     }
-    if (inliers.length > bestInliers.length) bestInliers = inliers;
+    if (inliers.length > bestInliers.length) {
+      bestInliers = inliers;
+      if (bestInliers.length >= earlyExitCount) break;
+    }
   }
   if (bestInliers.length < 4) return null;
   const refined = computeHomographyFromPairs(
@@ -868,7 +920,8 @@ export function initMochaOpenCvSession(
     };
   }
 
-  const work = getWorkCanvas(cleanVideoCanvas);
+  const targetMaxW = cv ? OPENCV_TRACK_MAX_WIDTH : JS_TRACK_MAX_WIDTH;
+  const work = getWorkCanvas(cleanVideoCanvas, targetMaxW);
   const workQuad = scaleQuad(orderedFull, work.scaleX, work.scaleY);
   const workArea = quadArea(workQuad);
 
@@ -884,6 +937,7 @@ export function initMochaOpenCvSession(
             engine: 'opencv',
             prevGray: gray,
             prevLuma: null,
+            prevPyr: null,
             prevPts: pts,
             initialQuad: workQuad,
             currentQuad: workQuad.map((p) => ({ ...p })) as MochaQuad,
@@ -895,6 +949,7 @@ export function initMochaOpenCvSession(
             scaleX: work.scaleX,
             scaleY: work.scaleY,
             lastTime: videoTime,
+            missedFrames: 0,
           },
           pointCount: pts.length,
           engine: 'opencv',
@@ -910,9 +965,12 @@ export function initMochaOpenCvSession(
     }
   }
 
-  // Pure-JS offline planar fallback
-  const luma = canvasToGrayLuma(work.canvas);
-  const pts = detectJsCornersInQuad(luma, work.width, work.height, workQuad);
+  // Pure-JS offline planar fallback (fast cached pyramid)
+  const jsWork = targetMaxW === JS_TRACK_MAX_WIDTH ? work : getWorkCanvas(cleanVideoCanvas, JS_TRACK_MAX_WIDTH);
+  const jsQuad = targetMaxW === JS_TRACK_MAX_WIDTH ? workQuad : scaleQuad(orderedFull, jsWork.scaleX, jsWork.scaleY);
+  const jsArea = quadArea(jsQuad);
+  const luma = canvasToGrayLuma(jsWork.canvas);
+  const pts = detectJsCornersInQuad(luma, jsWork.width, jsWork.height, jsQuad);
   if (pts.length < 6) {
     return {
       session: null,
@@ -926,17 +984,19 @@ export function initMochaOpenCvSession(
       engine: 'js',
       prevGray: null,
       prevLuma: luma,
+      prevPyr: buildPyramid(luma, jsWork.width, jsWork.height, 3),
       prevPts: pts,
-      initialQuad: workQuad,
-      currentQuad: workQuad.map((p) => ({ ...p })) as MochaQuad,
-      initialArea: workArea,
-      workWidth: work.width,
-      workHeight: work.height,
+      initialQuad: jsQuad,
+      currentQuad: jsQuad.map((p) => ({ ...p })) as MochaQuad,
+      initialArea: jsArea,
+      workWidth: jsWork.width,
+      workHeight: jsWork.height,
       fullWidth,
       fullHeight,
-      scaleX: work.scaleX,
-      scaleY: work.scaleY,
+      scaleX: jsWork.scaleX,
+      scaleY: jsWork.scaleY,
       lastTime: videoTime,
+      missedFrames: 0,
     },
     pointCount: pts.length,
     engine: 'js',
@@ -955,37 +1015,72 @@ export function stepMochaOpenCvSession(
   session: MochaOpenCvSession,
   videoTime: number,
 ): MochaStepResult {
-  const work = getWorkCanvas(cleanVideoCanvas);
+  const workMaxW = session.engine === 'opencv' ? OPENCV_TRACK_MAX_WIDTH : JS_TRACK_MAX_WIDTH;
+  const work = getWorkCanvas(cleanVideoCanvas, workMaxW);
   const toFull = (q: MochaQuad): MochaQuad => scaleQuad(q, 1 / session.scaleX, 1 / session.scaleY);
   const ptsToFull = (pts: MochaPoint[]): MochaPoint[] => pts.map((p) => ({ x: p.x / session.scaleX, y: p.y / session.scaleY }));
 
+  const handleTransientMiss = (trackedPoints: number, pts: MochaPoint[], reason: string, engine: 'opencv' | 'js'): MochaStepResult => {
+    session.missedFrames += 1;
+    session.lastTime = videoTime;
+    if (session.missedFrames <= MAX_TRANSIENT_MISSES) {
+      return {
+        lost: false,
+        quad: toFull(session.currentQuad),
+        trackedPoints,
+        points: ptsToFull(pts),
+        engine,
+      };
+    }
+    return {
+      lost: true,
+      quad: toFull(session.currentQuad),
+      trackedPoints,
+      points: ptsToFull(pts),
+      reason,
+      engine,
+    };
+  };
+
   if (session.engine === 'opencv' && cv && session.prevGray) {
-    const rgba = cv.imread(work.canvas);
-    const nextGray = new cv.Mat();
-    const prevData: number[] = [];
-    for (const p of session.prevPts) prevData.push(p.x, p.y);
-    const prevPtsMat = cv.matFromArray(session.prevPts.length, 1, cv.CV_32FC2, prevData);
-    const nextPtsMat = new cv.Mat();
-    const backPtsMat = new cv.Mat();
-    const statusFwd = new cv.Mat();
-    const errFwd = new cv.Mat();
-    const statusBwd = new cv.Mat();
-    const errBwd = new cv.Mat();
-    const winSize = new cv.Size(31, 31);
-    const criteria = new cv.TermCriteria(cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT, 30, 0.01);
+    let rgba: OpenCvMat | null = null;
+    let nextGray: OpenCvMat | null = null;
+    let prevPtsMat: OpenCvMat | null = null;
+    let nextPtsMat: OpenCvMat | null = null;
+    let backPtsMat: OpenCvMat | null = null;
+    let statusFwd: OpenCvMat | null = null;
+    let errFwd: OpenCvMat | null = null;
+    let statusBwd: OpenCvMat | null = null;
+    let errBwd: OpenCvMat | null = null;
+    let winSize: unknown = null;
+    let criteria: unknown = null;
 
     try {
+      rgba = cv.imread(work.canvas);
+      nextGray = new cv.Mat();
+      const prevData: number[] = [];
+      for (const p of session.prevPts) prevData.push(p.x, p.y);
+      prevPtsMat = cv.matFromArray(session.prevPts.length, 1, cv.CV_32FC2, prevData);
+      nextPtsMat = new cv.Mat();
+      backPtsMat = new cv.Mat();
+      statusFwd = new cv.Mat();
+      errFwd = new cv.Mat();
+      statusBwd = new cv.Mat();
+      errBwd = new cv.Mat();
+      winSize = new cv.Size(21, 21);
+      criteria = new cv.TermCriteria(cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT, 15, 0.03);
+
       cv.cvtColor(rgba, nextGray, cv.COLOR_RGBA2GRAY);
       // Forward + backward LK consistency check prevents creeping drift on fast motion
-      cv.calcOpticalFlowPyrLK(session.prevGray, nextGray, prevPtsMat, nextPtsMat, statusFwd, errFwd, winSize, 4, criteria);
-      cv.calcOpticalFlowPyrLK(nextGray, session.prevGray, nextPtsMat, backPtsMat, statusBwd, errBwd, winSize, 4, criteria);
+      cv.calcOpticalFlowPyrLK(session.prevGray, nextGray, prevPtsMat, nextPtsMat, statusFwd, errFwd, winSize, 3, criteria);
+      cv.calcOpticalFlowPyrLK(nextGray, session.prevGray, nextPtsMat, backPtsMat, statusBwd, errBwd, winSize, 3, criteria);
 
       const goodPrev: MochaPoint[] = [];
       const goodNext: MochaPoint[] = [];
       for (let i = 0; i < session.prevPts.length; i += 1) {
         if (statusFwd.data[i] !== 1 || statusBwd.data[i] !== 1) continue;
         const err = errFwd.data32F[i] ?? 999;
-        if (err > 35) continue;
+        if (err > 38) continue;
         const px = session.prevPts[i]!.x;
         const py = session.prevPts[i]!.y;
         const nx = nextPtsMat.data32F[i * 2];
@@ -993,21 +1088,14 @@ export function stepMochaOpenCvSession(
         const bx = backPtsMat.data32F[i * 2];
         const by = backPtsMat.data32F[i * 2 + 1];
         if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(bx) || !Number.isFinite(by)) continue;
-        if (Math.hypot(px - bx, py - by) > 2.8) continue;
+        if (Math.hypot(px - bx, py - by) > 3.2) continue;
         if (nx < -16 || ny < -16 || nx > session.workWidth + 16 || ny > session.workHeight + 16) continue;
         goodPrev.push({ x: px, y: py });
         goodNext.push({ x: nx, y: ny });
       }
 
       if (goodNext.length < 6) {
-        return {
-          lost: true,
-          quad: toFull(session.currentQuad),
-          trackedPoints: goodNext.length,
-          points: ptsToFull(goodNext),
-          reason: 'Se perdieron demasiados puntos de seguimiento. Vuelve a dibujar el cuadro.',
-          engine: 'opencv',
-        };
+        return handleTransientMiss(goodNext.length, goodNext, 'Se perdieron demasiados puntos de seguimiento. Vuelve a dibujar el cuadro.', 'opencv');
       }
 
       const srcArr: number[] = [];
@@ -1023,37 +1111,16 @@ export function stepMochaOpenCvSession(
       try {
         H = cv.findHomography(srcMat, dstMat, cv.RANSAC, 3.0, inlierMask);
         if (!H || H.empty() || H.data64F.length < 9) {
-          return {
-            lost: true,
-            quad: toFull(session.currentQuad),
-            trackedPoints: goodNext.length,
-            points: ptsToFull(goodNext),
-            reason: 'No se pudo resolver la homografía RANSAC.',
-            engine: 'opencv',
-          };
+          return handleTransientMiss(goodNext.length, goodNext, 'No se pudo resolver la homografía RANSAC.', 'opencv');
         }
 
         const projected = session.currentQuad.map((p) => applyHomography3x3(H!.data64F, p));
         if (projected.some((p) => p === null)) {
-          return {
-            lost: true,
-            quad: toFull(session.currentQuad),
-            trackedPoints: goodNext.length,
-            points: ptsToFull(goodNext),
-            reason: 'La homografía se volvió inestable.',
-            engine: 'opencv',
-          };
+          return handleTransientMiss(goodNext.length, goodNext, 'La homografía se volvió inestable.', 'opencv');
         }
         const nextQuad = projected as MochaQuad;
         if (!isQuadValid(nextQuad, session.initialArea, session.workWidth, session.workHeight)) {
-          return {
-            lost: true,
-            quad: toFull(session.currentQuad),
-            trackedPoints: goodNext.length,
-            points: ptsToFull(goodNext),
-            reason: 'La superficie se deformó, giró o salió de plano.',
-            engine: 'opencv',
-          };
+          return handleTransientMiss(goodNext.length, goodNext, 'La superficie se deformó, giró o salió de plano.', 'opencv');
         }
 
         // Keep strictly RANSAC-verified inliers
@@ -1064,10 +1131,10 @@ export function stepMochaOpenCvSession(
         if (inlierPts.length < 6) inlierPts = goodNext;
 
         // Automatic feature replenishment keeps long shots locked tight
-        if (inlierPts.length < 36) {
+        if (inlierPts.length < 24) {
           const fresh = detectOpenCvFeaturesInQuad(cv, nextGray, nextQuad, session.workWidth, session.workHeight);
           for (const f of fresh) {
-            if (inlierPts.length >= 140) break;
+            if (inlierPts.length >= 80) break;
             const tooClose = inlierPts.some((existing) => Math.hypot(existing.x - f.x, existing.y - f.y) < 6);
             if (!tooClose) inlierPts.push(f);
           }
@@ -1078,6 +1145,7 @@ export function stepMochaOpenCvSession(
         session.prevPts = inlierPts;
         session.currentQuad = nextQuad;
         session.lastTime = videoTime;
+        session.missedFrames = 0;
 
         return {
           lost: false,
@@ -1092,24 +1160,53 @@ export function stepMochaOpenCvSession(
         inlierMask.delete();
         H?.delete();
       }
+    } catch {
+      // Seamless automatic downgrade to pure-JS planar tracking if OpenCV WASM throws
+      try { session.prevGray?.delete(); } catch { /* ignore */ }
+      session.prevGray = null;
+      session.engine = 'js';
+      const fallbackWork = getWorkCanvas(cleanVideoCanvas, JS_TRACK_MAX_WIDTH);
+      const sx = fallbackWork.scaleX / session.scaleX;
+      const sy = fallbackWork.scaleY / session.scaleY;
+      session.workWidth = fallbackWork.width;
+      session.workHeight = fallbackWork.height;
+      session.scaleX = fallbackWork.scaleX;
+      session.scaleY = fallbackWork.scaleY;
+      session.initialQuad = scaleQuad(session.initialQuad, sx, sy);
+      session.currentQuad = scaleQuad(session.currentQuad, sx, sy);
+      session.initialArea = quadArea(session.initialQuad);
+      const luma = canvasToGrayLuma(fallbackWork.canvas);
+      session.prevLuma = luma;
+      session.prevPyr = buildPyramid(luma, fallbackWork.width, fallbackWork.height, 3);
+      session.prevPts = detectJsCornersInQuad(luma, fallbackWork.width, fallbackWork.height, session.currentQuad);
+      session.lastTime = videoTime;
+      session.missedFrames = 0;
+      return {
+        lost: false,
+        quad: scaleQuad(session.currentQuad, 1 / session.scaleX, 1 / session.scaleY),
+        trackedPoints: session.prevPts.length,
+        points: session.prevPts.map((p) => ({ x: p.x / session.scaleX, y: p.y / session.scaleY })),
+        engine: 'js',
+      };
     } finally {
-      rgba.delete();
-      nextGray.delete();
-      prevPtsMat.delete();
-      nextPtsMat.delete();
-      backPtsMat.delete();
-      statusFwd.delete();
-      errFwd.delete();
-      statusBwd.delete();
-      errBwd.delete();
+      rgba?.delete();
+      nextGray?.delete();
+      prevPtsMat?.delete();
+      nextPtsMat?.delete();
+      backPtsMat?.delete();
+      statusFwd?.delete();
+      errFwd?.delete();
+      statusBwd?.delete();
+      errBwd?.delete();
+      disposeCvObject(winSize);
+      disposeCvObject(criteria);
     }
   }
 
-  // Pure-JS offline planar fallback tracking step
-  const prevLuma = session.prevLuma ?? canvasToGrayLuma(work.canvas);
+  // Pure-JS offline planar fallback tracking step (cached pyramid + zero-alloc LK)
   const nextLuma = canvasToGrayLuma(work.canvas);
-  const prevPyr = buildPyramid(prevLuma, session.workWidth, session.workHeight, 3);
   const nextPyr = buildPyramid(nextLuma, session.workWidth, session.workHeight, 3);
+  const prevPyr = session.prevPyr ?? buildPyramid(session.prevLuma ?? nextLuma, session.workWidth, session.workHeight, 3);
 
   const goodPrev: MochaPoint[] = [];
   const goodNext: MochaPoint[] = [];
@@ -1117,66 +1214,49 @@ export function stepMochaOpenCvSession(
     const fwd = trackSinglePointLk(prevPyr, nextPyr, pt);
     if (!fwd) continue;
     const bwd = trackSinglePointLk(nextPyr, prevPyr, fwd);
-    if (!bwd || Math.hypot(pt.x - bwd.x, pt.y - bwd.y) > 2.6) continue;
+    if (!bwd || Math.hypot(pt.x - bwd.x, pt.y - bwd.y) > 3.2) continue;
     if (fwd.x < -12 || fwd.y < -12 || fwd.x > session.workWidth + 12 || fwd.y > session.workHeight + 12) continue;
     goodPrev.push(pt);
     goodNext.push(fwd);
   }
   if (goodNext.length < 5) {
-    return {
-      lost: true,
-      quad: toFull(session.currentQuad),
-      trackedPoints: goodNext.length,
-      points: ptsToFull(goodNext),
-      reason: 'Se perdieron demasiados puntos de seguimiento. Vuelve a dibujar el cuadro.',
-      engine: 'js',
-    };
+    // Re-seed features on transient drop so the next frame can recover instead of aborting
+    if (session.missedFrames < MAX_TRANSIENT_MISSES) {
+      const fresh = detectJsCornersInQuad(nextLuma, session.workWidth, session.workHeight, session.currentQuad, 56);
+      if (fresh.length >= 6) {
+        session.prevLuma = nextLuma;
+        session.prevPyr = nextPyr;
+        session.prevPts = fresh;
+      }
+    }
+    return handleTransientMiss(goodNext.length, goodNext, 'Se perdieron demasiados puntos de seguimiento. Vuelve a dibujar el cuadro.', 'js');
   }
   const solved = ransacHomographyJs(goodPrev, goodNext, 3.2);
   if (!solved) {
-    return {
-      lost: true,
-      quad: toFull(session.currentQuad),
-      trackedPoints: goodNext.length,
-      points: ptsToFull(goodNext),
-      reason: 'No se pudo resolver la homografía RANSAC.',
-      engine: 'js',
-    };
+    return handleTransientMiss(goodNext.length, goodNext, 'No se pudo resolver la homografía RANSAC.', 'js');
   }
   const projected = session.currentQuad.map((p) => applyHomography3x3(solved.H, p));
   if (projected.some((p) => p === null)) {
-    return {
-      lost: true,
-      quad: toFull(session.currentQuad),
-      trackedPoints: goodNext.length,
-      points: ptsToFull(goodNext),
-      reason: 'La superficie salió de plano.',
-      engine: 'js',
-    };
+    return handleTransientMiss(goodNext.length, goodNext, 'La superficie salió de plano.', 'js');
   }
   const nextQuad = projected as MochaQuad;
   if (!isQuadValid(nextQuad, session.initialArea, session.workWidth, session.workHeight)) {
-    return {
-      lost: true,
-      quad: toFull(session.currentQuad),
-      trackedPoints: goodNext.length,
-      points: ptsToFull(goodNext),
-      reason: 'La superficie se deformó o salió de plano.',
-      engine: 'js',
-    };
+    return handleTransientMiss(goodNext.length, goodNext, 'La superficie se deformó o salió de plano.', 'js');
   }
   const inlierPts = solved.inliers.map((i) => goodNext[i]!);
-  if (inlierPts.length < 24) {
-    const fresh = detectJsCornersInQuad(nextLuma, session.workWidth, session.workHeight, nextQuad, 64);
+  if (inlierPts.length < 22) {
+    const fresh = detectJsCornersInQuad(nextLuma, session.workWidth, session.workHeight, nextQuad, 48);
     for (const f of fresh) {
-      if (inlierPts.length >= 96) break;
+      if (inlierPts.length >= 56) break;
       if (!inlierPts.some((e) => Math.hypot(e.x - f.x, e.y - f.y) < 6)) inlierPts.push(f);
     }
   }
   session.prevLuma = nextLuma;
+  session.prevPyr = nextPyr;
   session.prevPts = inlierPts;
   session.currentQuad = nextQuad;
   session.lastTime = videoTime;
+  session.missedFrames = 0;
   return {
     lost: false,
     quad: toFull(nextQuad),
@@ -1192,6 +1272,15 @@ export function stepMochaOpenCvSession(
  * `cv.getPerspectiveTransform` + `cv.warpPerspective`.
  * Supports optional `maxWarpWidth` for fast 60 FPS live preview while keeping full res for export.
  */
+function isQuadIdentity(srcQuad: MochaQuad, dstQuad: MochaQuad, eps = 0.75): boolean {
+  for (let i = 0; i < 4; i += 1) {
+    if (Math.abs(srcQuad[i]!.x - dstQuad[i]!.x) > eps || Math.abs(srcQuad[i]!.y - dstQuad[i]!.y) > eps) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function warpEffectCanvasByQuad(
   cv: OpenCvModule,
   srcEffectCanvas: HTMLCanvasElement,
@@ -1204,22 +1293,38 @@ export function warpEffectCanvasByQuad(
   const fullH = srcEffectCanvas.height;
   if (fullW <= 0 || fullH <= 0) return false;
 
+  // Fast-path when the quad hasn't moved (avoids expensive cv.imread/warpPerspective/imshow when paused/anchor frame)
+  if (isQuadIdentity(srcQuad, dstQuad, 0.75)) {
+    if (dstWarpCanvas.width !== fullW || dstWarpCanvas.height !== fullH) {
+      dstWarpCanvas.width = fullW;
+      dstWarpCanvas.height = fullH;
+    }
+    const dctx = dstWarpCanvas.getContext('2d');
+    if (dctx) {
+      dctx.setTransform(1, 0, 0, 1, 0, 0);
+      dctx.clearRect(0, 0, fullW, fullH);
+      dctx.drawImage(srcEffectCanvas, 0, 0);
+      return true;
+    }
+  }
+
   const scale = maxWarpWidth > 0 && fullW > maxWarpWidth ? maxWarpWidth / fullW : 1;
   const width = Math.max(16, Math.round(fullW * scale));
   const height = Math.max(16, Math.round(fullH * scale));
 
   let inputCanvas = srcEffectCanvas;
   if (scale < 0.999) {
-    if (!workCanvas) workCanvas = document.createElement('canvas');
-    if (workCanvas.width !== width || workCanvas.height !== height) {
-      workCanvas.width = width;
-      workCanvas.height = height;
+    // Dedicated warpInputCanvas prevents reallocating/thrashing the tracker's workCanvas
+    if (!warpInputCanvas) warpInputCanvas = document.createElement('canvas');
+    if (warpInputCanvas.width !== width || warpInputCanvas.height !== height) {
+      warpInputCanvas.width = width;
+      warpInputCanvas.height = height;
     }
-    const wctx = workCanvas.getContext('2d');
+    const wctx = warpInputCanvas.getContext('2d');
     if (!wctx) return false;
     wctx.clearRect(0, 0, width, height);
     wctx.drawImage(srcEffectCanvas, 0, 0, width, height);
-    inputCanvas = workCanvas;
+    inputCanvas = warpInputCanvas;
   }
 
   if (dstWarpCanvas.width !== width || dstWarpCanvas.height !== height) {
@@ -1230,45 +1335,48 @@ export function warpEffectCanvasByQuad(
   const sQ = scale < 0.999 ? scaleQuad(srcQuad, scale, scale) : srcQuad;
   const dQ = scale < 0.999 ? scaleQuad(dstQuad, scale, scale) : dstQuad;
 
-  const src = cv.imread(inputCanvas);
-  const dst = new cv.Mat();
-  const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
-    sQ[0].x, sQ[0].y,
-    sQ[1].x, sQ[1].y,
-    sQ[2].x, sQ[2].y,
-    sQ[3].x, sQ[3].y,
-  ]);
-  const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
-    dQ[0].x, dQ[0].y,
-    dQ[1].x, dQ[1].y,
-    dQ[2].x, dQ[2].y,
-    dQ[3].x, dQ[3].y,
-  ]);
-  const M = cv.getPerspectiveTransform(srcTri, dstTri);
+  let src: OpenCvMat | null = null;
+  let dst: OpenCvMat | null = null;
+  let srcTri: OpenCvMat | null = null;
+  let dstTri: OpenCvMat | null = null;
+  let M: OpenCvMat | null = null;
+  let dsize: unknown = null;
+  let borderValue: unknown = null;
   try {
-    cv.warpPerspective(
-      src,
-      dst,
-      M,
-      new cv.Size(width, height),
-      cv.INTER_LINEAR,
-      cv.BORDER_CONSTANT,
-      new cv.Scalar(0, 0, 0, 0),
-    );
+    src = cv.imread(inputCanvas);
+    dst = new cv.Mat();
+    srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
+      sQ[0].x, sQ[0].y,
+      sQ[1].x, sQ[1].y,
+      sQ[2].x, sQ[2].y,
+      sQ[3].x, sQ[3].y,
+    ]);
+    dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
+      dQ[0].x, dQ[0].y,
+      dQ[1].x, dQ[1].y,
+      dQ[2].x, dQ[2].y,
+      dQ[3].x, dQ[3].y,
+    ]);
+    M = cv.getPerspectiveTransform(srcTri, dstTri);
+    dsize = new cv.Size(width, height);
+    borderValue = new cv.Scalar(0, 0, 0, 0);
+    cv.warpPerspective(src, dst, M, dsize, cv.INTER_LINEAR, cv.BORDER_CONSTANT, borderValue);
     cv.imshow(dstWarpCanvas, dst);
     return true;
   } catch {
     return false;
   } finally {
-    src.delete();
-    dst.delete();
-    srcTri.delete();
-    dstTri.delete();
-    M.delete();
+    src?.delete();
+    dst?.delete();
+    srcTri?.delete();
+    dstTri?.delete();
+    M?.delete();
+    disposeCvObject(dsize);
+    disposeCvObject(borderValue);
   }
 }
 
-/** True 3×3 homography-projected triangle-mesh fallback if OpenCV.js is still loading or offline. */
+/** Fast cropped 3×3 homography-projected triangle-mesh fallback when OpenCV.js is loading or offline. */
 export function warpEffectFallbackQuad(
   dstCtx: CanvasRenderingContext2D,
   srcEffectCanvas: HTMLCanvasElement,
@@ -1278,6 +1386,12 @@ export function warpEffectFallbackQuad(
   const bSrc = quadBounds(srcQuad);
   const bDst = quadBounds(dstQuad);
   if (bSrc.width < 2 || bSrc.height < 2 || bDst.width < 2 || bDst.height < 2) return;
+
+  // Instant fast-path when unwarped
+  if (isQuadIdentity(srcQuad, dstQuad, 0.75)) {
+    dstCtx.drawImage(srcEffectCanvas, 0, 0);
+    return;
+  }
 
   const H = computeHomographyFromPairs(srcQuad, dstQuad);
   const mapPoint = (pt: MochaPoint, u: number, v: number): MochaPoint => {
@@ -1299,7 +1413,24 @@ export function warpEffectFallbackQuad(
     return q.map((p) => ({ x: cx + (p.x - cx) * pad, y: cy + (p.y - cy) * pad })) as MochaQuad;
   };
   const sExp = expandQuad(srcQuad);
-  const subdivisions = 8;
+  const sb = quadBounds(sExp);
+  const cropX = Math.max(0, Math.floor(sb.minX));
+  const cropY = Math.max(0, Math.floor(sb.minY));
+  const cropW = Math.max(2, Math.min(srcEffectCanvas.width - cropX, Math.ceil(sb.maxX - cropX)));
+  const cropH = Math.max(2, Math.min(srcEffectCanvas.height - cropY, Math.ceil(sb.maxY - cropY)));
+
+  // Blit from a tight cropped offscreen canvas instead of repeatedly sampling full HD canvas
+  if (!fallbackCropCanvas) fallbackCropCanvas = document.createElement('canvas');
+  if (fallbackCropCanvas.width !== cropW || fallbackCropCanvas.height !== cropH) {
+    fallbackCropCanvas.width = cropW;
+    fallbackCropCanvas.height = cropH;
+  }
+  const cctx = fallbackCropCanvas.getContext('2d');
+  if (!cctx) return;
+  cctx.clearRect(0, 0, cropW, cropH);
+  cctx.drawImage(srcEffectCanvas, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+
+  const subdivisions = 4;
   const bilinear = (q: MochaQuad, u: number, v: number): MochaPoint => ({
     x: (1 - u) * (1 - v) * q[0].x + u * (1 - v) * q[1].x + u * v * q[2].x + (1 - u) * v * q[3].x,
     y: (1 - u) * (1 - v) * q[0].y + u * (1 - v) * q[1].y + u * v * q[2].y + (1 - u) * v * q[3].y,
@@ -1309,7 +1440,10 @@ export function warpEffectFallbackQuad(
     sx0: number, sy0: number, sx1: number, sy1: number, sx2: number, sy2: number,
     dx0: number, dy0: number, dx1: number, dy1: number, dx2: number, dy2: number,
   ) => {
-    const denom = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
+    const lsx0 = sx0 - cropX; const lsy0 = sy0 - cropY;
+    const lsx1 = sx1 - cropX; const lsy1 = sy1 - cropY;
+    const lsx2 = sx2 - cropX; const lsy2 = sy2 - cropY;
+    const denom = (lsx1 - lsx0) * (lsy2 - lsy0) - (lsx2 - lsx0) * (lsy1 - lsy0);
     if (Math.abs(denom) < 1e-4) return;
     dstCtx.save();
     dstCtx.beginPath();
@@ -1318,14 +1452,14 @@ export function warpEffectFallbackQuad(
     dstCtx.lineTo(dx2, dy2);
     dstCtx.closePath();
     dstCtx.clip();
-    const a = ((dx1 - dx0) * (sy2 - sy0) - (dx2 - dx0) * (sy1 - sy0)) / denom;
-    const b = ((dy1 - dy0) * (sy2 - sy0) - (dy2 - dy0) * (sy1 - sy0)) / denom;
-    const c = ((dx2 - dx0) * (sx1 - sx0) - (dx1 - dx0) * (sx2 - sx0)) / denom;
-    const d = ((dy2 - dy0) * (sx1 - sx0) - (dy1 - dy0) * (sx2 - sx0)) / denom;
-    const e = dx0 - a * sx0 - c * sy0;
-    const f = dy0 - b * sx0 - d * sy0;
+    const a = ((dx1 - dx0) * (lsy2 - lsy0) - (dx2 - dx0) * (lsy1 - lsy0)) / denom;
+    const b = ((dy1 - dy0) * (lsy2 - lsy0) - (dy2 - dy0) * (lsy1 - lsy0)) / denom;
+    const c = ((dx2 - dx0) * (lsx1 - lsx0) - (dx1 - dx0) * (lsx2 - lsx0)) / denom;
+    const d = ((dy2 - dy0) * (lsx1 - lsx0) - (dy1 - dy0) * (lsx2 - lsx0)) / denom;
+    const e = dx0 - a * lsx0 - c * lsy0;
+    const f = dy0 - b * lsx0 - d * lsy0;
     dstCtx.transform(a, b, c, d, e, f);
-    dstCtx.drawImage(srcEffectCanvas, 0, 0);
+    dstCtx.drawImage(fallbackCropCanvas!, 0, 0);
     dstCtx.restore();
   };
 
