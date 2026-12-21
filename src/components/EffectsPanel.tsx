@@ -7,6 +7,8 @@ import { QUALITY_PRESETS, VIRTUAL_SCENES, type BackgroundChangerSettings, type Q
 import { CINEMA_PACK_CATALOG, type CinemaPackId, type CinemaPackMeta, type CinemaPackSettings, type CinemaPacksState } from '../fx/cinemaPacks';
 import { playActionPack50Sound, playMuzzleCategorySound, STUDIO_AUDIO_PACK_CATALOG, type StudioAudioEngineId, type StudioAudioPackMeta, type StudioAudioPresetId, type StudioAudioSettings, type WeaponBurstMode, type WeaponId } from '../fx/sound';
 import { ACTION_PACK_50_CATEGORIES, ACTION_PACK_50_PRESETS, type ActionPack50Category, type ActionPack50Preset } from '../fx/actionPack50';
+import HorrorEyePanel from './HorrorEyePanel';
+import type { HorrorEyeColorSettings } from '../fx/horrorEyeColor';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
@@ -93,6 +95,9 @@ interface EffectsPanelProps {
   onMuzzlePresetSelect: (preset: MuzzlePreset500 | null) => void;
   activeEyeVfxMode: EyeVfxMode;
   onEyeVfxModeChange: (mode: EyeVfxMode) => void;
+  horrorEyeColor: HorrorEyeColorSettings;
+  onHorrorEyeColorChange: (patch: Partial<HorrorEyeColorSettings>) => void;
+  onFocusEyes: () => void;
   backgroundChanger: BackgroundChangerSettings;
   onBackgroundChangerChange: (patch: Partial<BackgroundChangerSettings>) => void;
   qualityEnhancer: QualityEnhancerSettings;
@@ -112,6 +117,8 @@ interface EffectsPanelProps {
   mochaKeyframeCount: number;
   mochaStatusMessage: string;
   mochaHasSelectedMark: boolean;
+  mochaHasAnyMark: boolean;
+  onMochaAutoTrack: () => void;
   onMochaStartDraw: () => void;
   onMochaCancelDraw: () => void;
   onMochaTrack: () => void;
@@ -251,6 +258,9 @@ export default function EffectsPanel({
   onMuzzlePresetSelect,
   activeEyeVfxMode,
   onEyeVfxModeChange,
+  horrorEyeColor,
+  onHorrorEyeColorChange,
+  onFocusEyes,
   backgroundChanger,
   onBackgroundChangerChange,
   qualityEnhancer,
@@ -270,6 +280,8 @@ export default function EffectsPanel({
   mochaKeyframeCount,
   mochaStatusMessage,
   mochaHasSelectedMark,
+  mochaHasAnyMark,
+  onMochaAutoTrack,
   onMochaStartDraw,
   onMochaCancelDraw,
   onMochaTrack,
@@ -684,6 +696,17 @@ export default function EffectsPanel({
                 <div className="grid grid-cols-1 gap-1.5">
                   <button
                     type="button"
+                    onClick={onMochaAutoTrack}
+                    disabled={!hasVideo || !mochaHasAnyMark || mochaIsTracking}
+                    className="rounded-md border border-cyan-300/60 bg-gradient-to-r from-cyan-500/25 via-violet-500/25 to-emerald-500/20 px-2.5 py-2 text-left text-[11px] font-bold text-white shadow-sm transition enabled:hover:border-cyan-200 enabled:hover:from-cyan-500/35 enabled:hover:to-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {mochaIsTracking ? '● Siguiendo automáticamente…' : '⚡ Seguir automático (1 clic)'}
+                  </button>
+                  <p className="px-0.5 text-[10px] leading-snug text-cyan-100/80">
+                    Un solo clic crea el cuadro sobre el efecto y sigue el movimiento solo.
+                  </p>
+                  <button
+                    type="button"
                     onClick={mochaDrawMode ? onMochaCancelDraw : onMochaStartDraw}
                     disabled={!hasVideo || mochaIsTracking}
                     className={`rounded-md border px-2.5 py-1.5 text-left text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
@@ -699,8 +722,8 @@ export default function EffectsPanel({
                       : mochaIsLost
                         ? '↺ Volver a dibujar cuadro'
                         : mochaHasQuad
-                          ? '✎ Volver a dibujar cuadro (4 esquinas)'
-                          : '⬚ Dibujar cuadro (4 esquinas)'}
+                          ? '✎ Ajustar cuadro manual (4 esquinas)'
+                          : '⬚ Dibujar cuadro manual (4 esquinas)'}
                   </button>
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
@@ -1449,6 +1472,13 @@ export default function EffectsPanel({
                 if (file) onImportPngOverlay(file);
                 event.currentTarget.value = '';
               }}
+            />
+            <HorrorEyePanel
+              settings={horrorEyeColor}
+              hasVideo={hasVideo}
+              faceTrackingStatus={faceTrackingStatus}
+              onChange={onHorrorEyeColorChange}
+              onFocusEyes={onFocusEyes}
             />
             <div className="mb-4 rounded-lg border border-fuchsia-300/25 bg-fuchsia-950/20 p-3">
               <button

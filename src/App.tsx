@@ -6,6 +6,13 @@ import EffectsPanel, { type EffectsPanelTab } from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
 import Timeline, { type TimelineAudioClip, type TimelineAudioTrack, type VideoSegment } from './components/Timeline';
 import UploadZone from './components/UploadZone';
+import ViewerToolsBar from './components/ViewerToolsBar';
+import {
+  DEFAULT_HORROR_EYE_COLOR,
+  drawHorrorEyeColorOverlay,
+  normalizeHorrorEyeColor,
+  type HorrorEyeColorSettings,
+} from './fx/horrorEyeColor';
 import { createFxLayers, resizeFxLayers, applyFilter, drawOverlay, computeCameraTransform } from './fx/engine';
 import type { FilterId, OverlayId } from './fx/definitions';
 import {
@@ -516,6 +523,7 @@ interface AutoFxProject {
     muzzleRelightingEnabled?: boolean;
     selectedMuzzlePresetId?: string | null;
     activeEyeVfxMode?: EyeVfxMode;
+    horrorEyeColor?: HorrorEyeColorSettings;
     backgroundChanger?: BackgroundChangerSettings;
     qualityEnhancer?: QualityEnhancerSettings;
     cinemaPacks?: CinemaPacksState;
@@ -1124,6 +1132,117 @@ export default function App() {
   const bodyBakeAbortRef = useRef<AbortController | null>(null);
   const [bodyBakeBusy, setBodyBakeBusy] = useState(false);
   const [activeEyeVfxMode, setActiveEyeVfxMode] = useState<EyeVfxMode>('fire');
+  const [horrorEyeColor, setHorrorEyeColor] = useState<HorrorEyeColorSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem('autofx-horror-eye-color');
+      return raw ? normalizeHorrorEyeColor(JSON.parse(raw) as Partial<HorrorEyeColorSettings>) : DEFAULT_HORROR_EYE_COLOR;
+    } catch {
+      return DEFAULT_HORROR_EYE_COLOR;
+    }
+  });
+  const horrorEyeColorRef = useRef<HorrorEyeColorSettings>(horrorEyeColor);
+  horrorEyeColorRef.current = horrorEyeColor;
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('autofx-horror-eye-color', JSON.stringify(horrorEyeColor));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [horrorEyeColor]);
+  const [viewerZoom, setViewerZoom] = useState(1);
+  const viewerZoomRef = useRef(1);
+  viewerZoomRef.current = viewerZoom;
+  const [viewerPan, setViewerPan] = useState({ x: 0, y: 0 });
+  const viewerPanRef = useRef({ x: 0, y: 0 });
+  viewerPanRef.current = viewerPan;
+  const [viewerPanMode, setViewerPanMode] = useState(false);
+  const viewerPanModeRef = useRef(false);
+  viewerPanModeRef.current = viewerPanMode;
+  const viewerPanDragRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startPanX: number;
+    startPanY: number;
+  } | null>(null);
+  const [onionSkinEnabled, setOnionSkinEnabled] = useState(false);
+  const onionSkinEnabledRef = useRef(false);
+  onionSkinEnabledRef.current = onionSkinEnabled;
+  const [onionSkinOpacity, setOnionSkinOpacity] = useState(0.38);
+  const onionSkinOpacityRef = useRef(0.38);
+  onionSkinOpacityRef.current = onionSkinOpacity;
+  const [traceTranslucent, setTraceTranslucent] = useState(false);
+  const traceTranslucentRef = useRef(false);
+  traceTranslucentRef.current = traceTranslucent;
+  const [autoAdvanceFrames, setAutoAdvanceFrames] = useState<0 | 1 | 2 | 3>(0);
+  const autoAdvanceFramesRef = useRef<0 | 1 | 2 | 3>(0);
+  autoAdvanceFramesRef.current = autoAdvanceFrames;
+  const onionPrevFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const onionPrevMarkPosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastValidFaceRef = useRef<{ landmarks: FaceLandmarkPoint[][]; time: number } | null>(null);
+  const [hasDetectedEyes, setHasDetectedEyes] = useState(false);
+  const hasDetectedEyesRef = useRef(false);
+  const clampViewerPan = useCallback((zoom: number, pan: { x: number; y: number }) => {
+    if (zoom <= 1.01) return { x: 0, y: 0 };
+    const size = previewDisplaySize;
+    const maxPanX = size ? (size.width * (zoom - 1)) / 2 : 600;
+    const maxPanY = size ? (size.height * (zoom - 1)) / 2 : 400;
+    return {
+      x: Math.max(-maxPanX, Math.min(maxPanX, pan.x)),
+      y: Math.max(-maxPanY, Math.min(maxPanY, pan.y)),
+    };
+  }, [previewDisplaySize]);
+  const handleViewerZoomChange = useCallback((nextZoom: number) => {
+    const clampedZoom = Math.max(1, Math.min(5, Number(nextZoom.toFixed(2))));
+    setViewerZoom(clampedZoom);
+    if (clampedZoom <= 1.01) {
+      setViewerPan({ x: 0, y: 0 });
+      setViewerPanMode(false);
+    } else {
+      const ratio = viewerZoomRef.current > 0 ? clampedZoom / viewerZoomRef.current : 1;
+      setViewerPan((prev) => clampViewerPan(clampedZoom, { x: prev.x * ratio, y: prev.y * ratio }));
+    }
+  }, [clampViewerPan]);
+  const handleResetViewerView = useCallback(() => {
+    setViewerZoom(1);
+    setViewerPan({ x: 0, y: 0 });
+    setViewerPanMode(false);
+  }, []);
+  const captureOnionFrame = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return;
+    let snap = onionPrevFrameCanvasRef.current;
+    if (!snap) {
+      snap = document.createElement('canvas');
+      onionPrevFrameCanvasRef.current = snap;
+    }
+    const maxW = 960;
+    const scale = Math.min(1, maxW / Math.max(1, video.videoWidth));
+    const sw = Math.max(1, Math.round(video.videoWidth * scale));
+    const sh = Math.max(1, Math.round(video.videoHeight * scale));
+    if (snap.width !== sw || snap.height !== sh) {
+      snap.width = sw;
+      snap.height = sh;
+    }
+    const snapCtx = snap.getContext('2d');
+    if (snapCtx) {
+      snapCtx.clearRect(0, 0, sw, sh);
+      drawVideoCoverFrame(snapCtx, video, sw, sh);
+    }
+    const selId = selectedVfxMarkIdRef.current;
+    const baseCanvas = canvasRef.current;
+    if (selId !== null && baseCanvas && baseCanvas.width > 0 && baseCanvas.height > 0) {
+      const selMark = marksRef.current.find((m) => m.id === selId);
+      if (selMark) {
+        const tf = getVfxMarkTransformAtTime(selMark, video.currentTime);
+        onionPrevMarkPosRef.current = { x: tf.x / baseCanvas.width, y: tf.y / baseCanvas.height };
+      } else {
+        onionPrevMarkPosRef.current = null;
+      }
+    } else {
+      onionPrevMarkPosRef.current = null;
+    }
+  }, []);
   const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
   const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
   const [cinemaPacks, setCinemaPacks] = useState<CinemaPacksState>(() => normalizeCinemaPacks(DEFAULT_CINEMA_PACKS));
@@ -1575,6 +1694,7 @@ export default function App() {
 
   useEffect(() => {
     const hasFaceEffects = activeVfx === 'zombieEyes' || activeVfx === 'eyeVfx'
+      || horrorEyeColor.enabled
       || (muzzleRelightingEnabled && (activeVfx === 'muzzle' || vfxMarks.some((mark) => mark.vfx === 'muzzle')))
       || vfxMarks.some((mark) => mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx');
     if (hasFaceEffects) {
@@ -1585,7 +1705,58 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, ensureFaceLandmarker, muzzleRelightingEnabled, vfxMarks]);
+  }, [activeVfx, ensureFaceLandmarker, horrorEyeColor.enabled, muzzleRelightingEnabled, vfxMarks]);
+
+  const handleFocusEyes = useCallback(() => {
+    const applyFocus = (faces: FaceLandmarkPoint[][]) => {
+      const face = faces[0];
+      if (!face || face.length < 270) return false;
+      const leftPt = face[468] ?? face[33];
+      const rightPt = face[473] ?? face[263];
+      if (!leftPt || !rightPt) return false;
+      const nx = (leftPt.x + rightPt.x) * 0.5;
+      const ny = (leftPt.y + rightPt.y) * 0.5;
+      const targetZoom = 3;
+      const stageW = previewDisplaySize?.width ?? previewCanvasRef.current?.clientWidth ?? 960;
+      const stageH = previewDisplaySize?.height ?? previewCanvasRef.current?.clientHeight ?? 540;
+      setViewerZoom(targetZoom);
+      setViewerPanMode(false);
+      setViewerPan(clampViewerPan(targetZoom, {
+        x: -(nx - 0.5) * stageW * targetZoom,
+        y: -(ny - 0.5) * stageH * targetZoom,
+      }));
+      return true;
+    };
+    if (applyFocus(faceLandmarksRef.current)) return;
+    void ensureFaceLandmarker()
+      .then(() => {
+        const video = videoRef.current;
+        const landmarker = faceLandmarkerRef.current;
+        const canvasEl = canvasRef.current;
+        if (!video || !landmarker || !canvasEl || video.readyState < 2) return;
+        const ts = Math.max(Math.floor(performance.now()), nextFaceTimestampMsRef.current + 1);
+        nextFaceTimestampMsRef.current = ts;
+        const result = landmarker.detectForVideo(video, ts);
+        const mapped = result.faceLandmarks.map((f) => f.map((pt) => mapPointToCoverFrame(
+          { x: pt.x, y: pt.y, z: pt.z },
+          video.videoWidth,
+          video.videoHeight,
+          canvasEl.width,
+          canvasEl.height,
+        )));
+        if (mapped.length > 0) {
+          faceLandmarksRef.current = mapped;
+          lastValidFaceRef.current = { landmarks: copyFaceLandmarks(mapped), time: video.currentTime };
+          if (!hasDetectedEyesRef.current) {
+            hasDetectedEyesRef.current = true;
+            setHasDetectedEyes(true);
+          }
+          renderDirtyRef.current = true;
+          applyFocus(mapped);
+        }
+      })
+      .catch(() => {});
+  }, [clampViewerPan, ensureFaceLandmarker, previewDisplaySize]);
 
   useEffect(() => {
     const needsPose = hasVideo
@@ -1793,12 +1964,14 @@ export default function App() {
       }
       const editTime = getEditElapsed(time, activeSegments);
       const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes' || activeVfxRef.current === 'eyeVfx'
+        || horrorEyeColorRef.current.enabled
         || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle')
         || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
       if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
         lastFaceVideoFrameTimeRef.current = time;
         faceVideoFrameCountRef.current += 1;
-        const shouldInferFace = (faceVideoFrameCountRef.current - 1) % 3 === 0;
+        const everyFrameForEyes = horrorEyeColorRef.current.enabled;
+        const shouldInferFace = everyFrameForEyes || (faceVideoFrameCountRef.current - 1) % 3 === 0;
         if (shouldInferFace) {
           faceInterpolationFromRef.current = copyFaceLandmarks(
             faceInterpolationToRef.current.length > 0 ? faceInterpolationToRef.current : faceLandmarksRef.current,
@@ -1823,15 +1996,30 @@ export default function App() {
           }
         }
         if (faceInterpolationToRef.current.length > 0) {
-          faceInterpolationStepRef.current = Math.min(3, faceInterpolationStepRef.current + 1);
-          faceLandmarksRef.current = interpolateFaceLandmarks(
-            faceLandmarksRef.current,
-            faceInterpolationFromRef.current,
-            faceInterpolationToRef.current,
-            faceInterpolationStepRef.current / 3,
-          );
+          if (everyFrameForEyes) {
+            faceLandmarksRef.current = faceInterpolationToRef.current;
+          } else {
+            faceInterpolationStepRef.current = Math.min(3, faceInterpolationStepRef.current + 1);
+            faceLandmarksRef.current = interpolateFaceLandmarks(
+              faceLandmarksRef.current,
+              faceInterpolationFromRef.current,
+              faceInterpolationToRef.current,
+              faceInterpolationStepRef.current / 3,
+            );
+          }
+          lastValidFaceRef.current = { landmarks: copyFaceLandmarks(faceLandmarksRef.current), time };
         } else if (shouldInferFace) {
-          faceLandmarksRef.current = [];
+          const lastValid = lastValidFaceRef.current;
+          if (everyFrameForEyes && lastValid && Math.abs(time - lastValid.time) <= 0.35) {
+            faceLandmarksRef.current = lastValid.landmarks;
+          } else {
+            faceLandmarksRef.current = [];
+          }
+        }
+        const detected = faceLandmarksRef.current.length > 0;
+        if (detected !== hasDetectedEyesRef.current) {
+          hasDetectedEyesRef.current = detected;
+          setHasDetectedEyes(detected);
         }
       }
       const poseDetectionNeeded = isBodyTrackableVfx(activeVfxRef.current)
@@ -2676,6 +2864,10 @@ export default function App() {
         }
       }
 
+      if (horrorEyeColorRef.current.enabled && faceLandmarksRef.current.length > 0) {
+        drawHorrorEyeColorOverlay(ctx, faceLandmarksRef.current, w, h, horrorEyeColorRef.current, time);
+      }
+
       const exportState = exportStateRef.current;
       if (exportState) drawExportFrame(canvas, exportState.canvas);
       const preview = previewCanvasRef.current;
@@ -2697,6 +2889,43 @@ export default function App() {
           previewContext.imageSmoothingQuality = 'high';
           previewContext.clearRect(0, 0, previewWidth, previewHeight);
           previewContext.drawImage(canvas, 0, 0, previewWidth, previewHeight);
+          if (!isExportingRef.current) {
+            if (traceTranslucentRef.current && !playbackActiveRef.current && video.readyState >= 2) {
+              previewContext.save();
+              previewContext.globalAlpha = 0.45;
+              drawVideoCoverFrame(previewContext, video, previewWidth, previewHeight);
+              previewContext.restore();
+            }
+            if (onionSkinEnabledRef.current) {
+              const prevSnap = onionPrevFrameCanvasRef.current;
+              if (prevSnap && prevSnap.width > 0 && prevSnap.height > 0) {
+                previewContext.save();
+                previewContext.globalAlpha = onionSkinOpacityRef.current;
+                previewContext.drawImage(prevSnap, 0, 0, previewWidth, previewHeight);
+                previewContext.restore();
+              }
+              const ghost = onionPrevMarkPosRef.current;
+              if (ghost) {
+                const gx = ghost.x * previewWidth;
+                const gy = ghost.y * previewHeight;
+                previewContext.save();
+                previewContext.strokeStyle = 'rgba(34, 211, 238, 0.85)';
+                previewContext.lineWidth = Math.max(1.5, previewWidth * 0.002);
+                previewContext.setLineDash([5, 4]);
+                previewContext.beginPath();
+                previewContext.arc(gx, gy, Math.max(10, previewWidth * 0.014), 0, Math.PI * 2);
+                previewContext.stroke();
+                previewContext.setLineDash([]);
+                previewContext.beginPath();
+                previewContext.moveTo(gx - 12, gy);
+                previewContext.lineTo(gx + 12, gy);
+                previewContext.moveTo(gx, gy - 12);
+                previewContext.lineTo(gx, gy + 12);
+                previewContext.stroke();
+                previewContext.restore();
+              }
+            }
+          }
           const draft = objectRemovalDraftRef.current;
           if (draft && !isExportingRef.current) {
             const previewTransform = new DOMMatrix([
@@ -3084,6 +3313,14 @@ export default function App() {
     lastFaceDetectionTimeRef.current = null;
     latestTrackingFrameRef.current = null;
     latestPreKeyFrameRef.current = null;
+    onionPrevFrameCanvasRef.current = null;
+    onionPrevMarkPosRef.current = null;
+    lastValidFaceRef.current = null;
+    hasDetectedEyesRef.current = false;
+    setHasDetectedEyes(false);
+    setViewerZoom(1);
+    setViewerPan({ x: 0, y: 0 });
+    setViewerPanMode(false);
     recalibrateTrackersRef.current = false;
     draggingMarkRef.current = null;
   }, []);
@@ -3191,6 +3428,7 @@ export default function App() {
 
   const stepFrame = (direction: 1 | -1) => {
     if (playbackActiveRef.current) stopTimelinePlayback();
+    captureOnionFrame();
     const frameDuration = 1 / 30;
     seek((videoRef.current?.currentTime ?? currentTime) + direction * frameDuration);
   };
@@ -4383,15 +4621,15 @@ export default function App() {
     return true;
   }, [captureCleanFrameCanvasNow]);
 
-  const startMochaTrack = useCallback(async () => {
+  const startMochaTrack = useCallback(async (markIdOverride?: number, markOverride?: VfxMark) => {
     if (mochaTrackAbortRef.current) {
       mochaTrackAbortRef.current.abort();
       return;
     }
-    const selectedId = selectedVfxMarkIdRef.current;
+    const selectedId = markIdOverride ?? selectedVfxMarkIdRef.current;
     const video = videoRef.current;
     if (selectedId === null || !video) return;
-    const mark = marksRef.current.find((candidate) => candidate.id === selectedId);
+    const mark = markOverride ?? marksRef.current.find((candidate) => candidate.id === selectedId);
     if (!mark?.mochaTrack) return;
 
     const clipEnd = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Math.max(duration || 0, mark.time + 1);
@@ -4586,6 +4824,134 @@ export default function App() {
       renderDirtyRef.current = true;
     }
   }, [captureCleanFrameCanvasNow, duration]);
+
+  const startMochaAutoOneClick = useCallback(async () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) {
+      setMochaStatusMessage('Primero carga un video.');
+      return;
+    }
+    if (mochaTrackAbortRef.current) {
+      mochaTrackAbortRef.current.abort();
+      mochaTrackAbortRef.current = null;
+    }
+    // Cancel manual 4-corner draw mode cleanly if it was open
+    mochaDrawModeRef.current = false;
+    mochaDraftCornersRef.current = [];
+    mochaCursorPointRef.current = null;
+    setMochaDrawMode(false);
+    setMochaDraftCorners([]);
+
+    // Pick selected mark, or automatically pick a visible/latest mark so 1-click never fails on selection
+    let targetMark = marksRef.current.find((candidate) => candidate.id === selectedVfxMarkIdRef.current);
+    if (!targetMark) {
+      const nowTime = video.currentTime;
+      targetMark = marksRef.current.find(
+        (candidate) => nowTime >= candidate.time && nowTime <= candidate.time + (candidate.duration ?? Number.POSITIVE_INFINITY),
+      ) ?? marksRef.current[marksRef.current.length - 1];
+      if (!targetMark) {
+        setMochaStatusMessage('Primero coloca un efecto en el video y luego pulsa Seguir automático.');
+        return;
+      }
+      selectedVfxMarkIdRef.current = targetMark.id;
+      setSelectedVfxMarkId(targetMark.id);
+    }
+
+    video.pause();
+    setIsPlaying(false);
+
+    const clipEnd = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Math.max(duration || 0, targetMark.time + 1);
+    const maxDur = targetMark.duration ?? Math.max(0.2, clipEnd - targetMark.time);
+    const markEndTime = Math.min(clipEnd - 0.02, Math.max(targetMark.time + 0.15, targetMark.time + maxDur));
+    let anchorTime = video.currentTime;
+    if (anchorTime < targetMark.time || anchorTime >= markEndTime - 0.06 || anchorTime >= clipEnd - 0.08) {
+      anchorTime = Math.max(0, Math.min(markEndTime - 0.08, targetMark.time));
+    }
+
+    const seekAbort = new AbortController();
+    await seekVideoFrameNonBlocking(video, anchorTime, seekAbort.signal, 450);
+
+    const cleanCanvas = captureCleanFrameCanvasNow();
+    if (!cleanCanvas) {
+      setMochaStatusMessage('El video aún no está listo. Reproduce un segundo, pausa y pulsa Seguir automático.');
+      return;
+    }
+
+    // Center the automatic 4-corner quad directly on the effect's live tracked or transformed position
+    const liveBody = latestBodyTargetsRef.current.get(targetMark.id);
+    const liveSurface = surfaceTargetsRef.current.get(targetMark.id);
+    const transform = getVfxMarkTransformAtTime(targetMark, anchorTime);
+    const w = cleanCanvas.width;
+    const h = cleanCanvas.height;
+    const rawCx = liveBody?.x ?? liveSurface?.x ?? transform.x;
+    const rawCy = liveBody?.y ?? liveSurface?.y ?? transform.y;
+    const scaleFactor = Math.max(0.5, Math.min(2.6, transform.scale || 1));
+    const baseHalf = Math.min(w, h) * 0.14 * scaleFactor;
+    const halfW = Math.max(52, Math.min(w * 0.28, baseHalf));
+    const halfH = Math.max(52, Math.min(h * 0.28, baseHalf));
+    const cx = Math.max(halfW + 8, Math.min(w - halfW - 8, Number.isFinite(rawCx) ? rawCx : w * 0.5));
+    const cy = Math.max(halfH + 8, Math.min(h - halfH - 8, Number.isFinite(rawCy) ? rawCy : h * 0.5));
+
+    const autoQuad: MochaQuad = orderQuadCorners([
+      { x: cx - halfW, y: cy - halfH },
+      { x: cx + halfW, y: cy - halfH },
+      { x: cx + halfW, y: cy + halfH },
+      { x: cx - halfW, y: cy + halfH },
+    ]);
+
+    const prevSession = mochaSessionsRef.current.get(targetMark.id);
+    if (prevSession) disposeMochaSession(prevSession);
+
+    const cvNow = getLoadedOpenCv();
+    const init = initMochaOpenCvSession(cvNow, cleanCanvas, autoQuad, anchorTime);
+    if (!init.session) {
+      setMochaStatusMessage(init.error ?? 'No se pudo iniciar el seguimiento automático en este fotograma.');
+      return;
+    }
+
+    // Clear conflicting trackers so Mocha owns the effect cleanly
+    opticalSurfaceAnchorsRef.current.delete(targetMark.id);
+    opticalSurfaceTrackersRef.current.delete(targetMark.id);
+    surfaceTargetsRef.current.delete(targetMark.id);
+    bodyTrackersRef.current.delete(targetMark.id);
+    previousBodyTargetsRef.current.delete(targetMark.id);
+    smoothedBodyTargetsRef.current.delete(targetMark.id);
+    lastValidBodyTargetsRef.current.delete(targetMark.id);
+    motionTrackersRef.current.delete(targetMark.id);
+    trackedPositionsRef.current.delete(targetMark.id);
+
+    mochaSessionsRef.current.set(targetMark.id, init.session);
+    const bounds = quadBounds(autoQuad);
+    const record: MochaTrackRecord = {
+      initialQuad: autoQuad,
+      anchorTime,
+      status: 'ready',
+      trackedPoints: init.pointCount,
+      engine: init.engine,
+      lastPoints: init.session.prevPts.map((p) => ({ x: p.x / init.session!.scaleX, y: p.y / init.session!.scaleY })),
+      keyframes: [{ time: anchorTime, quad: autoQuad, trackedPoints: init.pointCount }],
+    };
+
+    const updatedMark: VfxMark = {
+      ...targetMark,
+      x: bounds.cx,
+      y: bounds.cy,
+      mochaTrack: record,
+      bodyAnchor: undefined,
+      surfaceTrack: undefined,
+      motionTrack: false,
+      keyframeMode: false,
+      keyframePath: undefined,
+    };
+
+    const applyUpdate = (candidate: VfxMark): VfxMark => (candidate.id === targetMark!.id ? updatedMark : candidate);
+    marksRef.current = marksRef.current.map(applyUpdate);
+    setVfxMarks((previous) => previous.map(applyUpdate));
+    renderDirtyRef.current = true;
+
+    await startMochaTrack(targetMark.id, updatedMark);
+  }, [captureCleanFrameCanvasNow, duration, startMochaTrack]);
 
   const stopMochaTrack = useCallback(() => {
     const activeId = mochaTrackingMarkIdRef.current;
@@ -5787,9 +6153,27 @@ export default function App() {
     window.setTimeout(() => {
       suppressCanvasClickRef.current = false;
     }, 50);
+    if (autoAdvanceFramesRef.current > 0 && !isExportingRef.current && !playbackActiveRef.current) {
+      captureOnionFrame();
+      const baseTime = videoRef.current?.currentTime ?? currentTime;
+      seek(baseTime + autoAdvanceFramesRef.current / 30);
+    }
   };
 
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (event.button === 1 || (viewerPanModeRef.current && event.button === 0 && viewerZoomRef.current > 1.01)) {
+      event.preventDefault();
+      viewerPanDragRef.current = {
+        pointerId: event.pointerId,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startPanX: viewerPanRef.current.x,
+        startPanY: viewerPanRef.current.y,
+      };
+      suppressCanvasClickRef.current = true;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
     if (mochaDrawModeRef.current) {
       if (event.button === 0) {
         event.preventDefault();
@@ -5901,6 +6285,15 @@ export default function App() {
   };
 
   const handleCanvasPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const panDrag = viewerPanDragRef.current;
+    if (panDrag && panDrag.pointerId === event.pointerId) {
+      event.preventDefault();
+      setViewerPan(clampViewerPan(viewerZoomRef.current, {
+        x: panDrag.startPanX + (event.clientX - panDrag.startClientX),
+        y: panDrag.startPanY + (event.clientY - panDrag.startClientY),
+      }));
+      return;
+    }
     if (mochaDrawModeRef.current) {
       mochaCursorPointRef.current = canvasPoint(event.clientX, event.clientY);
       renderDirtyRef.current = true;
@@ -5957,6 +6350,11 @@ export default function App() {
   };
 
   const handleCanvasPointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (viewerPanDragRef.current?.pointerId === event.pointerId) {
+      viewerPanDragRef.current = null;
+      window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+      return;
+    }
     const cornerDrag = mochaDraggingCornerRef.current;
     if (cornerDrag && cornerDrag.pointerId === event.pointerId) {
       mochaDraggingCornerRef.current = null;
@@ -6006,6 +6404,10 @@ export default function App() {
   };
 
   const handleCanvasPointerCancel = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (viewerPanDragRef.current?.pointerId === event.pointerId) {
+      viewerPanDragRef.current = null;
+      return;
+    }
     if (mochaDraggingCornerRef.current?.pointerId === event.pointerId) {
       mochaDraggingCornerRef.current = null;
       return;
@@ -6281,6 +6683,7 @@ export default function App() {
       setMuzzleRelightingEnabled(state.muzzleRelightingEnabled ?? true);
       setSelectedMuzzlePresetId(state.selectedMuzzlePresetId ?? null);
       setActiveEyeVfxMode(state.activeEyeVfxMode ?? 'fire');
+      setHorrorEyeColor(normalizeHorrorEyeColor(state.horrorEyeColor));
       setBackgroundChanger(state.backgroundChanger ? { ...DEFAULT_BACKGROUND_CHANGER, ...state.backgroundChanger } : DEFAULT_BACKGROUND_CHANGER);
       setQualityEnhancer(state.qualityEnhancer ? { ...DEFAULT_QUALITY_ENHANCER, ...state.qualityEnhancer } : DEFAULT_QUALITY_ENHANCER);
       setCinemaPacks(normalizeCinemaPacks(state.cinemaPacks));
@@ -6395,6 +6798,7 @@ export default function App() {
         muzzleRelightingEnabled,
         selectedMuzzlePresetId,
         activeEyeVfxMode,
+        horrorEyeColor,
         backgroundChanger,
         qualityEnhancer,
         cinemaPacks,
@@ -6437,7 +6841,7 @@ export default function App() {
     activeBurstMode, activeEyeVfxMode, activeFilter, activeFiringAngle, activeHollywoodPreset, activeOverlay,
     activeVfx, activeWeapon, audioTrack, backgroundChanger, chromaBackgroundName, chromaEdgeSmoothness,
     chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaPreset, chromaSimilarity, cinemaPacks, currentTime,
-    exportFileName, exportFrameRate, exportQuality, exportResolution, motionTrackEnabled, muzzleRelightingEnabled,
+    exportFileName, exportFrameRate, exportQuality, exportResolution, horrorEyeColor, motionTrackEnabled, muzzleRelightingEnabled,
     pendingTelekinesis, projectAspectRatio, qualityEnhancer, segments, selectedAudioClipId,
     selectedMuzzlePresetId, selectedSegmentId, selectedVfxMarkId, shakeIntensity, studioAudioSettings, vfxMarks,
   ]);
@@ -7334,6 +7738,12 @@ export default function App() {
           }}
           activeEyeVfxMode={activeEyeVfxMode}
           onEyeVfxModeChange={setActiveEyeVfxMode}
+          horrorEyeColor={horrorEyeColor}
+          onHorrorEyeColorChange={(patch) => {
+            setHorrorEyeColor((prev) => normalizeHorrorEyeColor({ ...prev, ...patch }));
+            renderDirtyRef.current = true;
+          }}
+          onFocusEyes={handleFocusEyes}
           backgroundChanger={backgroundChanger}
           onBackgroundChangerChange={(patch) => {
             setBackgroundChanger((prev) => ({ ...prev, ...patch }));
@@ -7386,6 +7796,8 @@ export default function App() {
           mochaKeyframeCount={vfxMarks.find((m) => m.id === selectedVfxMarkId)?.mochaTrack?.keyframes.length ?? 0}
           mochaStatusMessage={mochaStatusMessage}
           mochaHasSelectedMark={vfxMarks.some((mark) => mark.id === selectedVfxMarkId)}
+          mochaHasAnyMark={vfxMarks.length > 0}
+          onMochaAutoTrack={() => void startMochaAutoOneClick()}
           onMochaStartDraw={startMochaDrawQuad}
           onMochaCancelDraw={cancelMochaDrawQuad}
           onMochaTrack={() => void startMochaTrack()}
@@ -7608,6 +8020,38 @@ export default function App() {
         </section>
 
         <main className="flex min-h-0 flex-1 flex-col">
+          {!isFullscreen && (
+            <ViewerToolsBar
+              hasVideo={hasVideo}
+              zoom={viewerZoom}
+              onZoomChange={handleViewerZoomChange}
+              onResetView={handleResetViewerView}
+              onFocusEyes={handleFocusEyes}
+              hasDetectedEyes={hasDetectedEyes}
+              panMode={viewerPanMode}
+              onTogglePanMode={() => setViewerPanMode((prev) => !prev)}
+              onionSkinEnabled={onionSkinEnabled}
+              onToggleOnionSkin={() => {
+                setOnionSkinEnabled((prev) => {
+                  if (!prev) captureOnionFrame();
+                  renderDirtyRef.current = true;
+                  return !prev;
+                });
+              }}
+              onionSkinOpacity={onionSkinOpacity}
+              onOnionSkinOpacityChange={(val) => {
+                setOnionSkinOpacity(val);
+                renderDirtyRef.current = true;
+              }}
+              traceTranslucent={traceTranslucent}
+              onToggleTraceTranslucent={() => {
+                setTraceTranslucent((prev) => !prev);
+                renderDirtyRef.current = true;
+              }}
+              autoAdvanceFrames={autoAdvanceFrames}
+              onCycleAutoAdvance={() => setAutoAdvanceFrames((prev) => ((prev + 1) % 4) as 0 | 1 | 2 | 3)}
+            />
+          )}
           <div className="bg-editor-grid relative flex min-h-0 flex-1 items-center justify-center p-1 md:p-1.5">
             {/* Elemento de video oculto: alimenta el canvas */}
             <video ref={videoRef} src="" className="hidden" playsInline crossOrigin="anonymous" />
@@ -7619,6 +8063,13 @@ export default function App() {
             />
             <div
               ref={previewStageRef}
+              onWheel={(event) => {
+                if (!hasVideo) return;
+                if (event.deltaY === 0) return;
+                event.preventDefault();
+                const step = event.deltaY < 0 ? 0.25 : -0.25;
+                handleViewerZoomChange(viewerZoomRef.current + step);
+              }}
               onDragEnter={(event) => { event.preventDefault(); setIsPreviewDragOver(true); }}
               onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; }}
               onDragLeave={(event) => {
@@ -7626,7 +8077,7 @@ export default function App() {
                 if (!(related instanceof Node) || !event.currentTarget.contains(related)) setIsPreviewDragOver(false);
               }}
               onDrop={handlePreviewMediaDrop}
-              className={`relative flex min-h-0 min-w-0 items-center justify-center ${isFullscreen ? 'h-screen w-screen bg-black p-6' : 'h-full w-full'} ${isPreviewDragOver ? 'rounded-xl ring-2 ring-inset ring-neon-cyan bg-neon-cyan/10' : ''}`}
+              className={`relative flex min-h-0 min-w-0 items-center justify-center overflow-hidden ${isFullscreen ? 'h-screen w-screen bg-black p-6' : 'h-full w-full'} ${isPreviewDragOver ? 'rounded-xl ring-2 ring-inset ring-neon-cyan bg-neon-cyan/10' : ''}`}
             >
               <canvas
                 ref={previewCanvasRef}
@@ -7637,6 +8088,7 @@ export default function App() {
                 onPointerUp={handleCanvasPointerUp}
                 onPointerCancel={handleCanvasPointerCancel}
                 onClick={(e) => {
+                  if (viewerPanModeRef.current && viewerZoomRef.current > 1.01) return;
                   if (mochaDrawModeRef.current) return;
                   if (suppressCanvasClickRef.current) {
                     suppressCanvasClickRef.current = false;
@@ -7650,10 +8102,14 @@ export default function App() {
                   if (isAutoEditing || isExporting) return;
                   if (activeVfx && activeVfx !== 'objectRemoval' && activeVfx !== 'title') addVfxMark(e.clientX, e.clientY);
                 }}
-                style={previewDisplaySize ? { width: `${previewDisplaySize.width}px`, height: `${previewDisplaySize.height}px` } : undefined}
+                style={{
+                  ...(previewDisplaySize ? { width: `${previewDisplaySize.width}px`, height: `${previewDisplaySize.height}px` } : {}),
+                  transform: `translate(${viewerPan.x}px, ${viewerPan.y}px) scale(${viewerZoom})`,
+                  transformOrigin: 'center center',
+                }}
                 className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
                   hasVideo ? 'block' : 'hidden'
-                } touch-none ${mochaDrawMode || objectRemovalDraft || titlePlacementArmed ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
+                } touch-none ${viewerPanMode && viewerZoom > 1.01 ? 'cursor-grab active:cursor-grabbing' : mochaDrawMode || objectRemovalDraft || titlePlacementArmed ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
               />
               {isPreviewDragOver && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-black/45 text-sm font-semibold text-cyan-100">Suelta para cargar en la vista previa</div>}
               {!isFullscreen && (
