@@ -56,6 +56,7 @@ import {
   type HorrorFxBuffers,
   type HorrorFxSettings,
 } from './fx/horrorFx';
+import { isTimedEffectActiveAtTime } from './fx/effectTiming';
 import { createFxLayers, resizeFxLayers, applyFilter, drawOverlay, computeCameraTransform } from './fx/engine';
 import type { FilterId, OverlayId } from './fx/definitions';
 import {
@@ -1412,6 +1413,7 @@ export default function App() {
   const [selectedSegmentId, setSelectedSegmentId] = useState<number | null>(null);
   const [selectedAudioClipId, setSelectedAudioClipId] = useState<number | null>(null);
   const [videoVolume, setVideoVolume] = useState(100);
+  const videoVolumeBeforeMuteRef = useRef(100);
   const [masterAudioLevel, setMasterAudioLevel] = useState(0);
   const [studioAudioSettings, setStudioAudioSettingsState] = useState<StudioAudioSettings>(() => {
     try {
@@ -2043,14 +2045,16 @@ export default function App() {
       rafRef.current = requestAnimationFrame(render);
       if (video.readyState < 2) return;
       const frameTime = video.currentTime;
-      const livePreviewFx = levitationRef.current.enabled
+      const livePreviewFx = isTimedEffectActiveAtTime(levitationRef.current, frameTime)
         || isFireHandsActiveAtTime(fireHandsRef.current, frameTime)
         || firePinArmedRef.current
         || bulletBloodArmedRef.current
-        || teleportRef.current.enabled
-        || horrorFxRef.current.enabled
+        || isTimedEffectActiveAtTime(teleportRef.current, frameTime)
+        || isTimedEffectActiveAtTime(horrorFxRef.current, frameTime)
         || isBulletBloodActiveAtTime(bulletBloodRef.current, frameTime)
-        || (horrorEyeColorRef.current.enabled && horrorEyeColorRef.current.lensPattern !== 'none' && Math.abs(horrorEyeColorRef.current.lensRotationSpeed) > 0.02);
+        || (isTimedEffectActiveAtTime(horrorEyeColorRef.current, frameTime)
+          && horrorEyeColorRef.current.lensPattern !== 'none'
+          && Math.abs(horrorEyeColorRef.current.lensRotationSpeed) > 0.02);
       const renderContinuously = !video.paused || playbackActiveRef.current || isExportingRef.current || livePreviewFx;
       if (!renderDirtyRef.current && !renderContinuously && Math.abs(frameTime - lastRenderedVideoTime) < 0.001) return;
       renderDirtyRef.current = false;
@@ -2153,23 +2157,27 @@ export default function App() {
       const editTime = getEditElapsed(time, activeSegments);
       const fireHandsActiveAtTime = isFireHandsActiveAtTime(fireHandsRef.current, time);
       const bulletBloodActiveAtTime = isBulletBloodActiveAtTime(bulletBloodRef.current, time);
+      const horrorEyeActiveAtTime = isTimedEffectActiveAtTime(horrorEyeColorRef.current, time);
+      const levitationActiveAtTime = isTimedEffectActiveAtTime(levitationRef.current, time);
+      const teleportActiveAtTime = isTimedEffectActiveAtTime(teleportRef.current, time);
+      const horrorFxActiveAtTime = isTimedEffectActiveAtTime(horrorFxRef.current, time);
       const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes' || activeVfxRef.current === 'eyeVfx'
-        || horrorEyeColorRef.current.enabled
+        || horrorEyeActiveAtTime
         || bulletBloodArmedRef.current
         || firePinArmedRef.current
         || bulletBloodActiveAtTime
-        || horrorFxRef.current.enabled
+        || horrorFxActiveAtTime
         || (fireHandsActiveAtTime && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0))
         || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle')
         || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && isVfxMarkActiveAtTime(mark, time));
       if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
         lastFaceVideoFrameTimeRef.current = time;
         faceVideoFrameCountRef.current += 1;
-        const everyFrameForEyes = horrorEyeColorRef.current.enabled
+        const everyFrameForEyes = horrorEyeActiveAtTime
           || bulletBloodArmedRef.current
           || firePinArmedRef.current
           || bulletBloodActiveAtTime
-          || horrorFxRef.current.enabled
+          || horrorFxActiveAtTime
           || (fireHandsActiveAtTime && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0));
         const shouldInferFace = everyFrameForEyes || (faceVideoFrameCountRef.current - 1) % 3 === 0;
         if (shouldInferFace) {
@@ -2226,8 +2234,8 @@ export default function App() {
         || bulletBloodArmedRef.current
         || firePinArmedRef.current
         || bulletBloodActiveAtTime
-        || teleportRef.current.enabled
-        || horrorFxRef.current.enabled
+        || teleportActiveAtTime
+        || horrorFxActiveAtTime
         || isBodyTrackableVfx(activeVfxRef.current)
         || showBodySkeletonOverlayRef.current
         || marksRef.current.some((mark) => (!!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx)) && isVfxMarkActiveAtTime(mark, time));
@@ -2264,16 +2272,16 @@ export default function App() {
         || id === 'muzzle' || id === 'bulletHole'
         || id === 'pumpedBlood' || id === 'opticalInvisibility' || id === 'armFireWrap';
       const subjectEffectNeeded = backgroundChangerRef.current.enabled
-        || levitationRef.current.enabled
+        || levitationActiveAtTime
         || fireHandsActiveAtTime
-        || teleportRef.current.enabled
-        || horrorFxRef.current.enabled
+        || teleportActiveAtTime
+        || horrorFxActiveAtTime
         || isSubjectPipelineEffect(activeVfxRef.current)
         || marksRef.current.some((mark) => isSubjectPipelineEffect(mark.vfx) && isVfxMarkActiveAtTime(mark, time));
       if (!mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
         lastSubjectInferenceTimeRef.current = time;
         subjectInferenceFrameRef.current += 1;
-        const shouldInferSubject = (levitationRef.current.enabled || fireHandsActiveAtTime || teleportRef.current.enabled || horrorFxRef.current.enabled)
+        const shouldInferSubject = (levitationActiveAtTime || fireHandsActiveAtTime || teleportActiveAtTime || horrorFxActiveAtTime)
           ? true
           : (subjectInferenceFrameRef.current - 1) % 3 === 0;
         if (shouldInferSubject) {
@@ -3078,18 +3086,18 @@ export default function App() {
       const liveFxTime = time;
 
       // Paint horror contact lenses BEFORE levitation so the glowing eyes lift and tilt locked with the floating face
-      if (horrorEyeColorRef.current.enabled && faceLandmarksRef.current.length > 0) {
+      if (horrorEyeActiveAtTime && faceLandmarksRef.current.length > 0) {
         drawHorrorEyeColorOverlay(ctx, faceLandmarksRef.current, w, h, horrorEyeColorRef.current, liveFxTime);
       }
 
       let liftTransform = null;
-      if (levitationRef.current.enabled && subjectMaskCanvasRef.current) {
+      if (levitationActiveAtTime && subjectMaskCanvasRef.current) {
         levitationBuffersRef.current ??= createLevitationBuffers();
         liftTransform = drawSuperpowerLevitation(ctx, w, h, subjectMaskCanvasRef.current, levitationRef.current, liveFxTime, levitationBuffersRef.current);
       }
 
       // Draw multi-layer real horror effects (face veins clipped strictly inside oval, blood tears, tendrils, ghost double, aura, flicker)
-      if (horrorFxRef.current.enabled) {
+      if (horrorFxActiveAtTime) {
         horrorFxBuffersRef.current ??= createHorrorFxBuffers();
         drawHorrorFxOverlay(
           ctx,
@@ -3137,7 +3145,7 @@ export default function App() {
       }
 
       // Apply real silhouette-tracked teleportation LAST so the person vanishes/portals/glitches out with all active effects!
-      if (teleportRef.current.enabled) {
+      if (teleportActiveAtTime) {
         teleportBuffersRef.current ??= createTeleportBuffers();
         drawTeleportOverlay(
           ctx,
@@ -4075,8 +4083,18 @@ export default function App() {
 
   const changeVideoVolume = (volume: number) => {
     const safeVolume = Math.max(0, Math.min(200, volume));
+    if (safeVolume > 0) videoVolumeBeforeMuteRef.current = safeVolume;
     setVideoVolume(safeVolume);
     if (videoRef.current) setMediaElementAudioVolume(videoRef.current, safeVolume / 100);
+  };
+
+  const toggleVideoMute = () => {
+    if (videoVolume > 0) {
+      videoVolumeBeforeMuteRef.current = videoVolume;
+      changeVideoVolume(0);
+    } else {
+      changeVideoVolume(videoVolumeBeforeMuteRef.current || 100);
+    }
   };
 
   const handleAutoEdit = useCallback(async () => {
@@ -8004,6 +8022,8 @@ export default function App() {
           autoEditStyle={autoEditStyle}
           onAutoEditStyleChange={setAutoEditStyle}
           hasVideo={hasVideo && !!duration}
+          playheadTime={currentTime}
+          clipDuration={duration}
           autoEditBusy={isAutoEditing}
           autoEditMessage={autoEditMessage}
           autoEditProgress={autoEditProgress}
@@ -8032,7 +8052,12 @@ export default function App() {
           onEyeVfxModeChange={setActiveEyeVfxMode}
           horrorEyeColor={horrorEyeColor}
           onHorrorEyeColorChange={(patch) => {
-            setHorrorEyeColor((prev) => normalizeHorrorEyeColor({ ...prev, ...patch }));
+            const playheadTime = videoRef.current?.currentTime ?? currentTime;
+            setHorrorEyeColor((prev) => normalizeHorrorEyeColor({
+              ...prev,
+              ...patch,
+              ...(!prev.enabled && patch.enabled ? { startTime: patch.startTime ?? playheadTime } : {}),
+            }));
             renderDirtyRef.current = true;
           }}
           onFocusEyes={handleFocusEyes}
@@ -8040,7 +8065,12 @@ export default function App() {
           subjectAiStatus={subjectAiStatus}
           onLevitationChange={(patch) => {
             setLevitation((prev) => {
-              const next = normalizeLevitation({ ...prev, ...patch });
+              const playheadTime = videoRef.current?.currentTime ?? currentTime;
+              const next = normalizeLevitation({
+                ...prev,
+                ...patch,
+                ...(!prev.enabled && patch.enabled ? { startTime: patch.startTime ?? playheadTime } : {}),
+              });
               if (!prev.enabled && next.enabled) lastSubjectInferenceTimeRef.current = Number.NaN;
               return next;
             });
@@ -8117,7 +8147,16 @@ export default function App() {
           teleport={teleport}
           onTeleportChange={(patch) => {
             setTeleport((prev) => {
-              const next = normalizeTeleport({ ...prev, ...patch });
+              const playheadTime = videoRef.current?.currentTime ?? currentTime;
+              const activating = !prev.enabled && patch.enabled === true;
+              const next = normalizeTeleport({
+                ...prev,
+                ...patch,
+                ...(activating ? {
+                  startTime: patch.startTime ?? playheadTime,
+                  triggerAt: patch.triggerAt ?? playheadTime,
+                } : {}),
+              });
               if (!prev.enabled && next.enabled) {
                 lastSubjectInferenceTimeRef.current = Number.NaN;
                 lastPoseInferenceTimeRef.current = Number.NaN;
@@ -8127,11 +8166,12 @@ export default function App() {
             renderDirtyRef.current = true;
           }}
           onTeleportTriggerNow={() => {
-            const liveFxTime = videoRef.current?.currentTime ?? 0;
+            const liveFxTime = videoRef.current?.currentTime ?? currentTime;
             setTeleport((prev) => normalizeTeleport({
               ...prev,
               enabled: true,
               mode: prev.mode === 'manual' ? 'blink' : prev.mode,
+              startTime: liveFxTime,
               triggerAt: liveFxTime,
             }));
             lastSubjectInferenceTimeRef.current = Number.NaN;
@@ -8140,7 +8180,12 @@ export default function App() {
           horrorFx={horrorFx}
           onHorrorFxChange={(patch) => {
             setHorrorFx((prev) => {
-              const next = normalizeHorrorFx({ ...prev, ...patch });
+              const playheadTime = videoRef.current?.currentTime ?? currentTime;
+              const next = normalizeHorrorFx({
+                ...prev,
+                ...patch,
+                ...(!prev.enabled && patch.enabled ? { startTime: patch.startTime ?? playheadTime } : {}),
+              });
               if (!prev.enabled && next.enabled) {
                 lastFaceVideoFrameTimeRef.current = null;
                 lastPoseInferenceTimeRef.current = Number.NaN;
@@ -8625,8 +8670,11 @@ export default function App() {
             isPlaying={isPlaying}
             currentTime={currentTime}
             duration={segments.length > 0 ? duration : 0}
+            videoVolume={videoVolume}
             onTogglePlay={togglePlay}
             onSeek={seek}
+            onVideoVolumeChange={changeVideoVolume}
+            onToggleVideoMute={toggleVideoMute}
           />
 
           {exportError && (

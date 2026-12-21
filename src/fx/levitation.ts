@@ -1,7 +1,13 @@
+import { DEFAULT_TIMED_EFFECT_DURATION } from './effectTiming';
+
 export type LevitationMode = 'hover' | 'rise' | 'pulse' | 'manual';
 
 export interface LevitationSettings {
   enabled: boolean;
+  /** Video playhead time when this effect starts. */
+  startTime: number;
+  /** Seconds this effect remains active on the timeline. */
+  duration: number;
   mode: LevitationMode;
   /** Fraction of canvas height to lift the character (0.02..0.38) */
   height: number;
@@ -26,6 +32,8 @@ export interface LevitationSettings {
 
 export const DEFAULT_LEVITATION: LevitationSettings = {
   enabled: false,
+  startTime: 0,
+  duration: DEFAULT_TIMED_EFFECT_DURATION,
   mode: 'hover',
   height: 0.14,
   bobAmplitude: 0.025,
@@ -78,6 +86,8 @@ export function normalizeLevitation(input?: Partial<LevitationSettings> | null):
     : DEFAULT_LEVITATION.mode;
   return {
     enabled: Boolean(input?.enabled),
+    startTime: clamp(input?.startTime, 0, 36000, DEFAULT_LEVITATION.startTime),
+    duration: clamp(input?.duration, 0.2, 36000, DEFAULT_LEVITATION.duration),
     mode,
     height: clamp(input?.height, 0.02, 0.38, DEFAULT_LEVITATION.height),
     bobAmplitude: clamp(input?.bobAmplitude, 0, 0.08, DEFAULT_LEVITATION.bobAmplitude),

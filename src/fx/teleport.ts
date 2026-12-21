@@ -1,11 +1,16 @@
 import type { ArmPosePoint } from './vfx';
 import type { LiftTransformOverride } from './fireHands';
+import { DEFAULT_TIMED_EFFECT_DURATION } from './effectTiming';
 
 export type TeleportStyle = 'nightcrawler' | 'glitch' | 'portal' | 'disintegrate' | 'lightning' | 'shadow';
 export type TeleportMode = 'vanish' | 'appear' | 'blink' | 'manual';
 
 export interface TeleportSettings {
   enabled: boolean;
+  /** Video playhead time when this effect starts. */
+  startTime: number;
+  /** Seconds this effect remains active on the timeline. */
+  duration: number;
   style: TeleportStyle;
   mode: TeleportMode;
   color: string;
@@ -23,6 +28,8 @@ export interface TeleportSettings {
 
 export const DEFAULT_TELEPORT: TeleportSettings = {
   enabled: false,
+  startTime: 0,
+  duration: DEFAULT_TIMED_EFFECT_DURATION,
   style: 'nightcrawler',
   mode: 'blink',
   color: '#a855f7',
@@ -71,6 +78,8 @@ export function normalizeTeleport(input?: Partial<TeleportSettings> | null): Tel
     : DEFAULT_TELEPORT.mode;
   return {
     enabled: Boolean(input?.enabled),
+    startTime: clamp(input?.startTime, 0, 36000, DEFAULT_TELEPORT.startTime),
+    duration: clamp(input?.duration, 0.2, 36000, DEFAULT_TELEPORT.duration),
     style,
     mode,
     color: isHex(input?.color) ? input.color : DEFAULT_TELEPORT.color,

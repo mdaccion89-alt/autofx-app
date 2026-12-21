@@ -1,4 +1,4 @@
-import { Pause, Play } from 'lucide-react';
+import { Minus, Pause, Play, Plus, Volume2, VolumeX } from 'lucide-react';
 import { formatTime } from '../utils/media';
 
 interface PlayerControlsProps {
@@ -6,8 +6,11 @@ interface PlayerControlsProps {
   isPlaying: boolean;
   currentTime: number;
   duration: number;
+  videoVolume: number;
   onTogglePlay: () => void;
   onSeek: (time: number) => void;
+  onVideoVolumeChange: (volume: number) => void;
+  onToggleVideoMute: () => void;
 }
 
 export default function PlayerControls({
@@ -15,8 +18,11 @@ export default function PlayerControls({
   isPlaying,
   currentTime,
   duration,
+  videoVolume,
   onTogglePlay,
   onSeek,
+  onVideoVolumeChange,
+  onToggleVideoMute,
 }: PlayerControlsProps) {
   const progress = duration > 0 ? (currentTime / duration) * 100 : 0;
 
@@ -60,6 +66,44 @@ export default function PlayerControls({
       <span className="w-12 flex-shrink-0 font-mono text-xs text-gray-500">
         {formatTime(duration)}
       </span>
+
+      <div className="flex flex-shrink-0 items-center gap-0.5 border-l border-night-700 pl-2">
+        <button
+          type="button"
+          onClick={() => onVideoVolumeChange(videoVolume - 10)}
+          disabled={duration === 0 || videoVolume <= 0}
+          title={language === 'es' ? 'Bajar volumen del video' : 'Lower video volume'}
+          aria-label={language === 'es' ? 'Bajar volumen del video' : 'Lower video volume'}
+          className="flex h-7 w-7 items-center justify-center rounded text-gray-400 transition hover:bg-night-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+        >
+          <Minus className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onToggleVideoMute}
+          disabled={duration === 0}
+          title={videoVolume > 0
+            ? (language === 'es' ? 'Silenciar video' : 'Mute video')
+            : (language === 'es' ? 'Activar sonido del video' : 'Unmute video')}
+          aria-label={videoVolume > 0
+            ? (language === 'es' ? 'Silenciar video' : 'Mute video')
+            : (language === 'es' ? 'Activar sonido del video' : 'Unmute video')}
+          className="flex h-7 min-w-8 items-center justify-center gap-1 rounded px-1 text-gray-300 transition hover:bg-night-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+        >
+          {videoVolume > 0 ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5 text-red-300" />}
+          <span className="w-7 text-right font-mono text-[9px]">{videoVolume}%</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onVideoVolumeChange(videoVolume + 10)}
+          disabled={duration === 0 || videoVolume >= 200}
+          title={language === 'es' ? 'Subir volumen del video' : 'Raise video volume'}
+          aria-label={language === 'es' ? 'Subir volumen del video' : 'Raise video volume'}
+          className="flex h-7 w-7 items-center justify-center rounded text-gray-400 transition hover:bg-night-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+        >
+          <Plus className="h-3.5 w-3.5" />
+        </button>
+      </div>
     </div>
   );
 }

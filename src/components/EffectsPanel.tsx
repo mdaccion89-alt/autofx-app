@@ -7,14 +7,16 @@ import { QUALITY_PRESETS, VIRTUAL_SCENES, type BackgroundChangerSettings, type Q
 import { CINEMA_PACK_CATALOG, type CinemaPackId, type CinemaPackMeta, type CinemaPackSettings, type CinemaPacksState } from '../fx/cinemaPacks';
 import { playActionPack50Sound, playMuzzleCategorySound, STUDIO_AUDIO_PACK_CATALOG, type StudioAudioEngineId, type StudioAudioPackMeta, type StudioAudioPresetId, type StudioAudioSettings, type WeaponBurstMode, type WeaponId } from '../fx/sound';
 import { ACTION_PACK_50_CATEGORIES, ACTION_PACK_50_PRESETS, type ActionPack50Category, type ActionPack50Preset } from '../fx/actionPack50';
+import { formatTime } from '../utils/media';
+import { isTimedEffectActiveAtTime } from '../fx/effectTiming';
 import HorrorEyePanel from './HorrorEyePanel';
 import type { HorrorEyeColorSettings } from '../fx/horrorEyeColor';
 import LevitationPanel from './LevitationPanel';
 import type { LevitationSettings } from '../fx/levitation';
 import FireHandsPanel from './FireHandsPanel';
-import type { FireHandsSettings } from '../fx/fireHands';
+import { isFireHandsActiveAtTime, type FireHandsSettings } from '../fx/fireHands';
 import BulletBloodPanel, { type BulletBloodZone } from './BulletBloodPanel';
-import type { BulletBloodSettings } from '../fx/bulletBlood';
+import { isBulletBloodActiveAtTime, type BulletBloodSettings } from '../fx/bulletBlood';
 import TeleportPanel from './TeleportPanel';
 import type { TeleportSettings } from '../fx/teleport';
 import HorrorFxPanel from './HorrorFxPanel';
@@ -30,6 +32,8 @@ interface EffectsPanelProps {
   onObjectRemovalModeChange: (mode: 'brush' | 'rectangle') => void;
   onObjectRemovalBrushSizeChange: (size: number) => void;
   hasVideo: boolean;
+  playheadTime: number;
+  clipDuration: number;
   autoEditBusy: boolean;
   autoEditMessage: string;
   autoEditProgress: number;
@@ -213,6 +217,8 @@ export default function EffectsPanel({
   onObjectRemovalModeChange,
   onObjectRemovalBrushSizeChange,
   hasVideo,
+  playheadTime,
+  clipDuration,
   autoEditBusy,
   autoEditMessage,
   autoEditProgress,
@@ -404,6 +410,110 @@ export default function EffectsPanel({
       return `${preset.name} ${preset.family} ${preset.tags.join(' ')} ${preset.weapon ?? ''}`.toLowerCase().includes(query);
     });
   }, [presetCategory, presetQuery]);
+
+  const lastFirePinIndex = fireHands.pins.length - 1;
+  const lastFirePin = lastFirePinIndex >= 0 ? fireHands.pins[lastFirePinIndex] : null;
+  const lastBloodWoundIndex = bulletBlood.wounds.length - 1;
+  const lastBloodWound = lastBloodWoundIndex >= 0 ? bulletBlood.wounds[lastBloodWoundIndex] : null;
+  const studioRange = (() => {
+    if (!activeStudioTool) return null;
+    if (activeStudioTool === 'fire') {
+      if (fireHands.placementMode === 'pins' && lastFirePin) {
+        return {
+          startTime: lastFirePin.triggerTime ?? 0,
+          duration: lastFirePin.duration ?? fireHands.duration,
+          hasPlacedEffect: true,
+          label: 'último punto de fuego',
+        };
+      }
+      if (fireHands.placementMode === 'pins') {
+        return { startTime: playheadTime, duration: fireHands.duration, hasPlacedEffect: false, label: 'próximo punto de fuego' };
+      }
+      return { startTime: fireHands.startTime, duration: fireHands.duration, hasPlacedEffect: true, label: 'fuego corporal' };
+    }
+    if (activeStudioTool === 'blood') {
+      if (lastBloodWound) {
+        return {
+          startTime: lastBloodWound.triggerTime,
+          duration: lastBloodWound.duration ?? bulletBlood.duration,
+          hasPlacedEffect: true,
+          label: 'última herida',
+        };
+      }
+      return { startTime: playheadTime, duration: bulletBlood.duration, hasPlacedEffect: false, label: 'próxima herida' };
+    }
+    if (activeStudioTool === 'eyes') return { startTime: horrorEyeColor.startTime, duration: horrorEyeColor.duration, hasPlacedEffect: true, label: 'ojos' };
+    if (activeStudioTool === 'float') return { startTime: levitation.startTime, duration: levitation.duration, hasPlacedEffect: true, label: 'flotar' };
+    if (activeStudioTool === 'teleport') return { startTime: teleport.startTime, duration: teleport.duration, hasPlacedEffect: true, label: 'teletransporte' };
+    return { startTime: horrorFx.startTime, duration: horrorFx.duration, hasPlacedEffect: true, label: 'terror' };
+  })();
+
+  const updateStudioRange = (patch: { startTime?: number; duration?: number }) => {
+    if (!activeStudioTool) return;
+    if (activeStudioTool === 'fire') {
+      if (fireHands.placementMode === 'pins' && lastFirePin) {
+        onFireHandsChange({
+          pins: fireHands.pins.map((pin, index) => index === lastFirePinIndex
+            ? { ...pin, ...(patch.startTime === undefined ? {} : { triggerTime: patch.startTime }), ...(patch.duration === undefined ? {} : { duration: patch.duration }) }
+            : pin),
+        });
+      } else {
+        onFireHandsChange(patch);
+      }
+      return;
+    }
+    if (activeStudioTool === 'blood') {
+      if (lastBloodWound) {
+        onBulletBloodChange({
+          wounds: bulletBlood.wounds.map((wound, index) => index === lastBloodWoundIndex
+            ? { ...wound, ...(patch.startTime === undefined ? {} : { triggerTime: patch.startTime }), ...(patch.duration === undefined ? {} : { duration: patch.duration }) }
+            : wound),
+        });
+      } else if (patch.duration !== undefined) {
+        onBulletBloodChange({ duration: patch.duration });
+      }
+      return;
+    }
+    if (activeStudioTool === 'eyes') onHorrorEyeColorChange(patch);
+    else if (activeStudioTool === 'float') onLevitationChange(patch);
+    else if (activeStudioTool === 'teleport') onTeleportChange({
+      ...patch,
+      ...(patch.startTime === undefined ? {} : { triggerAt: patch.startTime }),
+    });
+    else if (activeStudioTool === 'horror') onHorrorFxChange(patch);
+  };
+
+  const setStudioRangeStartHere = () => {
+    if (!studioRange) return;
+    const startTime = Math.max(0, Math.min(playheadTime, Math.max(0, clipDuration - 0.2)));
+    const remaining = Math.max(0.2, clipDuration - startTime);
+    updateStudioRange({ startTime, duration: Math.max(0.2, Math.min(studioRange.duration, remaining)) });
+  };
+
+  const setStudioRangeEndHere = () => {
+    if (!studioRange) return;
+    const endTime = Math.min(playheadTime, clipDuration);
+    if (endTime < studioRange.startTime + 0.2) return;
+    updateStudioRange({ duration: endTime - studioRange.startTime });
+  };
+
+  const updateStudioRangeDuration = (duration: number) => updateStudioRange({ duration });
+  const studioRangeEnd = studioRange ? Math.min(clipDuration || Number.POSITIVE_INFINITY, studioRange.startTime + studioRange.duration) : 0;
+  const studioRangeDisplayedDuration = studioRange
+    ? Math.max(0.2, Math.min(studioRange.duration, clipDuration > studioRange.startTime ? clipDuration - studioRange.startTime : studioRange.duration))
+    : 0;
+  const studioRangeMaxDuration = studioRange
+    ? Math.max(0.2, Math.min(36000, clipDuration > studioRange.startTime ? clipDuration - studioRange.startTime : 36000))
+    : 20;
+  const canSetStudioRangeAtPlayhead = Boolean(hasVideo && studioRange?.hasPlacedEffect);
+  const activeStudioEffectCount = [
+    isFireHandsActiveAtTime(fireHands, playheadTime),
+    isBulletBloodActiveAtTime(bulletBlood, playheadTime),
+    isTimedEffectActiveAtTime(horrorEyeColor, playheadTime),
+    isTimedEffectActiveAtTime(levitation, playheadTime),
+    isTimedEffectActiveAtTime(teleport, playheadTime),
+    isTimedEffectActiveAtTime(horrorFx, playheadTime),
+  ].filter(Boolean).length;
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col bg-night-900/70">
@@ -1530,17 +1640,17 @@ export default function EffectsPanel({
                   Herramientas de Estudio
                 </span>
                 <span className="text-[9px] text-gray-500">
-                  {[fireHands.enabled, bulletBlood.enabled, horrorEyeColor.enabled, levitation.enabled, teleport.enabled, horrorFx.enabled].filter(Boolean).length} activos
+                  {activeStudioEffectCount} activos en el cabezal
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-1">
                 {([
-                  { id: 'fire' as const, label: 'Fuego', Icon: Flame, on: fireHands.enabled, dot: 'bg-orange-400', activeCls: 'border-orange-400/70 bg-orange-500/20 text-orange-100' },
-                  { id: 'blood' as const, label: 'Sangre', Icon: Droplets, on: bulletBlood.enabled, dot: 'bg-rose-400', activeCls: 'border-rose-400/70 bg-rose-500/20 text-rose-100' },
-                  { id: 'eyes' as const, label: 'Ojos', Icon: Eye, on: horrorEyeColor.enabled, dot: 'bg-cyan-400', activeCls: 'border-cyan-400/70 bg-cyan-500/20 text-cyan-100' },
-                  { id: 'float' as const, label: 'Flotar', Icon: Sparkle, on: levitation.enabled, dot: 'bg-violet-400', activeCls: 'border-violet-400/70 bg-violet-500/20 text-violet-100' },
-                  { id: 'teleport' as const, label: 'Teletrans.', Icon: Zap, on: teleport.enabled, dot: 'bg-purple-400', activeCls: 'border-purple-400/70 bg-purple-500/25 text-purple-100' },
-                  { id: 'horror' as const, label: 'Terror', Icon: Skull, on: horrorFx.enabled, dot: 'bg-red-400', activeCls: 'border-red-400/70 bg-red-600/25 text-red-100' },
+                  { id: 'fire' as const, label: 'Fuego', Icon: Flame, on: isFireHandsActiveAtTime(fireHands, playheadTime), dot: 'bg-orange-400', activeCls: 'border-orange-400/70 bg-orange-500/20 text-orange-100' },
+                  { id: 'blood' as const, label: 'Sangre', Icon: Droplets, on: isBulletBloodActiveAtTime(bulletBlood, playheadTime), dot: 'bg-rose-400', activeCls: 'border-rose-400/70 bg-rose-500/20 text-rose-100' },
+                  { id: 'eyes' as const, label: 'Ojos', Icon: Eye, on: isTimedEffectActiveAtTime(horrorEyeColor, playheadTime), dot: 'bg-cyan-400', activeCls: 'border-cyan-400/70 bg-cyan-500/20 text-cyan-100' },
+                  { id: 'float' as const, label: 'Flotar', Icon: Sparkle, on: isTimedEffectActiveAtTime(levitation, playheadTime), dot: 'bg-violet-400', activeCls: 'border-violet-400/70 bg-violet-500/20 text-violet-100' },
+                  { id: 'teleport' as const, label: 'Teletrans.', Icon: Zap, on: isTimedEffectActiveAtTime(teleport, playheadTime), dot: 'bg-purple-400', activeCls: 'border-purple-400/70 bg-purple-500/25 text-purple-100' },
+                  { id: 'horror' as const, label: 'Terror', Icon: Skull, on: isTimedEffectActiveAtTime(horrorFx, playheadTime), dot: 'bg-red-400', activeCls: 'border-red-400/70 bg-red-600/25 text-red-100' },
                 ]).map((tool) => {
                   const selected = activeStudioTool === tool.id;
                   const ToolIcon = tool.Icon;
@@ -1619,6 +1729,57 @@ export default function EffectsPanel({
                 faceTrackingStatus={faceTrackingStatus}
                 onChange={onHorrorFxChange}
               />
+            )}
+            {studioRange && (
+              <section className="mb-4 rounded-lg border border-cyan-400/25 bg-cyan-950/15 p-3" aria-label="Duración y ubicación del efecto">
+                <div className="mb-2 flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-[10px] font-semibold uppercase tracking-wider text-cyan-100">Ubicación y duración</h3>
+                    <p className="mt-1 text-[10px] text-gray-400">
+                      {studioRange.hasPlacedEffect
+                        ? `${studioRange.label}: ${formatTime(studioRange.startTime)} – ${formatTime(studioRangeEnd)}`
+                        : `Inicio al colocar · duración para ${studioRange.label}`}
+                    </p>
+                  </div>
+                  <span className="flex-shrink-0 font-mono text-[10px] text-cyan-200">{studioRangeDisplayedDuration.toFixed(1)} s</span>
+                </div>
+                <div className="mb-2 grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={setStudioRangeStartHere}
+                    disabled={!canSetStudioRangeAtPlayhead}
+                    className="rounded border border-cyan-400/30 bg-night-900/80 px-2 py-1.5 text-[10px] font-semibold text-cyan-100 transition hover:border-cyan-300/70 hover:bg-cyan-500/10 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Inicio aquí
+                  </button>
+                  <button
+                    type="button"
+                    onClick={setStudioRangeEndHere}
+                    disabled={!canSetStudioRangeAtPlayhead || playheadTime < studioRange.startTime + 0.2}
+                    className="rounded border border-cyan-400/30 bg-night-900/80 px-2 py-1.5 text-[10px] font-semibold text-cyan-100 transition hover:border-cyan-300/70 hover:bg-cyan-500/10 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Fin aquí
+                  </button>
+                </div>
+                <label className="block text-[9px] text-gray-300">
+                  <span className="mb-1 flex justify-between">
+                    <span>{studioRange.hasPlacedEffect ? 'Ajustar duración' : 'Duración de la próxima marca'}</span>
+                    <span className="font-mono text-cyan-100">{studioRangeDisplayedDuration.toFixed(1)} s</span>
+                  </span>
+                  <input
+                    type="range"
+                    min="0.2"
+                    max={studioRangeMaxDuration}
+                    step="0.1"
+                    value={Math.min(studioRangeMaxDuration, Math.max(0.2, studioRangeDisplayedDuration))}
+                    onChange={(event) => updateStudioRangeDuration(Number(event.target.value))}
+                    disabled={!hasVideo}
+                    aria-label="Duración del efecto en segundos"
+                    className="w-full accent-cyan-400 disabled:opacity-40"
+                  />
+                </label>
+                <p className="mt-1 text-[9px] leading-relaxed text-gray-500">El efecto solo se dibuja dentro de este rango del video.</p>
+              </section>
             )}
             <div className="mb-4 rounded-lg border border-fuchsia-300/25 bg-fuchsia-950/20 p-3">
               <button

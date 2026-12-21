@@ -1,10 +1,15 @@
 import type { ArmPosePoint, FaceLandmarkPoint } from './vfx';
 import type { LiftTransformOverride } from './fireHands';
+import { DEFAULT_TIMED_EFFECT_DURATION } from './effectTiming';
 
 export type HorrorPresetId = 'possessed' | 'ghost' | 'bloodTears' | 'shadowDemon' | 'cursedVhs' | 'totalHorror';
 
 export interface HorrorFxSettings {
   enabled: boolean;
+  /** Video playhead time when this effect starts. */
+  startTime: number;
+  /** Seconds this effect remains active on the timeline. */
+  duration: number;
   preset: HorrorPresetId;
   color: string;
   intensity: number;
@@ -27,6 +32,8 @@ export interface HorrorFxSettings {
 
 export const DEFAULT_HORROR_FX: HorrorFxSettings = {
   enabled: false,
+  startTime: 0,
+  duration: DEFAULT_TIMED_EFFECT_DURATION,
   preset: 'possessed',
   color: '#b91c1c',
   intensity: 0.9,
@@ -95,6 +102,8 @@ export function normalizeHorrorFx(input?: Partial<HorrorFxSettings> | null): Hor
     : DEFAULT_HORROR_FX.preset;
   return {
     enabled: Boolean(input?.enabled),
+    startTime: clamp(input?.startTime, 0, 36000, DEFAULT_HORROR_FX.startTime),
+    duration: clamp(input?.duration, 0.2, 36000, DEFAULT_HORROR_FX.duration),
     preset,
     color: isHex(input?.color) ? input.color : DEFAULT_HORROR_FX.color,
     intensity: clamp(input?.intensity, 0.2, 1, DEFAULT_HORROR_FX.intensity),

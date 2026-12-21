@@ -141,7 +141,7 @@ export default function BulletBloodPanel({
           <input
             type="range"
             min="0.5"
-            max="20"
+            max={Math.max(20, settings.duration)}
             step="0.5"
             value={settings.duration}
             onChange={(e) => onChange({ duration: Number(e.target.value) })}

@@ -1,4 +1,5 @@
 import type { FaceLandmarkPoint } from './vfx';
+import { DEFAULT_TIMED_EFFECT_DURATION } from './effectTiming';
 
 export type HorrorEyeStyle = 'solid' | 'glow' | 'cat' | 'blackout' | 'whiteout' | 'demon';
 export type HorrorEyeTarget = 'both' | 'left' | 'right';
@@ -6,6 +7,10 @@ export type HorrorLensPattern = 'none' | 'spiral' | 'pentagram' | 'crosshair' | 
 
 export interface HorrorEyeColorSettings {
   enabled: boolean;
+  /** Video playhead time when this effect starts. */
+  startTime: number;
+  /** Seconds this effect remains active on the timeline. */
+  duration: number;
   color: string;
   secondaryColor: string;
   style: HorrorEyeStyle;
@@ -27,6 +32,8 @@ export interface HorrorEyeColorSettings {
 
 export const DEFAULT_HORROR_EYE_COLOR: HorrorEyeColorSettings = {
   enabled: false,
+  startTime: 0,
+  duration: DEFAULT_TIMED_EFFECT_DURATION,
   color: '#dc2626',
   secondaryColor: '#fca5a5',
   style: 'demon',
@@ -132,6 +139,8 @@ export function normalizeHorrorEyeColor(input?: Partial<HorrorEyeColorSettings> 
   const isHex = (c: unknown): c is string => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);
   return {
     enabled: Boolean(input?.enabled),
+    startTime: clamp(input?.startTime, 0, 36000, DEFAULT_HORROR_EYE_COLOR.startTime),
+    duration: clamp(input?.duration, 0.2, 36000, DEFAULT_HORROR_EYE_COLOR.duration),
     color: isHex(input?.color) ? input.color : DEFAULT_HORROR_EYE_COLOR.color,
     secondaryColor: isHex(input?.secondaryColor) ? input.secondaryColor : DEFAULT_HORROR_EYE_COLOR.secondaryColor,
     style,

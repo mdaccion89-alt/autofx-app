@@ -61,13 +61,13 @@ export function normalizeBulletBlood(input?: Partial<BulletBloodSettings> | null
   const defaultStyle: BulletBloodStyle = input?.defaultStyle && BULLET_BLOOD_STYLES.some((s) => s.id === input.defaultStyle)
     ? input.defaultStyle
     : DEFAULT_BULLET_BLOOD.defaultStyle;
-  const duration = clamp(input?.duration, 0.2, 20, DEFAULT_BULLET_BLOOD.duration);
+  const duration = clamp(input?.duration, 0.2, 36000, DEFAULT_BULLET_BLOOD.duration);
   const wounds = Array.isArray(input?.wounds)
     ? input.wounds.filter((w): w is BulletBloodWound => Boolean(w && typeof w.id === 'number' && typeof w.fallbackX === 'number' && typeof w.fallbackY === 'number'))
       .map((wound) => ({
         ...wound,
         triggerTime: clamp(wound.triggerTime, 0, 36000, 0),
-        duration: clamp(wound.duration, 0.2, 20, duration),
+        duration: clamp(wound.duration, 0.2, 36000, duration),
       }))
     : [];
   return {

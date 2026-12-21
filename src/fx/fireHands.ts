@@ -110,13 +110,13 @@ export function normalizeFireHands(input?: Partial<FireHandsSettings> | null): F
   const target: FireHandsTarget = input?.target === 'both' || input?.target === 'left' || input?.target === 'right'
     ? input.target
     : DEFAULT_FIRE_HANDS.target;
-  const duration = clamp(input?.duration, 0.2, 20, DEFAULT_FIRE_HANDS.duration);
+  const duration = clamp(input?.duration, 0.2, 36000, DEFAULT_FIRE_HANDS.duration);
   const pins = Array.isArray(input?.pins)
     ? input.pins.filter((p): p is FirePin => Boolean(p && typeof p.id === 'number' && typeof p.fallbackX === 'number' && typeof p.fallbackY === 'number'))
       .map((pin) => ({
         ...pin,
         triggerTime: clamp(pin.triggerTime, 0, 36000, 0),
-        duration: clamp(pin.duration, 0.2, 20, duration),
+        duration: clamp(pin.duration, 0.2, 36000, duration),
       }))
     : [];
   return {
