@@ -1763,6 +1763,7 @@ export default function App() {
   useEffect(() => {
     const hasFaceEffects = activeVfx === 'zombieEyes' || activeVfx === 'eyeVfx'
       || horrorEyeColor.enabled
+      || (fireHands.enabled && fireHands.faceLight)
       || (muzzleRelightingEnabled && (activeVfx === 'muzzle' || vfxMarks.some((mark) => mark.vfx === 'muzzle')))
       || vfxMarks.some((mark) => mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx');
     if (hasFaceEffects) {
@@ -1773,7 +1774,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, ensureFaceLandmarker, horrorEyeColor.enabled, muzzleRelightingEnabled, vfxMarks]);
+  }, [activeVfx, ensureFaceLandmarker, fireHands.enabled, fireHands.faceLight, horrorEyeColor.enabled, muzzleRelightingEnabled, vfxMarks]);
 
   const handleFocusEyes = useCallback(() => {
     const applyFocus = (faces: FaceLandmarkPoint[][]) => {
@@ -1865,6 +1866,7 @@ export default function App() {
     ]);
     const hasSubjectEffects = backgroundChanger.enabled
       || levitation.enabled
+      || fireHands.enabled
       || (activeVfx !== null && cinemaSubjectEffects.has(activeVfx))
       || vfxMarks.some((mark) => cinemaSubjectEffects.has(mark.vfx));
     if (hasSubjectEffects) {
@@ -1875,7 +1877,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, backgroundChanger.enabled, ensureImageSegmenter, levitation.enabled, vfxMarks]);
+  }, [activeVfx, backgroundChanger.enabled, ensureImageSegmenter, fireHands.enabled, levitation.enabled, vfxMarks]);
 
   const stopTimelinePlayback = () => {
     playbackActiveRef.current = false;
@@ -2045,12 +2047,13 @@ export default function App() {
       const editTime = getEditElapsed(time, activeSegments);
       const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes' || activeVfxRef.current === 'eyeVfx'
         || horrorEyeColorRef.current.enabled
+        || (fireHandsRef.current.enabled && fireHandsRef.current.faceLight)
         || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle')
         || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
       if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && faceDetectionNeeded && faceLandmarkerRef.current && time !== lastFaceVideoFrameTimeRef.current) {
         lastFaceVideoFrameTimeRef.current = time;
         faceVideoFrameCountRef.current += 1;
-        const everyFrameForEyes = horrorEyeColorRef.current.enabled;
+        const everyFrameForEyes = horrorEyeColorRef.current.enabled || (fireHandsRef.current.enabled && fireHandsRef.current.faceLight);
         const shouldInferFace = everyFrameForEyes || (faceVideoFrameCountRef.current - 1) % 3 === 0;
         if (shouldInferFace) {
           faceInterpolationFromRef.current = copyFaceLandmarks(
@@ -2140,12 +2143,13 @@ export default function App() {
         || id === 'pumpedBlood' || id === 'opticalInvisibility' || id === 'armFireWrap';
       const subjectEffectNeeded = backgroundChangerRef.current.enabled
         || levitationRef.current.enabled
+        || fireHandsRef.current.enabled
         || isSubjectPipelineEffect(activeVfxRef.current)
         || marksRef.current.some((mark) => isSubjectPipelineEffect(mark.vfx) && time >= mark.time);
       if (!mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
         lastSubjectInferenceTimeRef.current = time;
         subjectInferenceFrameRef.current += 1;
-        const shouldInferSubject = levitationRef.current.enabled
+        const shouldInferSubject = (levitationRef.current.enabled || fireHandsRef.current.enabled)
           ? true
           : (subjectInferenceFrameRef.current - 1) % 3 === 0;
         if (shouldInferSubject) {
@@ -2963,10 +2967,21 @@ export default function App() {
         liftTransform = drawSuperpowerLevitation(ctx, w, h, subjectMaskCanvasRef.current, levitationRef.current, liveFxTime, levitationBuffersRef.current);
       }
 
-      // Draw blazing fire hands & arms AFTER levitation using the exact lift transform so flames follow floating arms too
+      // Draw blazing fire hands & arms AFTER levitation using exact lift transform, live silhouette mask snapping, and real directional face firelight reflection
       if (fireHandsRef.current.enabled && poseLandmarksRef.current.length > 0) {
         fireHandsStateRef.current ??= createFireHandsState();
-        drawFireHandsOverlay(ctx, poseLandmarksRef.current, w, h, fireHandsRef.current, liveFxTime, fireHandsStateRef.current, liftTransform);
+        drawFireHandsOverlay(
+          ctx,
+          poseLandmarksRef.current,
+          w,
+          h,
+          fireHandsRef.current,
+          liveFxTime,
+          fireHandsStateRef.current,
+          liftTransform,
+          subjectMaskCanvasRef.current,
+          faceLandmarksRef.current,
+        );
       }
 
       const exportState = exportStateRef.current;
@@ -7866,6 +7881,10 @@ export default function App() {
               const next = normalizeFireHands({ ...prev, ...patch });
               if (!prev.enabled && next.enabled) {
                 lastPoseInferenceTimeRef.current = Number.NaN;
+                lastSubjectInferenceTimeRef.current = Number.NaN;
+                lastFaceVideoFrameTimeRef.current = null;
+              } else if (!prev.faceLight && next.faceLight && next.enabled) {
+                lastFaceVideoFrameTimeRef.current = null;
               }
               return next;
             });

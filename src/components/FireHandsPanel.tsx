@@ -191,11 +191,12 @@ export default function FireHandsPanel({
           />
         </label>
 
-        <div className="grid grid-cols-3 gap-1.5 pt-1">
+        <div className="grid grid-cols-2 gap-1.5 pt-1">
           {([
             ['embers', 'Chispas'],
             ['glow', 'Luz piel'],
             ['smoke', 'Humo'],
+            ['faceLight', 'Reflejo rostro'],
           ] as const).map(([key, label]) => (
             <button
               key={key}
@@ -212,10 +213,27 @@ export default function FireHandsPanel({
             </button>
           ))}
         </div>
+        {settings.faceLight && (
+          <label className="block pt-1">
+            <span className="flex justify-between text-[9px] text-amber-100">
+              <span>Intensidad reflejo en rostro</span>
+              <span className="font-mono text-amber-200">{Math.round(settings.faceLightIntensity * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              min="0.1"
+              max="1.5"
+              step="0.05"
+              value={settings.faceLightIntensity}
+              onChange={(e) => onChange({ faceLightIntensity: Number(e.target.value) })}
+              className="w-full accent-amber-400"
+            />
+          </label>
+        )}
       </div>
 
       <p className="mt-2 text-[9px] leading-relaxed text-gray-400">
-        Dale <strong className="text-orange-200">Play</strong> para ver las llamas vivas siguiendo cada movimiento del brazo, incluso si el personaje está flotando.
+        Se ajusta automáticamente a la silueta real del brazo y refleja luz del fuego en el rostro y los ojos.
       </p>
     </div>
   );
