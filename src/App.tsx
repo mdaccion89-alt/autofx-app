@@ -4,7 +4,7 @@ import { AlertTriangle, Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Mu
 import Header from './components/Header';
 import EffectsPanel, { type EffectsPanelTab } from './components/EffectsPanel';
 import PlayerControls from './components/PlayerControls';
-import Timeline, { type TimelineAudioClip, type TimelineAudioTrack, type VideoSegment } from './components/Timeline';
+import Timeline, { type TimelineAudioClip, type TimelineAudioTrack, type TimelineEffectClip, type VideoSegment } from './components/Timeline';
 import UploadZone from './components/UploadZone';
 import ViewerToolsBar from './components/ViewerToolsBar';
 import {
@@ -22,23 +22,32 @@ import {
   type LevitationSettings,
 } from './fx/levitation';
 import {
+  bindPendingFirePin,
   createFireHandsState,
   createFirePinAtPoint,
   DEFAULT_FIRE_HANDS,
   drawFireHandsOverlay,
+  getFirePinPosition,
   isFireHandsActiveAtTime,
   normalizeFireHands,
+  reanchorFirePinAtPoint,
   type FireHandsSettings,
   type FireHandsState,
 } from './fx/fireHands';
 import {
+  bindPendingBulletWound,
+  createBulletBloodState,
   createBulletWoundAtPoint,
   createPresetBulletWound,
   DEFAULT_BULLET_BLOOD,
   drawBulletBloodOverlay,
+  getBulletWoundPosition,
   isBulletBloodActiveAtTime,
   normalizeBulletBlood,
+  reanchorBulletWoundAtPoint,
+  type BulletBloodState,
   type BulletBloodSettings,
+  type BulletBloodWound,
 } from './fx/bulletBlood';
 import {
   createTeleportBuffers,
@@ -359,6 +368,13 @@ interface DraggingMark {
   bodyOffsetStartY: number;
 }
 
+interface DraggingStudioEffect {
+  id: string;
+  pointerId: number;
+  offsetX: number;
+  offsetY: number;
+}
+
 interface ObjectRemovalDraft {
   pointerId: number;
   selection: ObjectRemovalSelection;
@@ -395,6 +411,8 @@ interface EditHistorySnapshot {
   segments: VideoSegment[];
   audioTrack: TimelineAudioTrack | null;
   vfxMarks: VfxMark[];
+  fireHands: FireHandsSettings;
+  bulletBlood: BulletBloodSettings;
   motionTrackers: Map<number, MotionTrackerState>;
   trackedPositions: Map<number, { x: number; y: number }>;
   faceTrackers: Map<number, { faceX: number; faceY: number; landmarkIndex: number }>;
@@ -1346,6 +1364,7 @@ export default function App() {
   });
   const bulletBloodRef = useRef<BulletBloodSettings>(bulletBlood);
   bulletBloodRef.current = bulletBlood;
+  const bulletBloodStateRef = useRef<BulletBloodState | null>(null);
   const [bulletBloodArmed, setBulletBloodArmed] = useState(false);
   const bulletBloodArmedRef = useRef(false);
   bulletBloodArmedRef.current = bulletBloodArmed;
@@ -1425,6 +1444,7 @@ export default function App() {
   });
   const [audioTrack, setAudioTrack] = useState<TimelineAudioTrack | null>(null);
   const [selectedVfxMarkId, setSelectedVfxMarkId] = useState<number | null>(null);
+  const [selectedStudioEffectId, setSelectedStudioEffectId] = useState<string | null>(null);
   const [pendingKeyframePathMarkId, setPendingKeyframePathMarkId] = useState<number | null>(null);
   titlePlacementArmedRef.current = titlePlacementArmed;
   const [pendingTelekinesis, setPendingTelekinesis] = useState<VfxTelekinesisSource | null>(null);
@@ -1445,10 +1465,12 @@ export default function App() {
     segments: segments.map((segment) => ({ ...segment })),
     audioTrack: audioTrack ? { ...audioTrack, clips: audioTrack.clips?.map((clip) => ({ ...clip })) } : null,
     vfxMarks: [...vfxMarks],
+    fireHands: { ...fireHands, pins: fireHands.pins.map((pin) => ({ ...pin })), bodyClips: fireHands.bodyClips?.map((clip) => ({ ...clip })) },
+    bulletBlood: { ...bulletBlood, wounds: bulletBlood.wounds.map((wound) => ({ ...wound })) },
     motionTrackers: new Map(Array.from(motionTrackersRef.current, ([id, tracker]) => [id, { ...tracker, template: new Uint8Array(tracker.template) } as MotionTrackerState])),
     trackedPositions: new Map(Array.from(trackedPositionsRef.current, ([id, position]) => [id, { ...position }])),
     faceTrackers: new Map(Array.from(faceTrackersRef.current, ([id, tracker]) => [id, { ...tracker }])),
-  }), [audioTrack, segments, vfxMarks]);
+  }), [audioTrack, bulletBlood, fireHands, segments, vfxMarks]);
 
   const refreshEditHistoryAvailability = useCallback(() => {
     const history = editHistoryRef.current;
@@ -1670,6 +1692,8 @@ export default function App() {
   const latestPreKeyFrameRef = useRef<{ image: ImageData; time: number } | null>(null);
   const selectedVfxMarkIdRef = useRef(selectedVfxMarkId);
   selectedVfxMarkIdRef.current = selectedVfxMarkId;
+  const selectedStudioEffectIdRef = useRef(selectedStudioEffectId);
+  selectedStudioEffectIdRef.current = selectedStudioEffectId;
   useEffect(() => {
     const pending = pendingKeyframePathRef.current;
     if (pending && pending.markId !== selectedVfxMarkId) {
@@ -1689,6 +1713,7 @@ export default function App() {
   const motionTrackersRef = useRef(new Map<number, MotionTrackerState>());
   const trackedPositionsRef = useRef(new Map<number, { x: number; y: number }>());
   const draggingMarkRef = useRef<DraggingMark | null>(null);
+  const draggingStudioEffectRef = useRef<DraggingStudioEffect | null>(null);
   const suppressCanvasClickRef = useRef(false);
   const lastSoundTimeRef = useRef<number | null>(null);
   const soundedMarkIdsRef = useRef(new Set<number>());
@@ -2259,6 +2284,42 @@ export default function App() {
               visibility: pt.visibility,
             })));
             bodyPoseLandmarksRef.current = smoothPoseLandmarks(bodyPoseLandmarksRef.current, pixelPoses, 0.86);
+            const fireSettings = fireHandsRef.current;
+            if (fireSettings.pins.some((pin) => pin.pendingBodyAnchor)) {
+              const nextPins = fireSettings.pins.map((pin) => bindPendingFirePin(
+                pin,
+                faceLandmarksRef.current,
+                normalizedPoses,
+                w,
+                h,
+                time,
+              ));
+              if (nextPins.some((pin, index) => pin !== fireSettings.pins[index])) {
+                fireHandsRef.current = { ...fireSettings, pins: nextPins };
+                setFireHands((previous) => ({
+                  ...previous,
+                  pins: previous.pins.map((pin) => nextPins.find((nextPin) => nextPin.id === pin.id) ?? pin),
+                }));
+              }
+            }
+            const bloodSettings = bulletBloodRef.current;
+            if (bloodSettings.wounds.some((wound) => wound.pendingBodyAnchor)) {
+              const nextWounds = bloodSettings.wounds.map((wound) => bindPendingBulletWound(
+                wound,
+                faceLandmarksRef.current,
+                normalizedPoses,
+                w,
+                h,
+                time,
+              ));
+              if (nextWounds.some((wound, index) => wound !== bloodSettings.wounds[index])) {
+                bulletBloodRef.current = { ...bloodSettings, wounds: nextWounds };
+                setBulletBlood((previous) => ({
+                  ...previous,
+                  wounds: previous.wounds.map((wound) => nextWounds.find((nextWound) => nextWound.id === wound.id) ?? wound),
+                }));
+              }
+            }
           }
         } catch {
           // Keep last valid pose frame on transient decode errors
@@ -3132,6 +3193,7 @@ export default function App() {
 
       // Draw live bullet impact sprays & gravity-pulled bleeding wounds locked to face/body & levitation
       if (isBulletBloodActiveAtTime(bulletBloodRef.current, liveFxTime)) {
+        bulletBloodStateRef.current ??= createBulletBloodState();
         drawBulletBloodOverlay(
           ctx,
           bulletBloodRef.current,
@@ -3141,6 +3203,7 @@ export default function App() {
           h,
           liveFxTime,
           liftTransform,
+          bulletBloodStateRef.current,
         );
       }
 
@@ -3216,6 +3279,29 @@ export default function App() {
                 previewContext.stroke();
                 previewContext.restore();
               }
+            }
+          }
+          if (!isExportingRef.current && selectedStudioEffectIdRef.current) {
+            const selectedPosition = getStudioEffectPosition(selectedStudioEffectIdRef.current, canvas);
+            if (selectedPosition) {
+              previewContext.save();
+              previewContext.scale(previewScale, previewScale);
+              previewContext.strokeStyle = '#fbbf24';
+              previewContext.fillStyle = 'rgba(251,191,36,0.12)';
+              previewContext.lineWidth = Math.max(1.5, previewWidth * 0.0018);
+              previewContext.setLineDash([5, 4]);
+              previewContext.beginPath();
+              previewContext.arc(selectedPosition.x, selectedPosition.y, Math.max(18, selectedPosition.radius * 1.8), 0, Math.PI * 2);
+              previewContext.fill();
+              previewContext.stroke();
+              previewContext.setLineDash([]);
+              previewContext.beginPath();
+              previewContext.moveTo(selectedPosition.x - 7, selectedPosition.y);
+              previewContext.lineTo(selectedPosition.x + 7, selectedPosition.y);
+              previewContext.moveTo(selectedPosition.x, selectedPosition.y - 7);
+              previewContext.lineTo(selectedPosition.x, selectedPosition.y + 7);
+              previewContext.stroke();
+              previewContext.restore();
             }
           }
           const draft = objectRemovalDraftRef.current;
@@ -3555,6 +3641,8 @@ export default function App() {
   };
 
   const resetEditorForNewVideo = useCallback(() => {
+    fireHandsStateRef.current = createFireHandsState();
+    bulletBloodStateRef.current = createBulletBloodState();
     playbackActiveRef.current = false;
     playbackFrameTimestampRef.current = null;
     reverseSeekingRef.current = false;
@@ -3585,6 +3673,7 @@ export default function App() {
     setSelectedSegmentId(null);
     setSelectedAudioClipId(null);
     setSelectedVfxMarkId(null);
+    setSelectedStudioEffectId(null);
     setPendingTelekinesis(null);
     motionTrackersRef.current.clear();
     trackedPositionsRef.current.clear();
@@ -3758,6 +3847,104 @@ export default function App() {
   };
 
   const splitAtPlayhead = () => {
+    if (selectedStudioEffectId !== null) {
+      const [kind, rawId] = selectedStudioEffectId.split(':');
+      const id = Number(rawId);
+      const time = videoRef.current?.currentTime ?? currentTime;
+      if (!Number.isFinite(id)) return;
+      if (kind === 'fire-pin') {
+        const pin = fireHandsRef.current.pins.find((item) => item.id === id);
+        const start = pin?.triggerTime ?? 0;
+        const end = Math.min(duration, start + (pin?.duration ?? fireHandsRef.current.duration));
+        if (!pin || time <= start + 0.04 || time >= end - 0.04) return;
+        const nextId = Math.max(Date.now(), ...fireHandsRef.current.pins.map((item) => item.id)) + 1;
+        setFireHands((previous) => ({
+          ...previous,
+          pins: previous.pins.flatMap((item) => item.id === id
+            ? [{ ...item, duration: time - start }, { ...item, id: nextId, triggerTime: time, duration: end - time }]
+            : [item]),
+        }));
+        setSelectedStudioEffectId(`fire-pin:${nextId}`);
+        return;
+      }
+      if (kind === 'blood-wound') {
+        const wound = bulletBloodRef.current.wounds.find((item) => item.id === id);
+        const start = wound?.triggerTime ?? 0;
+        const end = Math.min(duration, start + (wound?.duration ?? bulletBloodRef.current.duration));
+        if (!wound || time <= start + 0.04 || time >= end - 0.04) return;
+        const nextId = Math.max(Date.now(), ...bulletBloodRef.current.wounds.map((item) => item.id)) + 1;
+        setBulletBlood((previous) => ({
+          ...previous,
+          wounds: previous.wounds.flatMap((item) => item.id === id
+            ? [{ ...item, duration: time - start }, { ...item, id: nextId, triggerTime: time, duration: end - time }]
+            : [item]),
+        }));
+        setSelectedStudioEffectId(`blood-wound:${nextId}`);
+        return;
+      }
+      if (kind === 'fire-body') {
+        const current = fireHandsRef.current;
+        const clips = current.bodyClips?.length
+          ? current.bodyClips
+          : [{ id: 0, startTime: current.startTime, duration: current.duration }];
+        const clip = clips.find((item) => item.id === id);
+        const end = clip ? Math.min(duration, clip.startTime + clip.duration) : 0;
+        if (!clip || time <= clip.startTime + 0.04 || time >= end - 0.04) return;
+        const nextId = Math.max(Date.now(), ...clips.map((item) => item.id)) + 1;
+        const nextClips = clips.flatMap((item) => item.id === id
+          ? [{ ...item, duration: time - item.startTime }, { id: nextId, startTime: time, duration: end - time }]
+          : [item]);
+        const primary = nextClips[0];
+        setFireHands((previous) => normalizeFireHands({
+          ...previous,
+          bodyClips: nextClips,
+          ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}),
+        }));
+        setSelectedStudioEffectId(`fire-body:${nextId}`);
+        return;
+      }
+    }
+    if (selectedVfxMarkId !== null) {
+      const mark = vfxMarks.find((item) => item.id === selectedVfxMarkId);
+      const time = videoRef.current?.currentTime ?? currentTime;
+      if (mark) {
+        const markDuration = getVfxMarkDuration(mark);
+        const end = Math.min(duration, mark.time + markDuration);
+        if (time > mark.time + 0.04 && time < end - 0.04) {
+          const transform = getVfxMarkTransformAtTime(mark, time);
+          const pivot = { time, x: transform.x, y: transform.y, scale: transform.scale, rotation: transform.rotation };
+          const leftDuration = time - mark.time;
+          const rightDuration = end - time;
+          const leftKeyframes = mark.keyframes?.length
+            ? [...mark.keyframes.filter((frame) => frame.time < time), pivot]
+            : undefined;
+          const rightKeyframes = mark.keyframes?.length
+            ? [pivot, ...mark.keyframes.filter((frame) => frame.time > time)]
+            : undefined;
+          const rightId = ++vfxIdCounter.current;
+          const leftMark = {
+            ...mark,
+            duration: leftDuration,
+            ...(mark.title ? { title: { ...mark.title, duration: leftDuration } } : {}),
+            ...(leftKeyframes ? { keyframes: leftKeyframes } : {}),
+          };
+          const rightMark: VfxMark = {
+            ...mark,
+            id: rightId,
+            time,
+            x: transform.x,
+            y: transform.y,
+            scale: transform.scale,
+            duration: rightDuration,
+            ...(mark.title ? { title: { ...mark.title, duration: rightDuration } } : {}),
+            ...(rightKeyframes ? { keyframes: rightKeyframes } : {}),
+          };
+          setVfxMarks((previous) => previous.flatMap((item) => item.id === mark.id ? [leftMark, rightMark] : [item]));
+          setSelectedVfxMarkId(rightId);
+          return;
+        }
+      }
+    }
     if (selectedAudioClipId !== null) {
       const time = getEditElapsed(videoRef.current?.currentTime ?? currentTime, segmentsRef.current);
       const clip = audioTrackRef.current?.clips?.find((item) => item.id === selectedAudioClipId);
@@ -3801,6 +3988,37 @@ export default function App() {
   };
 
   const deleteSelectedItem = () => {
+    if (selectedStudioEffectId !== null) {
+      const [kind, rawId] = selectedStudioEffectId.split(':');
+      const id = Number(rawId);
+      if (kind === 'fire-pin' && Number.isFinite(id)) {
+        setFireHands((previous) => {
+          const pins = previous.pins.filter((pin) => pin.id !== id);
+          const hasActiveSource = previous.placementMode === 'body' || pins.length > 0;
+          return { ...previous, pins, enabled: previous.enabled && hasActiveSource };
+        });
+      } else if (kind === 'blood-wound' && Number.isFinite(id)) {
+        setBulletBlood((previous) => {
+          const wounds = previous.wounds.filter((wound) => wound.id !== id);
+          return { ...previous, wounds, enabled: previous.enabled && wounds.length > 0 };
+        });
+      } else if (kind === 'fire-body' && Number.isFinite(id)) {
+        setFireHands((previous) => {
+          if (!previous.bodyClips?.length) {
+            return { ...previous, placementMode: 'pins', enabled: previous.enabled && previous.pins.length > 0 };
+          }
+          const bodyClips = previous.bodyClips.filter((clip) => clip.id !== id);
+          const primary = bodyClips[0];
+          if (bodyClips.length === 0) {
+            return { ...previous, bodyClips: [], placementMode: 'pins', enabled: previous.enabled && previous.pins.length > 0 };
+          }
+          return { ...previous, bodyClips, ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}) };
+        });
+      }
+      setSelectedStudioEffectId(null);
+      renderDirtyRef.current = true;
+      return;
+    }
     const markId = selectedVfxMarkId;
     if (markId !== null && vfxMarks.some((mark) => mark.id === markId)) {
       if (pendingKeyframePathRef.current?.markId === markId) {
@@ -3829,6 +4047,10 @@ export default function App() {
     setSegments(snapshot.segments.map((segment) => ({ ...segment })));
     setAudioTrack(snapshot.audioTrack ? { ...snapshot.audioTrack, clips: snapshot.audioTrack.clips?.map((clip) => ({ ...clip })) } : null);
     setVfxMarks([...snapshot.vfxMarks]);
+    setFireHands(normalizeFireHands({ ...snapshot.fireHands, pins: snapshot.fireHands.pins.map((pin) => ({ ...pin })), bodyClips: snapshot.fireHands.bodyClips?.map((clip) => ({ ...clip })) }));
+    setBulletBlood(normalizeBulletBlood({ ...snapshot.bulletBlood, wounds: snapshot.bulletBlood.wounds.map((wound) => ({ ...wound })) }));
+    fireHandsStateRef.current?.pinTransforms.clear();
+    bulletBloodStateRef.current?.positions.clear();
     const trackedMarkIds = new Set(snapshot.vfxMarks.filter(usesMotionTracking).map((mark) => mark.id));
     const faceTrackedMarkIds = new Set(snapshot.vfxMarks.filter((mark) => isFaceVfx(mark.vfx) && !hasVfxMotionKeyframes(mark) && !isOpticalSurfaceVfx(mark.vfx)).map((mark) => mark.id));
     motionTrackersRef.current = new Map(Array.from(snapshot.motionTrackers)
@@ -3854,6 +4076,20 @@ export default function App() {
     if (selectedSegmentId !== null && !snapshot.segments.some((segment) => segment.id === selectedSegmentId)) setSelectedSegmentId(snapshot.segments[0]?.id ?? null);
     if (selectedAudioClipId !== null && !snapshot.audioTrack?.clips?.some((clip) => clip.id === selectedAudioClipId)) setSelectedAudioClipId(null);
     if (selectedVfxMarkId !== null && !snapshot.vfxMarks.some((mark) => mark.id === selectedVfxMarkId)) setSelectedVfxMarkId(null);
+    if (selectedStudioEffectIdRef.current !== null) {
+      const [kind, rawId] = selectedStudioEffectIdRef.current.split(':');
+      const id = Number(rawId);
+      const stillExists = kind === 'fire-pin'
+        ? snapshot.fireHands.pins.some((pin) => pin.id === id)
+        : kind === 'blood-wound'
+          ? snapshot.bulletBlood.wounds.some((wound) => wound.id === id)
+          : kind === 'fire-body'
+            ? (snapshot.fireHands.bodyClips?.length
+              ? snapshot.fireHands.bodyClips.some((clip) => clip.id === id)
+              : id === 0 && snapshot.fireHands.enabled && snapshot.fireHands.placementMode === 'body')
+            : false;
+      if (!stillExists) setSelectedStudioEffectId(null);
+    }
   };
 
   const undoEdit = () => {
@@ -3951,6 +4187,92 @@ export default function App() {
       const nextEnd = Math.max(mark.time + 0.2, Math.min(duration, time));
       return { ...mark, duration: nextEnd - mark.time };
     }));
+  };
+
+  const moveStudioEffect = (studioId: string, requestedStart: number) => {
+    const [kind, rawId] = studioId.split(':');
+    const id = Number(rawId);
+    if (!Number.isFinite(id)) return;
+    if (kind === 'fire-pin') {
+      setFireHands((previous) => normalizeFireHands({
+        ...previous,
+        pins: previous.pins.map((pin) => {
+          if (pin.id !== id) return pin;
+          const pinDuration = pin.duration ?? previous.duration;
+          return { ...pin, triggerTime: Math.max(0, Math.min(Math.max(0, duration - pinDuration), requestedStart)) };
+        }),
+      }));
+    } else if (kind === 'blood-wound') {
+      setBulletBlood((previous) => normalizeBulletBlood({
+        ...previous,
+        wounds: previous.wounds.map((wound) => {
+          if (wound.id !== id) return wound;
+          const woundDuration = wound.duration ?? previous.duration;
+          return { ...wound, triggerTime: Math.max(0, Math.min(Math.max(0, duration - woundDuration), requestedStart)) };
+        }),
+      }));
+    } else if (kind === 'fire-body') {
+      setFireHands((previous) => {
+        const clips = previous.bodyClips?.length
+          ? previous.bodyClips
+          : [{ id: 0, startTime: previous.startTime, duration: previous.duration }];
+        const nextClips = clips.map((clip) => clip.id !== id ? clip : {
+          ...clip,
+          startTime: Math.max(0, Math.min(Math.max(0, duration - clip.duration), requestedStart)),
+        });
+        const primary = nextClips[0];
+        return normalizeFireHands({ ...previous, bodyClips: nextClips, ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}) });
+      });
+    }
+    renderDirtyRef.current = true;
+  };
+
+  const trimStudioEffect = (studioId: string, edge: 'start' | 'end', requestedTime: number) => {
+    const [kind, rawId] = studioId.split(':');
+    const id = Number(rawId);
+    if (!Number.isFinite(id)) return;
+    const trimRange = (start: number, end: number) => {
+      const minLength = 0.2;
+      if (edge === 'start') {
+        const nextStart = Math.max(0, Math.min(end - minLength, requestedTime));
+        return { start: nextStart, end };
+      }
+      return { start, end: Math.min(duration, Math.max(start + minLength, requestedTime)) };
+    };
+    if (kind === 'fire-pin') {
+      setFireHands((previous) => normalizeFireHands({
+        ...previous,
+        pins: previous.pins.map((pin) => {
+          if (pin.id !== id) return pin;
+          const start = pin.triggerTime ?? 0;
+          const range = trimRange(start, start + (pin.duration ?? previous.duration));
+          return { ...pin, triggerTime: range.start, duration: range.end - range.start };
+        }),
+      }));
+    } else if (kind === 'blood-wound') {
+      setBulletBlood((previous) => normalizeBulletBlood({
+        ...previous,
+        wounds: previous.wounds.map((wound) => {
+          if (wound.id !== id) return wound;
+          const range = trimRange(wound.triggerTime, wound.triggerTime + (wound.duration ?? previous.duration));
+          return { ...wound, triggerTime: range.start, duration: range.end - range.start };
+        }),
+      }));
+    } else if (kind === 'fire-body') {
+      setFireHands((previous) => {
+        const clips = previous.bodyClips?.length
+          ? previous.bodyClips
+          : [{ id: 0, startTime: previous.startTime, duration: previous.duration }];
+        const nextClips = clips.map((clip) => {
+          if (clip.id !== id) return clip;
+          const range = trimRange(clip.startTime, clip.startTime + clip.duration);
+          return { ...clip, startTime: range.start, duration: range.end - range.start };
+        });
+        const primary = nextClips[0];
+        return normalizeFireHands({ ...previous, bodyClips: nextClips, ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}) });
+      });
+    }
+    renderDirtyRef.current = true;
   };
 
   const moveTitleMark = (id: number, time: number) => {
@@ -4585,6 +4907,7 @@ export default function App() {
           ...(motionTemplate ? { motionTemplate } : {}),
         });
         setSelectedVfxMarkId(null);
+        setSelectedStudioEffectId(null);
         setSelectedSegmentId(null);
         setSelectedAudioClipId(null);
         return;
@@ -4675,6 +4998,7 @@ export default function App() {
       prepareStaticSurfaceWound(mark, canvas.width, canvas.height);
       setVfxMarks((prev) => [...prev, mark]);
       setSelectedVfxMarkId(mark.id);
+      setSelectedStudioEffectId(null);
       setSelectedSegmentId(null);
       setSelectedAudioClipId(null);
       if (faceAnchor) {
@@ -6310,6 +6634,7 @@ export default function App() {
     };
     suppressCanvasClickRef.current = true;
     setSelectedVfxMarkId(mark.id);
+    setSelectedStudioEffectId(null);
     setSelectedSegmentId(null);
     setSelectedAudioClipId(null);
     event.preventDefault();
@@ -6325,6 +6650,7 @@ export default function App() {
     setTitlePlacementArmed(true);
     setActiveVfx(null);
     setSelectedVfxMarkId(null);
+    setSelectedStudioEffectId(null);
   };
 
   const updateMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -6460,6 +6786,108 @@ export default function App() {
     }
   };
 
+  const getStudioEffectPosition = (studioId: string, canvas: HTMLCanvasElement) => {
+    const [kind, rawId] = studioId.split(':');
+    const id = Number(rawId);
+    if (!Number.isFinite(id)) return null;
+    if (kind === 'fire-pin') {
+      const pin = fireHandsRef.current.pins.find((item) => item.id === id);
+      if (!pin) return null;
+      const cached = fireHandsStateRef.current?.pinTransforms.get(id);
+      const live = getFirePinPosition(
+        pin,
+        faceLandmarksRef.current,
+        poseLandmarksRef.current,
+        canvas.width,
+        canvas.height,
+      );
+      const visualScale = fireHandsRef.current.flameSize;
+      return cached
+        ? { x: cached.x, y: cached.y, radius: cached.radius * cached.motionScale * visualScale }
+        : { ...live, radius: live.radius * live.motionScale * visualScale };
+    }
+    if (kind === 'blood-wound') {
+      const wound = bulletBloodRef.current.wounds.find((item) => item.id === id);
+      if (!wound) return null;
+      const cached = bulletBloodStateRef.current?.positions.get(id);
+      const live = getBulletWoundPosition(wound, faceLandmarksRef.current, poseLandmarksRef.current, canvas.width, canvas.height);
+      const visualScale = bulletBloodRef.current.scale;
+      return cached
+        ? { x: cached.x, y: cached.y, radius: cached.radius * visualScale }
+        : { ...live, radius: live.radius * visualScale };
+    }
+    return null;
+  };
+
+  const beginStudioEffectDrag = (event: React.PointerEvent<HTMLCanvasElement>): boolean => {
+    const studioId = selectedStudioEffectIdRef.current;
+    if (
+      !studioId
+      || event.button !== 0
+      || isAutoEditing
+      || isExporting
+      || activeVfxRef.current !== null
+      || firePinArmedRef.current
+      || bulletBloodArmedRef.current
+      || titlePlacementArmedRef.current
+      || objectRemovalDraftRef.current
+      || chromaEyedropperActiveRef.current
+    ) return false;
+    const canvas = canvasRef.current;
+    const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+    if (!canvas || !point) return false;
+    const position = getStudioEffectPosition(studioId, canvas);
+    if (!position || Math.hypot(point.x - position.x, point.y - position.y) > Math.max(26, position.radius * 1.8)) return false;
+    draggingStudioEffectRef.current = {
+      id: studioId,
+      pointerId: event.pointerId,
+      offsetX: point.x - position.x,
+      offsetY: point.y - position.y,
+    };
+    suppressCanvasClickRef.current = true;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    return true;
+  };
+
+  const updateStudioEffectDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = draggingStudioEffectRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+    const canvas = canvasRef.current;
+    if (!point || !canvas) return;
+    const x = Math.max(0, Math.min(canvas.width, point.x - drag.offsetX)) / canvas.width;
+    const y = Math.max(0, Math.min(canvas.height, point.y - drag.offsetY)) / canvas.height;
+    const [kind, rawId] = drag.id.split(':');
+    const id = Number(rawId);
+    if (kind === 'fire-pin') {
+      setFireHands((previous) => ({
+        ...previous,
+        pins: previous.pins.map((pin) => pin.id === id
+          ? reanchorFirePinAtPoint(pin, x, y, faceLandmarksRef.current, poseLandmarksRef.current, canvas.width, canvas.height)
+          : pin),
+      }));
+      fireHandsStateRef.current?.pinTransforms.delete(id);
+    } else if (kind === 'blood-wound') {
+      setBulletBlood((previous) => ({
+        ...previous,
+        wounds: previous.wounds.map((wound) => wound.id === id
+          ? reanchorBulletWoundAtPoint(wound, x, y, faceLandmarksRef.current, poseLandmarksRef.current, canvas.width, canvas.height)
+          : wound),
+      }));
+    }
+    renderDirtyRef.current = true;
+  };
+
+  const finishStudioEffectDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = draggingStudioEffectRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    updateStudioEffectDrag(event);
+    draggingStudioEffectRef.current = null;
+    suppressCanvasClickRef.current = true;
+    window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+  };
+
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
     if (event.button === 1 || (viewerPanModeRef.current && event.button === 0 && viewerZoomRef.current > 1.01)) {
       event.preventDefault();
@@ -6515,6 +6943,7 @@ export default function App() {
         }
       }
     }
+    if (beginStudioEffectDrag(event)) return;
     if (titlePlacementArmedRef.current) {
       if (isAutoEditing || isExporting || event.button !== 0) return;
       const point = canvasPointWithoutCamera(event.clientX, event.clientY);
@@ -6536,6 +6965,7 @@ export default function App() {
       };
       setVfxMarks((previous) => [...previous, mark]);
       setSelectedVfxMarkId(mark.id);
+      setSelectedStudioEffectId(null);
       setSelectedSegmentId(null);
       setSelectedAudioClipId(null);
       pendingTitleRef.current = null;
@@ -6599,6 +7029,10 @@ export default function App() {
       renderDirtyRef.current = true;
       return;
     }
+    if (draggingStudioEffectRef.current?.pointerId === event.pointerId) {
+      updateStudioEffectDrag(event);
+      return;
+    }
     const cornerDrag = mochaDraggingCornerRef.current;
     if (cornerDrag && cornerDrag.pointerId === event.pointerId) {
       const pt = canvasPoint(event.clientX, event.clientY);
@@ -6655,6 +7089,10 @@ export default function App() {
       window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
       return;
     }
+    if (draggingStudioEffectRef.current?.pointerId === event.pointerId) {
+      finishStudioEffectDrag(event);
+      return;
+    }
     const cornerDrag = mochaDraggingCornerRef.current;
     if (cornerDrag && cornerDrag.pointerId === event.pointerId) {
       mochaDraggingCornerRef.current = null;
@@ -6706,6 +7144,10 @@ export default function App() {
   const handleCanvasPointerCancel = (event: React.PointerEvent<HTMLCanvasElement>) => {
     if (viewerPanDragRef.current?.pointerId === event.pointerId) {
       viewerPanDragRef.current = null;
+      return;
+    }
+    if (draggingStudioEffectRef.current?.pointerId === event.pointerId) {
+      draggingStudioEffectRef.current = null;
       return;
     }
     if (mochaDraggingCornerRef.current?.pointerId === event.pointerId) {
@@ -7576,6 +8018,39 @@ export default function App() {
 
   const editDuration = segments.reduce((total, segment) => total + getSegmentEditDuration(segment), 0);
   const editCurrentTime = getEditElapsed(currentTime, segments);
+  const studioTimelineItems: TimelineEffectClip[] = [];
+  if ((fireHands.enabled || Boolean(fireHands.bodyClips?.length)) && fireHands.placementMode === 'body') {
+    const bodyClips = fireHands.bodyClips?.length
+      ? fireHands.bodyClips
+      : [{ id: 0, startTime: fireHands.startTime, duration: fireHands.duration }];
+    for (const clip of bodyClips) {
+      studioTimelineItems.push({
+        id: `fire-body:${clip.id}`,
+        label: language === 'es' ? 'Fuego corporal' : 'Body fire',
+        start: clip.startTime,
+        end: clip.startTime + clip.duration,
+        color: '#b45309',
+      });
+    }
+  }
+  for (const pin of fireHands.pins) {
+    studioTimelineItems.push({
+      id: `fire-pin:${pin.id}`,
+      label: language === 'es' ? 'Fuego anclado' : 'Pinned fire',
+      start: pin.triggerTime ?? 0,
+      end: (pin.triggerTime ?? 0) + (pin.duration ?? fireHands.duration),
+      color: '#ea580c',
+    });
+  }
+  for (const wound of bulletBlood.wounds) {
+    studioTimelineItems.push({
+      id: `blood-wound:${wound.id}`,
+      label: language === 'es' ? `Herida · ${wound.style}` : `Wound · ${wound.style}`,
+      start: wound.triggerTime,
+      end: wound.triggerTime + (wound.duration ?? bulletBlood.duration),
+      color: '#7f1d1d',
+    });
+  }
   const changeWorkspaceTab = (tab: WorkspaceTab) => {
     setWorkspaceTab(tab);
     if (tab !== 'vfx') {
@@ -8042,6 +8517,7 @@ export default function App() {
             if (preset) {
               setSelectedAction50Preset(null);
               setActiveHollywoodPreset(null);
+              setSelectedStudioEffectId(null);
               setActiveVfx('muzzle');
               setActiveWeapon(preset.weapon);
               setShakeIntensity((prev) => Math.max(prev, Math.round(preset.cameraShake * 35)));
@@ -8084,10 +8560,18 @@ export default function App() {
             setFireHands((prev) => {
               const restartBodyRange = (!prev.enabled && patch.enabled === true)
                 || patch.placementMode === 'body';
+              const preserveDisabledBodyRange = patch.enabled === false
+                && prev.enabled
+                && prev.placementMode === 'body'
+                && !prev.bodyClips?.length;
+              const resetBodyClips = !preserveDisabledBodyRange
+                && (restartBodyRange || typeof patch.startTime === 'number' || typeof patch.duration === 'number');
               const next = normalizeFireHands({
                 ...prev,
                 ...patch,
                 ...(restartBodyRange ? { startTime: playheadTime } : {}),
+                ...(preserveDisabledBodyRange ? { bodyClips: [{ id: 0, startTime: prev.startTime, duration: prev.duration }] } : {}),
+                ...(resetBodyClips ? { bodyClips: undefined } : {}),
               });
               if (!isFireHandsActiveAtTime(prev, playheadTime) && isFireHandsActiveAtTime(next, playheadTime)) {
                 lastPoseInferenceTimeRef.current = Number.NaN;
@@ -8105,12 +8589,14 @@ export default function App() {
             setFirePinArmed(next);
             if (next) {
               setBulletBloodArmed(false);
+              setSelectedStudioEffectId(null);
               setFireHands((firePrev) => ({ ...firePrev, enabled: true, placementMode: 'pins' }));
             }
           }}
           onClearFirePins={() => {
             setFireHands((prev) => ({ ...prev, pins: [] }));
             setFirePinArmed(false);
+            if (selectedStudioEffectIdRef.current?.startsWith('fire-pin:')) setSelectedStudioEffectId(null);
             renderDirtyRef.current = true;
           }}
           bulletBlood={bulletBlood}
@@ -8128,13 +8614,15 @@ export default function App() {
           }}
           onAddBulletBloodZone={(zone) => {
             const placementTime = videoRef.current?.currentTime ?? 0;
-            setBulletBlood((prev) => {
-              const wound = {
-                ...createPresetBulletWound(zone, placementTime, prev.defaultStyle, 1.0),
-                duration: prev.duration,
-              };
-              return { ...prev, enabled: true, wounds: [...prev.wounds, wound] };
-            });
+            const wound = {
+              ...createPresetBulletWound(zone, placementTime, bulletBloodRef.current.defaultStyle, 1.0),
+              duration: bulletBloodRef.current.duration,
+            };
+            setBulletBlood((prev) => ({ ...prev, enabled: true, wounds: [...prev.wounds, wound] }));
+            setSelectedStudioEffectId(`blood-wound:${wound.id}`);
+            setSelectedVfxMarkId(null);
+            setSelectedSegmentId(null);
+            setSelectedAudioClipId(null);
             lastFaceVideoFrameTimeRef.current = null;
             lastPoseInferenceTimeRef.current = Number.NaN;
             renderDirtyRef.current = true;
@@ -8142,6 +8630,7 @@ export default function App() {
           onClearBulletBlood={() => {
             setBulletBlood((prev) => ({ ...prev, wounds: [] }));
             setBulletBloodArmed(false);
+            if (selectedStudioEffectIdRef.current?.startsWith('blood-wound:')) setSelectedStudioEffectId(null);
             renderDirtyRef.current = true;
           }}
           teleport={teleport}
@@ -8223,6 +8712,7 @@ export default function App() {
             if (preset) {
               setActiveHollywoodPreset(null);
               setSelectedMuzzlePresetId(null);
+              setSelectedStudioEffectId(null);
               setActiveVfx(preset.vfx);
               if (preset.weapon) setActiveWeapon(preset.weapon);
               if (preset.burstMode) setActiveBurstMode(preset.burstMode);
@@ -8332,6 +8822,7 @@ export default function App() {
             if (preset) {
               setAutomaticEffectIntegration(true);
               setActiveVfx(preset.effect);
+              setSelectedStudioEffectId(null);
               setSelectedSegmentId(null);
               setSelectedAudioClipId(null);
               if (preset.weapon) setActiveWeapon(preset.weapon);
@@ -8453,6 +8944,7 @@ export default function App() {
             setSelectedAction50Preset(null);
             if (id !== null) {
               setAutomaticEffectIntegration(true);
+              setSelectedStudioEffectId(null);
               setSelectedSegmentId(null);
               setSelectedAudioClipId(null);
             }
@@ -8555,17 +9047,29 @@ export default function App() {
                       const placementTime = videoRef.current?.currentTime ?? 0;
                       const nx = pt.x / c.width;
                       const ny = pt.y / c.height;
+                      const wound: BulletBloodWound = {
+                        ...createBulletWoundAtPoint(
+                          nx,
+                          ny,
+                          placementTime,
+                          bulletBloodRef.current.defaultStyle,
+                          1.0,
+                          faceLandmarksRef.current,
+                          poseLandmarksRef.current,
+                          c.width,
+                          c.height,
+                        ),
+                        duration: bulletBloodRef.current.duration,
+                      };
                       setBulletBlood((prev) => ({
                         ...prev,
                         enabled: true,
-                        wounds: [
-                          ...prev.wounds,
-                          {
-                            ...createBulletWoundAtPoint(nx, ny, placementTime, prev.defaultStyle, 1.0, faceLandmarksRef.current, poseLandmarksRef.current),
-                            duration: prev.duration,
-                          },
-                        ],
+                        wounds: [...prev.wounds, wound],
                       }));
+                      setSelectedStudioEffectId(`blood-wound:${wound.id}`);
+                      setSelectedVfxMarkId(null);
+                      setSelectedSegmentId(null);
+                      setSelectedAudioClipId(null);
                       setBulletBloodArmed(false);
                       lastFaceVideoFrameTimeRef.current = null;
                       lastPoseInferenceTimeRef.current = Number.NaN;
@@ -8580,19 +9084,29 @@ export default function App() {
                       const nx = pt.x / c.width;
                       const ny = pt.y / c.height;
                       const placementTime = videoRef.current?.currentTime ?? 0;
+                      const pin = {
+                        ...createFirePinAtPoint(
+                          nx,
+                          ny,
+                          1.0,
+                          faceLandmarksRef.current,
+                          poseLandmarksRef.current,
+                          c.width,
+                          c.height,
+                        ),
+                        triggerTime: placementTime,
+                        duration: fireHandsRef.current.duration,
+                      };
                       setFireHands((prev) => ({
                         ...prev,
                         enabled: true,
                         placementMode: 'pins',
-                        pins: [
-                          ...prev.pins,
-                          {
-                            ...createFirePinAtPoint(nx, ny, 1.0, faceLandmarksRef.current, poseLandmarksRef.current),
-                            triggerTime: placementTime,
-                            duration: prev.duration,
-                          },
-                        ],
+                        pins: [...prev.pins, pin],
                       }));
+                      setSelectedStudioEffectId(`fire-pin:${pin.id}`);
+                      setSelectedVfxMarkId(null);
+                      setSelectedSegmentId(null);
+                      setSelectedAudioClipId(null);
                       setFirePinArmed(false);
                       lastFaceVideoFrameTimeRef.current = null;
                       lastPoseInferenceTimeRef.current = Number.NaN;
@@ -8691,17 +9205,28 @@ export default function App() {
             activeFilter={activeFilter}
             activeOverlay={activeOverlay}
             vfxMarks={vfxMarks}
+            studioEffects={studioTimelineItems}
+            selectedStudioEffectId={selectedStudioEffectId}
+            onSelectStudioEffect={(id) => {
+              setSelectedStudioEffectId(id);
+              setSelectedVfxMarkId(null);
+              setSelectedSegmentId(null);
+              setSelectedAudioClipId(null);
+              setActiveVfx(null);
+            }}
+            onMoveStudioEffect={moveStudioEffect}
+            onTrimStudioEffect={trimStudioEffect}
             onClearVfx={clearVfxMarks}
             canUndo={editHistoryAvailability.canUndo}
             canRedo={editHistoryAvailability.canRedo}
             onUndo={undoEdit}
             onRedo={redoEdit}
-            hasSelectedItem={(selectedVfxMarkId !== null && vfxMarks.some((mark) => mark.id === selectedVfxMarkId)) || selectedAudioClipId !== null || selectedSegmentId !== null}
+            hasSelectedItem={(selectedVfxMarkId !== null && vfxMarks.some((mark) => mark.id === selectedVfxMarkId)) || studioTimelineItems.some((effect) => effect.id === selectedStudioEffectId) || selectedAudioClipId !== null || selectedSegmentId !== null}
             onDeleteSelected={deleteSelectedItem}
             showAutomaticEffectToggle={activeVfx !== null || selectedVfxMarkId !== null || titlePlacementArmed}
             automaticEffectIntegration={automaticEffectIntegration}
             onAutomaticEffectIntegrationChange={changeAutomaticEffectIntegration}
-            onSelectVfxMark={(id) => { setSelectedVfxMarkId(id); setSelectedSegmentId(null); setSelectedAudioClipId(null); }}
+            onSelectVfxMark={(id) => { setSelectedVfxMarkId(id); setSelectedStudioEffectId(null); setSelectedSegmentId(null); setSelectedAudioClipId(null); }}
             selectedVfxMarkId={selectedVfxMarkId}
             segments={segments}
             selectedSegmentId={selectedSegmentId}
@@ -8711,7 +9236,7 @@ export default function App() {
             editDuration={editDuration}
             editCurrentTime={editCurrentTime}
             onSplit={splitAtPlayhead}
-            onSelectSegment={(id) => { setSelectedVfxMarkId(null); setSelectedAudioClipId(null); setSelectedSegmentId(id); }}
+            onSelectSegment={(id) => { setSelectedVfxMarkId(null); setSelectedStudioEffectId(null); setSelectedAudioClipId(null); setSelectedSegmentId(id); }}
             onTrimSegment={trimSegment}
             onMoveSegment={moveSegment}
             onSegmentSpeedChange={changeSegmentSpeed}
@@ -8728,7 +9253,7 @@ export default function App() {
             onAudioRemove={removeAudioTrack}
             onAudioVolumeChange={changeAudioVolume}
             onAudioOffsetChange={changeAudioOffset}
-            onSelectAudioClip={(id) => { setSelectedVfxMarkId(null); setSelectedSegmentId(null); setSelectedAudioClipId(id); }}
+            onSelectAudioClip={(id) => { setSelectedVfxMarkId(null); setSelectedStudioEffectId(null); setSelectedSegmentId(null); setSelectedAudioClipId(id); }}
             onMoveAudioClip={moveAudioClip}
             onTrimAudioClip={trimAudioClip}
             videoVolume={videoVolume}

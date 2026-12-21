@@ -26,6 +26,14 @@ export interface TimelineAudioTrack {
   clips?: TimelineAudioClip[];
 }
 
+export interface TimelineEffectClip {
+  id: string;
+  label: string;
+  start: number;
+  end: number;
+  color: string;
+}
+
 interface TimelineProps {
   hasVideo: boolean;
   videoName: string;
@@ -34,6 +42,11 @@ interface TimelineProps {
   activeFilter: FilterId;
   activeOverlay: OverlayId;
   vfxMarks: VfxMark[];
+  studioEffects: TimelineEffectClip[];
+  selectedStudioEffectId: string | null;
+  onSelectStudioEffect: (id: string) => void;
+  onMoveStudioEffect: (id: string, time: number) => void;
+  onTrimStudioEffect: (id: string, edge: 'start' | 'end', time: number) => void;
   onClearVfx: () => void;
   canUndo: boolean;
   canRedo: boolean;
@@ -80,8 +93,11 @@ interface TimelineProps {
   onMediaDrop: (event: React.DragEvent<HTMLElement>, target: 'video' | 'music') => void;
 }
 
-interface PointerDrag { kind: 'video' | 'audio' | 'vfx' | 'title'; id: number; pointerId: number; offset: number }
-interface EdgeDrag { kind: 'video' | 'audio' | 'vfx' | 'title'; id: number; edge: 'start' | 'end'; pointerId: number }
+type TimelineDragKind = 'video' | 'audio' | 'vfx' | 'title' | 'studio';
+type PointerDrag = { kind: Exclude<TimelineDragKind, 'studio'>; id: number; pointerId: number; offset: number }
+  | { kind: 'studio'; id: string; pointerId: number; offset: number };
+type EdgeDrag = { kind: Exclude<TimelineDragKind, 'studio'>; id: number; edge: 'start' | 'end'; pointerId: number }
+  | { kind: 'studio'; id: string; edge: 'start' | 'end'; pointerId: number };
 interface ScrubDrag { pointerId: number; lane: HTMLDivElement; editTimeline: boolean }
 
 function effectLabel(id: FilterId | OverlayId): string {
@@ -97,6 +113,7 @@ function formatTimelineTime(time: number): string {
 export default function Timeline(props: TimelineProps) {
   const {
     hasVideo, videoName, duration, currentTime, activeFilter, activeOverlay, vfxMarks, onClearVfx,
+    studioEffects, selectedStudioEffectId, onSelectStudioEffect, onMoveStudioEffect, onTrimStudioEffect,
     canUndo, canRedo, onUndo, onRedo, hasSelectedItem, onDeleteSelected, showAutomaticEffectToggle,
     automaticEffectIntegration, onAutomaticEffectIntegrationChange,
     onSelectVfxMark, selectedVfxMarkId, segments, selectedSegmentId, selectedAudioClipId, manualMode,
@@ -109,6 +126,7 @@ export default function Timeline(props: TimelineProps) {
   const [isSpeedPopoverOpen, setIsSpeedPopoverOpen] = useState(false);
   const videoLaneRef = useRef<HTMLDivElement | null>(null);
   const vfxLaneRef = useRef<HTMLDivElement | null>(null);
+  const studioLaneRef = useRef<HTMLDivElement | null>(null);
   const titleLaneRef = useRef<HTMLDivElement | null>(null);
   const effectLaneRef = useRef<HTMLDivElement | null>(null);
   const rulerLaneRef = useRef<HTMLDivElement | null>(null);
@@ -120,9 +138,15 @@ export default function Timeline(props: TimelineProps) {
   const editProgress = editDuration > 0 ? Math.min(100, (editCurrentTime / editDuration) * 100) : 0;
   const selectedAudio = audioTrack?.clips?.find((clip) => clip.id === selectedAudioClipId);
   const selectedVideo = segments.find((segment) => segment.id === selectedSegmentId);
+  const selectedVfx = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
+  const selectedStudio = studioEffects.find((effect) => effect.id === selectedStudioEffectId);
   const splitEnabled = selectedAudioClipId !== null
     ? !!selectedAudio && editCurrentTime > selectedAudio.start + 0.04 && editCurrentTime < selectedAudio.end - 0.04
-    : !!selectedVideo && currentTime > selectedVideo.start + 0.04 && currentTime < selectedVideo.end - 0.04;
+    : selectedStudio
+      ? currentTime > selectedStudio.start + 0.04 && currentTime < selectedStudio.end - 0.04
+      : selectedVfx
+        ? currentTime > selectedVfx.time + 0.04 && currentTime < selectedVfx.time + getVfxMarkDuration(selectedVfx) - 0.04
+        : !!selectedVideo && currentTime > selectedVideo.start + 0.04 && currentTime < selectedVideo.end - 0.04;
 
   const seekFromPointer = (event: React.PointerEvent<HTMLDivElement>, lane: HTMLDivElement, editTimeline: boolean) => {
     const rect = lane.getBoundingClientRect();
@@ -153,27 +177,29 @@ export default function Timeline(props: TimelineProps) {
     if (scrubDragRef.current?.pointerId === event.pointerId) scrubDragRef.current = null;
   };
 
-  const beginDrag = (event: React.PointerEvent<HTMLElement>, kind: PointerDrag['kind'], id: number, start: number) => {
+  const beginDrag = (event: React.PointerEvent<HTMLElement>, kind: TimelineDragKind, id: number | string, start: number) => {
     const interactive = (event.target as HTMLElement).closest(kind === 'vfx' ? 'input, label' : 'button, input, label');
     if (!manualMode || event.button !== 0 || interactive) return;
-    const lane = kind === 'audio' ? audioLaneRef.current : kind === 'vfx' ? vfxLaneRef.current : kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
+    if ((kind === 'studio') !== (typeof id === 'string')) return;
+    const lane = kind === 'audio' ? audioLaneRef.current : kind === 'vfx' ? vfxLaneRef.current : kind === 'studio' ? studioLaneRef.current : kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
     const span = kind === 'audio' ? editDuration : duration;
     if (!lane || span <= 0) return;
     const rect = lane.getBoundingClientRect();
     const pointerTime = Math.max(0, Math.min(span, ((event.clientX - rect.left) / rect.width) * span));
-    dragRef.current = { kind, id, pointerId: event.pointerId, offset: pointerTime - start };
+    dragRef.current = { kind, id, pointerId: event.pointerId, offset: pointerTime - start } as PointerDrag;
     if (kind === 'audio') onSeekEditTime(pointerTime);
     else onSeek(pointerTime);
-    if (kind === 'video') onSelectSegment(id);
-    if (kind === 'audio') onSelectAudioClip(id);
-    if (kind === 'vfx' || kind === 'title') onSelectVfxMark(id);
+    if (kind === 'video') onSelectSegment(id as number);
+    if (kind === 'audio') onSelectAudioClip(id as number);
+    if (kind === 'vfx' || kind === 'title') onSelectVfxMark(id as number);
+    if (kind === 'studio') onSelectStudioEffect(id as string);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const moveDrag = (event: React.PointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (!manualMode || !drag || drag.pointerId !== event.pointerId) return;
-    const lane = drag.kind === 'audio' ? audioLaneRef.current : drag.kind === 'vfx' ? vfxLaneRef.current : drag.kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
+    const lane = drag.kind === 'audio' ? audioLaneRef.current : drag.kind === 'vfx' ? vfxLaneRef.current : drag.kind === 'studio' ? studioLaneRef.current : drag.kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
     const span = drag.kind === 'audio' ? editDuration : duration;
     if (!lane || span <= 0) return;
     const rect = lane.getBoundingClientRect();
@@ -181,6 +207,7 @@ export default function Timeline(props: TimelineProps) {
     const next = Math.max(0, Math.min(span, pointerTime - drag.offset));
     if (drag.kind === 'video') onMoveSegment(drag.id, next);
     else if (drag.kind === 'audio') onMoveAudioClip(drag.id, next);
+    else if (drag.kind === 'studio') onMoveStudioEffect(drag.id, next);
     else if (drag.kind === 'title') onMoveTitleMark(drag.id, next);
     else onMoveVfxMark(drag.id, next);
   };
@@ -190,12 +217,13 @@ export default function Timeline(props: TimelineProps) {
     if (edgeDragRef.current?.pointerId === event.pointerId) edgeDragRef.current = null;
   };
 
-  const beginEdge = (event: React.PointerEvent<HTMLButtonElement>, kind: EdgeDrag['kind'], id: number, edge: EdgeDrag['edge']) => {
+  const beginEdge = (event: React.PointerEvent<HTMLButtonElement>, kind: TimelineDragKind, id: number | string, edge: EdgeDrag['edge']) => {
     if (!manualMode) return;
+    if ((kind === 'studio') !== (typeof id === 'string')) return;
     event.preventDefault();
     event.stopPropagation();
-    edgeDragRef.current = { kind, id, edge, pointerId: event.pointerId };
-    const lane = kind === 'audio' ? audioLaneRef.current : kind === 'vfx' ? vfxLaneRef.current : kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
+    edgeDragRef.current = { kind, id, edge, pointerId: event.pointerId } as EdgeDrag;
+    const lane = kind === 'audio' ? audioLaneRef.current : kind === 'vfx' ? vfxLaneRef.current : kind === 'studio' ? studioLaneRef.current : kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
     const span = kind === 'audio' ? editDuration : duration;
     if (lane && span > 0) {
       const rect = lane.getBoundingClientRect();
@@ -203,15 +231,16 @@ export default function Timeline(props: TimelineProps) {
       if (kind === 'audio') onSeekEditTime(time);
       else onSeek(time);
     }
-    if (kind === 'video') onSelectSegment(id);
-    else if (kind === 'audio') onSelectAudioClip(id);
-    else onSelectVfxMark(id);
+    if (kind === 'video') onSelectSegment(id as number);
+    else if (kind === 'audio') onSelectAudioClip(id as number);
+    else if (kind === 'studio') onSelectStudioEffect(id as string);
+    else onSelectVfxMark(id as number);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const moveEdge = (event: React.PointerEvent<HTMLButtonElement>) => {
     const drag = edgeDragRef.current;
-    const lane = drag?.kind === 'audio' ? audioLaneRef.current : drag?.kind === 'vfx' ? vfxLaneRef.current : drag?.kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
+    const lane = drag?.kind === 'audio' ? audioLaneRef.current : drag?.kind === 'vfx' ? vfxLaneRef.current : drag?.kind === 'studio' ? studioLaneRef.current : drag?.kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
     const span = drag?.kind === 'audio' ? editDuration : duration;
     if (!manualMode || !drag || drag.pointerId !== event.pointerId || !lane || span <= 0) return;
     const rect = lane.getBoundingClientRect();
@@ -221,6 +250,7 @@ export default function Timeline(props: TimelineProps) {
     if (drag.kind === 'audio') onTrimAudioClip(drag.id, drag.edge, time);
     else if (drag.kind === 'vfx') onTrimVfxMark(drag.id, drag.edge, time);
     else if (drag.kind === 'title') onTrimTitleMark(drag.id, drag.edge, time);
+    else if (drag.kind === 'studio') onTrimStudioEffect(drag.id, drag.edge, time);
     else onTrimSegment(drag.id, drag.edge, time);
   };
 
@@ -233,6 +263,17 @@ export default function Timeline(props: TimelineProps) {
 
   const clips = audioTrack?.clips ?? (audioTrack ? [{ id: 0, start: audioTrack.startOffset, end: Math.min(editDuration, audioTrack.startOffset + audioTrack.duration), sourceStart: 0 }] : []);
   const titleMarks = vfxMarks.filter((mark) => mark.vfx === 'title' && !!mark.title);
+  const studioLaneEnds: number[] = [];
+  const studioLaneById = new Map<string, number>();
+  for (const effect of [...studioEffects].sort((left, right) => left.start - right.start)) {
+    const start = Math.max(0, Math.min(duration, effect.start));
+    const end = Math.max(start + 0.2, Math.min(duration, effect.end));
+    let lane = studioLaneEnds.findIndex((laneEnd) => laneEnd <= start + 0.02);
+    if (lane < 0) lane = studioLaneEnds.length;
+    studioLaneEnds[lane] = end;
+    studioLaneById.set(effect.id, lane);
+  }
+  const studioLaneHeight = Math.max(28, studioLaneEnds.length * 14 + 6);
   const rulerTicks = duration > 0 ? Array.from({ length: 11 }, (_, index) => ({ time: duration * index / 10, left: index * 10 })) : [];
 
   return (
@@ -308,6 +349,25 @@ export default function Timeline(props: TimelineProps) {
           })}
           {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500" style={{ left: `${progress}%` }}/>}
         </div>
+
+        {studioEffects.length > 0 && <div ref={studioLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative touch-none overflow-hidden rounded-md border border-amber-500/25 bg-night-850" style={{ height: `${studioLaneHeight}px` }} aria-label={language === 'es' ? 'Pista de efectos corporales; arrastra para mover y recorta los bordes' : 'Body effects track; drag to move and trim edges'}>
+          <span className="pointer-events-none absolute left-3 top-1 text-[9px] font-semibold uppercase tracking-wide text-amber-200/70">{language === 'es' ? 'FUEGO / SANGRE' : 'FIRE / BLOOD'}</span>
+          {duration > 0 && studioEffects.map((effect) => {
+            const start = Math.max(0, Math.min(Math.max(0, duration - 0.2), effect.start));
+            const end = Math.max(start + 0.2, Math.min(duration, effect.end));
+            const left = start / duration * 100;
+            const clipWidth = Math.max((end - start) / duration * 100, 2.2);
+            const selected = effect.id === selectedStudioEffectId;
+            const lane = studioLaneById.get(effect.id) ?? 0;
+            const top = 3 + lane * 14;
+            return <div key={effect.id} role="group" aria-label={`${effect.label} · ${(end - start).toFixed(1)}s`} title={`${effect.label} · ${start.toFixed(2)}s–${end.toFixed(2)}s`} onClick={() => onSelectStudioEffect(effect.id)} onPointerDown={(event) => beginDrag(event, 'studio', effect.id, start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute h-3 touch-none overflow-hidden rounded-sm border border-white/20 text-[8px] leading-[10px] text-white/90 ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'z-10 ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, top: `${top}px`, width: `${Math.min(100 - left, clipWidth)}%`, minWidth: 18, backgroundColor: effect.color }}>
+              <span className="pointer-events-none absolute inset-y-0 left-2 right-2 truncate drop-shadow">{effect.label}</span>
+              <button type="button" aria-label={language === 'es' ? `Recortar inicio de ${effect.label}` : `Trim start of ${effect.label}`} onPointerDown={(event) => beginEdge(event, 'studio', effect.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-white/75 hover:bg-white" />
+              <button type="button" aria-label={language === 'es' ? `Recortar final de ${effect.label}` : `Trim end of ${effect.label}`} onPointerDown={(event) => beginEdge(event, 'studio', effect.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-white/75 hover:bg-white" />
+            </div>;
+          })}
+          {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500" style={{ left: `${progress}%` }} />}
+        </div>}
 
         <div ref={titleLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-7 touch-none overflow-hidden rounded-md border border-fuchsia-500/30 bg-night-850" aria-label={language === 'es' ? 'Pista de títulos y texto' : 'Titles and text track'}>
           <span className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded bg-night-900/80 px-1.5 py-0.5 text-[10px] font-semibold text-fuchsia-200">{language === 'es' ? 'TÍTULOS' : 'TITLES'}</span>

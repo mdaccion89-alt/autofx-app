@@ -7,11 +7,25 @@ export type FireHandsPlacementMode = 'body' | 'pins';
 
 export const DEFAULT_FIRE_HANDS_DURATION = 4.5;
 
+export interface FireHandsBodyClip {
+  id: number;
+  startTime: number;
+  duration: number;
+}
+
 export interface FirePin {
   id: number;
   anchorType: 'face' | 'pose' | 'screen';
   landmarkIndex: number;
   secondaryIndex?: number;
+  /** Fractional point on the tracked bone segment, for body-locked placement. */
+  segmentT?: number;
+  /** Signed normal offset from the bone as a fraction of the segment length. */
+  segmentNormalOffset?: number;
+  /** Bone length in canvas-height units at placement time. */
+  baseBoneLength?: number;
+  /** Bind to the first valid pose frame when the tracker was still loading on click. */
+  pendingBodyAnchor?: boolean;
   offsetX: number;
   offsetY: number;
   fallbackX: number;
@@ -28,6 +42,8 @@ export interface FireHandsSettings {
   /** Body-wide fire uses a bounded playhead range; pins have per-point timing. */
   startTime: number;
   duration: number;
+  /** Optional independently editable body-fire ranges; absent means the legacy startTime/duration range. */
+  bodyClips?: FireHandsBodyClip[];
   placementMode: FireHandsPlacementMode;
   style: FireHandsStyle;
   coverage: FireHandsCoverage;
@@ -111,18 +127,31 @@ export function normalizeFireHands(input?: Partial<FireHandsSettings> | null): F
     ? input.target
     : DEFAULT_FIRE_HANDS.target;
   const duration = clamp(input?.duration, 0.2, 36000, DEFAULT_FIRE_HANDS.duration);
+  const bodyClips = Array.isArray(input?.bodyClips)
+    ? input.bodyClips
+      .filter((clip): clip is FireHandsBodyClip => Boolean(clip && Number.isFinite(clip.id) && Number.isFinite(clip.startTime) && Number.isFinite(clip.duration)))
+      .map((clip) => ({
+        id: Math.max(0, Math.floor(clip.id)),
+        startTime: clamp(clip.startTime, 0, 36000, input?.startTime ?? 0),
+        duration: clamp(clip.duration, 0.2, 36000, duration),
+      }))
+    : undefined;
   const pins = Array.isArray(input?.pins)
     ? input.pins.filter((p): p is FirePin => Boolean(p && typeof p.id === 'number' && typeof p.fallbackX === 'number' && typeof p.fallbackY === 'number'))
       .map((pin) => ({
         ...pin,
         triggerTime: clamp(pin.triggerTime, 0, 36000, 0),
         duration: clamp(pin.duration, 0.2, 36000, duration),
+        ...(typeof pin.segmentT === 'number' ? { segmentT: clamp(pin.segmentT, 0, 1, 0.5) } : {}),
+        ...(typeof pin.segmentNormalOffset === 'number' ? { segmentNormalOffset: clamp(pin.segmentNormalOffset, -0.45, 0.45, 0) } : {}),
+        ...(typeof pin.baseBoneLength === 'number' ? { baseBoneLength: clamp(pin.baseBoneLength, 0.001, 3, 0.1) } : {}),
       }))
     : [];
   return {
     enabled: Boolean(input?.enabled),
     startTime: clamp(input?.startTime, 0, 36000, DEFAULT_FIRE_HANDS.startTime),
     duration,
+    ...(bodyClips ? { bodyClips } : {}),
     placementMode: input?.placementMode === 'pins' || (!input?.placementMode && pins.length > 0) ? 'pins' : 'body',
     style,
     coverage,
@@ -146,8 +175,9 @@ export function isFireHandsBodyActiveAtTime(settings: FireHandsSettings, time: n
   return settings.enabled
     && settings.placementMode === 'body'
     && Number.isFinite(time)
-    && time >= settings.startTime
-    && time <= settings.startTime + settings.duration;
+    && (settings.bodyClips?.length
+      ? settings.bodyClips.some((clip) => time >= clip.startTime && time <= clip.startTime + clip.duration)
+      : time >= settings.startTime && time <= settings.startTime + settings.duration);
 }
 
 export function isFirePinActiveAtTime(pin: FirePin, time: number): boolean {
@@ -167,6 +197,8 @@ export function createFirePinAtPoint(
   scale: number,
   faceLandmarks: FaceLandmarkPoint[][],
   poseLandmarks: ArmPosePoint[][],
+  canvasWidth = 16,
+  canvasHeight = 9,
 ): FirePin {
   const id = Date.now() + Math.floor(Math.random() * 10000);
   const face = faceLandmarks[0];
@@ -213,9 +245,54 @@ export function createFirePinAtPoint(
   }
   const pose = poseLandmarks[0];
   if (pose && pose.length >= 25) {
+    const width = Math.max(1, canvasWidth);
+    const height = Math.max(1, canvasHeight);
+    const clickX = normX * width;
+    const clickY = normY * height;
+    let nearestBone: { start: number; end: number; t: number; normalOffset: number; length: number; distance: number } | null = null;
+    for (const [start, end] of [[11, 13], [13, 15], [12, 14], [14, 16]] as Array<[number, number]>) {
+      const a = pose[start];
+      const b = pose[end];
+      if (!a || !b || (typeof a.visibility === 'number' && a.visibility < 0.2) || (typeof b.visibility === 'number' && b.visibility < 0.2)) continue;
+      const ax = a.x * width;
+      const ay = a.y * height;
+      const dx = (b.x - a.x) * width;
+      const dy = (b.y - a.y) * height;
+      const lengthSquared = dx * dx + dy * dy;
+      const length = Math.sqrt(lengthSquared);
+      if (length < 6) continue;
+      const t = Math.max(0, Math.min(1, ((clickX - ax) * dx + (clickY - ay) * dy) / lengthSquared));
+      const offsetX = clickX - (ax + dx * t);
+      const offsetY = clickY - (ay + dy * t);
+      const distance = Math.hypot(offsetX, offsetY);
+      if (!nearestBone || distance < nearestBone.distance) {
+        const normalOffset = (offsetX * -dy + offsetY * dx) / (length * length);
+        nearestBone = { start, end, t, normalOffset, length, distance };
+      }
+    }
+    if (nearestBone && nearestBone.distance <= Math.max(height * 0.035, nearestBone.length * 0.18)) {
+      return {
+        id,
+        anchorType: 'pose',
+        landmarkIndex: nearestBone.start,
+        secondaryIndex: nearestBone.end,
+        segmentT: nearestBone.t,
+        segmentNormalOffset: nearestBone.normalOffset,
+        baseBoneLength: nearestBone.length / height,
+        offsetX: 0,
+        offsetY: 0,
+        fallbackX: normX,
+        fallbackY: normY,
+        scale,
+      };
+    }
+
     const lSh = pose[11];
     const rSh = pose[12];
     const refScale = lSh && rSh ? Math.max(0.06, Math.hypot(rSh.x - lSh.x, rSh.y - lSh.y)) : 0.22;
+    const refScalePx = lSh && rSh
+      ? Math.hypot((rSh.x - lSh.x) * width, (rSh.y - lSh.y) * height)
+      : Math.min(width, height) * 0.22;
     const options: Array<{ idx: number; sec?: number; x: number; y: number }> = [];
     for (const idx of [0, 11, 12, 13, 14, 15, 16, 23, 24]) {
       const p = pose[idx];
@@ -226,13 +303,13 @@ export function createFirePinAtPoint(
     let bestOpt: { idx: number; sec?: number; x: number; y: number } | null = null;
     let bestDist = Number.POSITIVE_INFINITY;
     for (const opt of options) {
-      const d = Math.hypot(opt.x - normX, opt.y - normY);
+      const d = Math.hypot((opt.x - normX) * width, (opt.y - normY) * height);
       if (d < bestDist) {
         bestDist = d;
         bestOpt = opt;
       }
     }
-    if (bestOpt) {
+    if (bestOpt && bestDist <= Math.max(height * 0.035, refScalePx * 0.22)) {
       return {
         id,
         anchorType: 'pose',
@@ -246,7 +323,33 @@ export function createFirePinAtPoint(
       };
     }
   }
-  return { id, anchorType: 'screen', landmarkIndex: -1, offsetX: 0, offsetY: 0, fallbackX: normX, fallbackY: normY, scale };
+  return {
+    id,
+    anchorType: 'screen',
+    landmarkIndex: -1,
+    offsetX: 0,
+    offsetY: 0,
+    fallbackX: normX,
+    fallbackY: normY,
+    scale,
+    pendingBodyAnchor: poseLandmarks.length === 0,
+  };
+}
+
+export function bindPendingFirePin(
+  pin: FirePin,
+  faceLandmarks: FaceLandmarkPoint[][],
+  poseLandmarks: ArmPosePoint[][],
+  canvasWidth: number,
+  canvasHeight: number,
+  time: number,
+): FirePin {
+  if (!pin.pendingBodyAnchor || poseLandmarks.length === 0) return pin;
+  const bound = createFirePinAtPoint(pin.fallbackX, pin.fallbackY, pin.scale, faceLandmarks, poseLandmarks, canvasWidth, canvasHeight);
+  if (bound.anchorType !== 'screen') {
+    return { ...pin, ...bound, id: pin.id, pendingBodyAnchor: false };
+  }
+  return time <= (pin.triggerTime ?? time) + 0.45 ? pin : { ...pin, pendingBodyAnchor: false };
 }
 
 interface FireParticle {
@@ -259,6 +362,12 @@ interface FireParticle {
   size: number;
   seed: number;
   kind: 'flame' | 'ember' | 'smoke';
+  pinId?: number;
+  localX?: number;
+  localY?: number;
+  localVx?: number;
+  localVy?: number;
+  pinBaseSize?: number;
 }
 
 interface Point2D {
@@ -280,10 +389,22 @@ interface HandVelocityRecord {
   time: number;
 }
 
+interface FirePinTransformRecord {
+  x: number;
+  y: number;
+  radius: number;
+  rotation: number;
+  motionScale: number;
+  boneStart?: Point2D;
+  boneEnd?: Point2D;
+  time: number;
+}
+
 export interface FireHandsState {
   particles: FireParticle[];
   velocities: Map<string, HandVelocityRecord>;
   smoothJoints: Map<string, SmoothJointRecord>;
+  pinTransforms: Map<number, FirePinTransformRecord>;
   lastTime: number;
   rngState: number;
   maskSampleCanvas: HTMLCanvasElement;
@@ -294,6 +415,7 @@ export function createFireHandsState(): FireHandsState {
     particles: [],
     velocities: new Map(),
     smoothJoints: new Map(),
+    pinTransforms: new Map(),
     lastTime: Number.NaN,
     rngState: 918273,
     maskSampleCanvas: document.createElement('canvas'),
@@ -856,10 +978,14 @@ function resolveFirePinPosition(
   w: number,
   h: number,
   liftTransform: LiftTransformOverride | null | undefined,
-): { x: number; y: number; radius: number } {
+): { x: number; y: number; radius: number; rotation: number; motionScale: number; boneStart?: Point2D; boneEnd?: Point2D } {
   let x = pin.fallbackX * w;
   let y = pin.fallbackY * h;
   let radius = Math.max(14, Math.min(w, h) * 0.042 * pin.scale);
+  let rotation = 0;
+  let motionScale = 1;
+  let boneStart: Point2D | undefined;
+  let boneEnd: Point2D | undefined;
 
   if (pin.anchorType === 'face' && faceLandmarks && faceLandmarks.length > 0) {
     const face = faceLandmarks[0]!;
@@ -878,6 +1004,26 @@ function resolveFirePinPosition(
     const p2 = typeof pin.secondaryIndex === 'number' ? pose[pin.secondaryIndex] : undefined;
     const lSh = pose[11];
     const rSh = pose[12];
+    if (p1 && p2 && typeof pin.segmentT === 'number') {
+      const a = applyLiftToPoint({ x: p1.x * w, y: p1.y * h }, liftTransform);
+      const b = applyLiftToPoint({ x: p2.x * w, y: p2.y * h }, liftTransform);
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const length = Math.max(1, Math.hypot(dx, dy));
+      const normalOffset = pin.segmentNormalOffset ?? 0;
+      const t = Math.max(0, Math.min(1, pin.segmentT));
+      const normalX = -dy / length;
+      const normalY = dx / length;
+      x = a.x + dx * t + normalX * normalOffset * length;
+      y = a.y + dy * t + normalY * normalOffset * length;
+      rotation = Math.atan2(dy, dx);
+      const baseLengthPx = (pin.baseBoneLength ?? 0) * h;
+      motionScale = baseLengthPx > 1 ? Math.max(0.45, Math.min(2.3, length / baseLengthPx)) : 1;
+      radius = Math.max(12, (baseLengthPx > 1 ? baseLengthPx : length) * 0.105 * pin.scale);
+      boneStart = a;
+      boneEnd = b;
+      return { x, y, radius, rotation, motionScale, boneStart, boneEnd };
+    }
     if (p1 && lSh && rSh) {
       const ax = p2 ? (p1.x + p2.x) * 0.5 : p1.x;
       const ay = p2 ? (p1.y + p2.y) * 0.5 : p1.y;
@@ -889,7 +1035,44 @@ function resolveFirePinPosition(
   }
 
   const lifted = applyLiftToPoint({ x, y }, liftTransform);
-  return { x: lifted.x, y: lifted.y, radius };
+  if (pin.anchorType === 'face' && faceLandmarks?.[0]) {
+    const face = faceLandmarks[0];
+    const left = face[234];
+    const right = face[454];
+    if (left && right) rotation = Math.atan2((right.y - left.y) * h, (right.x - left.x) * w);
+  }
+  return { x: lifted.x, y: lifted.y, radius, rotation, motionScale, boneStart, boneEnd };
+}
+
+export function getFirePinPosition(
+  pin: FirePin,
+  faceLandmarks: FaceLandmarkPoint[][] | undefined,
+  poseLandmarks: ArmPosePoint[][],
+  w: number,
+  h: number,
+  liftTransform?: LiftTransformOverride | null,
+) {
+  return resolveFirePinPosition(pin, faceLandmarks, poseLandmarks, w, h, liftTransform);
+}
+
+export function reanchorFirePinAtPoint(
+  pin: FirePin,
+  normX: number,
+  normY: number,
+  faceLandmarks: FaceLandmarkPoint[][],
+  poseLandmarks: ArmPosePoint[][],
+  canvasWidth: number,
+  canvasHeight: number,
+): FirePin {
+  const updated = createFirePinAtPoint(normX, normY, pin.scale, faceLandmarks, poseLandmarks, canvasWidth, canvasHeight);
+  return {
+    ...pin,
+    ...updated,
+    id: pin.id,
+    triggerTime: pin.triggerTime,
+    duration: pin.duration,
+    pendingBodyAnchor: false,
+  };
 }
 
 /**
@@ -916,6 +1099,7 @@ export function drawFireHandsOverlay(
     state.particles.length = 0;
     state.velocities.clear();
     state.smoothJoints.clear();
+    state.pinTransforms.clear();
     state.lastTime = Number.NaN;
     return false;
   }
@@ -929,6 +1113,7 @@ export function drawFireHandsOverlay(
     state.particles.length = 0;
     state.velocities.clear();
     state.smoothJoints.clear();
+    state.pinTransforms.clear();
     dt = 1 / 30;
   }
   dt = Math.max(1 / 120, Math.min(0.06, dt || 1 / 30));
@@ -998,11 +1183,69 @@ export function drawFireHandsOverlay(
     }
   }
 
-  // User-pinned fire anchors that stick to face/body/screen
-  const resolvedPins = activePins.map((pin) => ({
-    id: pin.id,
-    ...resolveFirePinPosition(pin, faceLandmarks, poseLandmarks, w, h, liftTransform),
-  }));
+  // Stabilize the surface transform independently from the animated fire. A small pixel
+  // deadzone removes compression noise while a high alpha keeps the overlay behind fast motion.
+  const activePinIds = new Set(activePins.map((pin) => pin.id));
+  for (const id of state.pinTransforms.keys()) {
+    if (!activePinIds.has(id)) state.pinTransforms.delete(id);
+  }
+  const resolvedPins = activePins.map((pin) => {
+    const previous = state.pinTransforms.get(pin.id);
+    const face = faceLandmarks?.[0];
+    const pose = poseLandmarks[0];
+    const primaryPose = pin.anchorType === 'pose' ? pose?.[pin.landmarkIndex] : undefined;
+    const secondaryPose = pin.anchorType === 'pose' && pin.secondaryIndex !== undefined ? pose?.[pin.secondaryIndex] : undefined;
+    const primaryFace = pin.anchorType === 'face' ? face?.[pin.landmarkIndex] : undefined;
+    const liveAnchor = pin.anchorType === 'screen'
+      || (pin.anchorType === 'pose'
+        && !!primaryPose
+        && (typeof primaryPose.visibility !== 'number' || primaryPose.visibility >= 0.2)
+        && (pin.secondaryIndex === undefined || (!!secondaryPose && (typeof secondaryPose.visibility !== 'number' || secondaryPose.visibility >= 0.2))))
+      || (pin.anchorType === 'face' && !!primaryFace);
+    const recentPrevious = previous && time >= previous.time && time - previous.time <= 0.75 ? previous : undefined;
+    const raw = !liveAnchor && recentPrevious
+      ? {
+          x: recentPrevious.x,
+          y: recentPrevious.y,
+          radius: recentPrevious.radius,
+          rotation: recentPrevious.rotation,
+          motionScale: recentPrevious.motionScale,
+          boneStart: recentPrevious.boneStart,
+          boneEnd: recentPrevious.boneEnd,
+        }
+      : resolveFirePinPosition(pin, faceLandmarks, poseLandmarks, w, h, liftTransform);
+    let resolved = raw;
+    if (recentPrevious) {
+      const previous = recentPrevious;
+      const alpha = 0.9;
+      const blend = (from: number, to: number) => from + (to - from) * alpha;
+      const blendPoint = (from: Point2D | undefined, to: Point2D | undefined): Point2D | undefined => {
+        if (!from || !to) return to;
+        if (Math.hypot(to.x - from.x, to.y - from.y) <= 1.2) return from;
+        return { x: blend(from.x, to.x), y: blend(from.y, to.y) };
+      };
+      const dx = raw.x - previous.x;
+      const dy = raw.y - previous.y;
+      const stablePosition = Math.hypot(dx, dy) <= 1.2;
+      const angleDelta = Math.atan2(Math.sin(raw.rotation - previous.rotation), Math.cos(raw.rotation - previous.rotation));
+      const boneStart = blendPoint(previous.boneStart, raw.boneStart);
+      const boneEnd = blendPoint(previous.boneEnd, raw.boneEnd);
+      resolved = {
+        ...raw,
+        x: stablePosition ? previous.x : blend(previous.x, raw.x),
+        y: stablePosition ? previous.y : blend(previous.y, raw.y),
+        radius: blend(previous.radius, raw.radius),
+        rotation: boneStart && boneEnd
+          ? Math.atan2(boneEnd.y - boneStart.y, boneEnd.x - boneStart.x)
+          : previous.rotation + angleDelta * alpha,
+        motionScale: blend(previous.motionScale, raw.motionScale),
+        boneStart,
+        boneEnd,
+      };
+    }
+    state.pinTransforms.set(pin.id, { ...resolved, time });
+    return { id: pin.id, ...resolved };
+  });
 
   if (activeArms.length === 0 && headAnchors.length === 0 && torsoSegments.length === 0 && resolvedPins.length === 0) {
     return false;
@@ -1077,6 +1320,38 @@ export function drawFireHandsOverlay(
       size: baseRadius * (0.85 + nextRand(state) * 0.55),
       seed: nextRand(state) * 100,
       kind: 'smoke',
+    });
+  };
+
+  const emitPinnedParticle = (
+    pin: (typeof resolvedPins)[number],
+    kind: FireParticle['kind'],
+    baseRadius: number,
+    lifeMin: number,
+    lifeMax: number,
+  ) => {
+    if (state.particles.length >= maxParticles) return;
+    const localX = (nextRand(state) - 0.5) * baseRadius * 0.52;
+    const localY = (nextRand(state) - 0.5) * baseRadius * 0.42;
+    const localVx = (nextRand(state) - 0.5) * baseRadius * (kind === 'ember' ? 3.2 : 1.1);
+    const localVy = -baseRadius * (kind === 'flame' ? 4.0 + nextRand(state) * 3.2 : kind === 'smoke' ? 2.2 : 0.5 + nextRand(state) * 1.5);
+    const size = baseRadius * (kind === 'flame' ? 0.65 + nextRand(state) * 0.55 : 0.12 + nextRand(state) * 0.22);
+    state.particles.push({
+      x: pin.x,
+      y: pin.y,
+      vx: 0,
+      vy: 0,
+      age: 0,
+      life: lifeMin + nextRand(state) * (lifeMax - lifeMin),
+      size,
+      seed: nextRand(state) * 100,
+      kind,
+      pinId: pin.id,
+      localX,
+      localY,
+      localVx,
+      localVy,
+      pinBaseSize: size,
     });
   };
 
@@ -1172,21 +1447,66 @@ export function drawFireHandsOverlay(
   // Emit particles for user-pinned flames that stay glued to face or body
   for (const pin of resolvedPins) {
     const r = pin.radius * settings.flameSize;
-    const vel = updateVel(`pin-${pin.id}`, pin);
-    const speed = Math.hypot(vel.vx, vel.vy);
-    const boost = Math.min(2.0, 1 + speed / 600);
-    for (let i = 0; i < Math.round(2.5 * boost); i += 1) {
-      emitFlame(pin.x, pin.y, vel.vx, vel.vy, r * 0.95, 0.16, 0.34);
-    }
-    if (nextRand(state) < 0.55 * boost) emitEmber(pin.x, pin.y, vel.vx, vel.vy, r * 0.9);
-    if (nextRand(state) < 0.32) emitSmoke(pin.x, pin.y, vel.vx, vel.vy, r * 0.88);
+    for (let i = 0; i < 3; i += 1) emitPinnedParticle(pin, 'flame', r * 0.92, 0.16, 0.34);
+    if (nextRand(state) < 0.45) emitPinnedParticle(pin, 'ember', r * 0.9, 0.3, 0.6);
+    if (settings.smoke && nextRand(state) < 0.24) emitPinnedParticle(pin, 'smoke', r * 0.85, 0.38, 0.65);
   }
 
+  const resolvedPinById = new Map(resolvedPins.map((pin) => [pin.id, pin]));
   for (let i = state.particles.length - 1; i >= 0; i -= 1) {
     const pt = state.particles[i]!;
     pt.age += dt;
     if (pt.age >= pt.life) {
       state.particles.splice(i, 1);
+      continue;
+    }
+    if (typeof pt.pinId === 'number') {
+      const pin = resolvedPinById.get(pt.pinId);
+      if (!pin) {
+        state.particles.splice(i, 1);
+        continue;
+      }
+      pt.size = (pt.pinBaseSize ?? pt.size) * pin.motionScale;
+      const localX = pt.localX ?? 0;
+      const localY = pt.localY ?? 0;
+      const localVx = pt.localVx ?? 0;
+      let localVy = pt.localVy ?? 0;
+      const referenceSize = pt.pinBaseSize ?? pt.size;
+      const swirl = Math.sin(time * 8.5 + pt.seed + pt.age * 9) * referenceSize * 1.15;
+      if (pt.kind === 'flame') {
+        pt.localVx = localVx * Math.pow(0.36, dt) + swirl * dt * 1.6;
+        localVy -= referenceSize * 1.9 * dt;
+      } else if (pt.kind === 'ember') {
+        pt.localVx = localVx * Math.pow(0.62, dt) + Math.sin(time * 11 + pt.seed) * 18 * dt;
+        localVy -= 18 * dt;
+      } else {
+        pt.localVx = localVx * Math.pow(0.48, dt) + swirl * dt * 0.7;
+        localVy -= 12 * dt;
+      }
+      pt.localVy = localVy;
+      let nextLocalX = localX + (pt.localVx ?? 0) * dt;
+      let nextLocalY = localY + localVy * dt;
+      const localLimit = Math.max(8, pin.radius * settings.flameSize * (pt.kind === 'smoke' ? 2.2 : 1.55));
+      const localDistance = Math.hypot(nextLocalX, nextLocalY);
+      if (localDistance > localLimit) {
+        const correction = localLimit / localDistance;
+        nextLocalX *= correction;
+        nextLocalY *= correction;
+        pt.localVx = (pt.localVx ?? 0) * -0.12;
+        pt.localVy *= -0.08;
+      }
+      pt.localX = nextLocalX;
+      pt.localY = nextLocalY;
+      const cos = Math.cos(pin.rotation);
+      const sin = Math.sin(pin.rotation);
+      const worldX = nextLocalX * pin.motionScale;
+      const worldY = nextLocalY * pin.motionScale;
+      pt.x = pin.x + worldX * cos - worldY * sin;
+      pt.y = pin.y + worldX * sin + worldY * cos;
+      const velocityX = (pt.localVx ?? 0) * pin.motionScale;
+      const velocityY = (pt.localVy ?? 0) * pin.motionScale;
+      pt.vx = velocityX * cos - velocityY * sin;
+      pt.vy = velocityX * sin + velocityY * cos;
       continue;
     }
     const swirl = Math.sin(time * 9.5 + pt.seed + pt.age * 11) * pt.size * 3.0;
@@ -1257,7 +1577,7 @@ export function drawFireHandsOverlay(
       }
     }
     for (const pin of resolvedPins) {
-      const r = pin.radius * settings.flameSize;
+      const r = pin.radius * pin.motionScale * settings.flameSize;
       const flicker = 0.88 + 0.12 * Math.sin(time * 20 + pin.id);
       const glowR = r * 3.6 * flicker;
       const g = ctx.createRadialGradient(pin.x, pin.y, r * 0.15, pin.x, pin.y, glowR);
@@ -1387,9 +1707,31 @@ export function drawFireHandsOverlay(
 
   // User-pinned flames (glued to clicked face/body location)
   for (const pin of resolvedPins) {
-    const r = pin.radius * settings.flameSize;
+    const r = pin.radius * pin.motionScale * settings.flameSize;
     const vel = state.velocities.get(`pin-${pin.id}`);
     const vx = vel?.vx ?? 0;
+    if (pin.boneStart && pin.boneEnd) {
+      const dx = pin.boneEnd.x - pin.boneStart.x;
+      const dy = pin.boneEnd.y - pin.boneStart.y;
+      const length = Math.max(1, Math.hypot(dx, dy));
+      const t = Math.max(0, Math.min(1, ((pin.x - pin.boneStart.x) * dx + (pin.y - pin.boneStart.y) * dy) / (length * length)));
+      const centerX = pin.boneStart.x + dx * t;
+      const centerY = pin.boneStart.y + dy * t;
+      const halfSpan = Math.min(length * 0.2, r * 2.25);
+      const tangentX = dx / length;
+      const tangentY = dy / length;
+      drawArmFireSheath(
+        ctx,
+        { x: centerX - tangentX * halfSpan, y: centerY - tangentY * halfSpan },
+        { x: centerX + tangentX * halfSpan, y: centerY + tangentY * halfSpan },
+        r * 0.48,
+        coreRgb,
+        midRgb,
+        outerRgb,
+        0.78 * settings.intensity,
+        time + pin.id * 0.013,
+      );
+    }
     for (let f = 0; f < 3; f += 1) {
       const ph = time * 18 + f * 2.2 + pin.id * 0.13;
       const ox = (f - 1) * r * 0.34;

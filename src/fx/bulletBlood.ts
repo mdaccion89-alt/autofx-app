@@ -11,6 +11,12 @@ export interface BulletBloodWound {
   landmarkIndex: number;
   /** Secondary landmark index used when anchorType is midpoint (e.g. chest = 11+12) */
   secondaryIndex?: number;
+  /** Fractional position and normal distance on an arm bone for a rigid local anchor. */
+  segmentT?: number;
+  segmentNormalOffset?: number;
+  baseBoneLength?: number;
+  /** Bind to body/face tracking when the first click happened before inference initialized. */
+  pendingBodyAnchor?: boolean;
   /** Normalized offset relative to face/shoulder width so wound scales with camera distance */
   offsetX: number;
   offsetY: number;
@@ -35,6 +41,14 @@ export interface BulletBloodSettings {
   dripLength: number;
   loopSpray: boolean;
   wounds: BulletBloodWound[];
+}
+
+export interface BulletBloodState {
+  positions: Map<number, { x: number; y: number; radius: number; rotation: number; time: number }>;
+}
+
+export function createBulletBloodState(): BulletBloodState {
+  return { positions: new Map() };
 }
 
 export const DEFAULT_BULLET_BLOOD: BulletBloodSettings = {
@@ -68,6 +82,9 @@ export function normalizeBulletBlood(input?: Partial<BulletBloodSettings> | null
         ...wound,
         triggerTime: clamp(wound.triggerTime, 0, 36000, 0),
         duration: clamp(wound.duration, 0.2, 36000, duration),
+        ...(typeof wound.segmentT === 'number' ? { segmentT: clamp(wound.segmentT, 0, 1, 0.5) } : {}),
+        ...(typeof wound.segmentNormalOffset === 'number' ? { segmentNormalOffset: clamp(wound.segmentNormalOffset, -0.45, 0.45, 0) } : {}),
+        ...(typeof wound.baseBoneLength === 'number' ? { baseBoneLength: clamp(wound.baseBoneLength, 0.001, 3, 0.1) } : {}),
       }))
     : [];
   return {
@@ -122,6 +139,8 @@ export function createBulletWoundAtPoint(
   scale: number,
   faceLandmarks: FaceLandmarkPoint[][],
   poseLandmarks: ArmPosePoint[][],
+  canvasWidth = 16,
+  canvasHeight = 9,
 ): BulletBloodWound {
   const id = Date.now() + Math.floor(Math.random() * 10000);
 
@@ -175,9 +194,60 @@ export function createBulletWoundAtPoint(
   // 2) Try snapping to nearest pose body joint (shoulders, chest midpoint, elbows, wrists, hips)
   const pose = poseLandmarks[0];
   if (pose && pose.length >= 25) {
+    const width = Math.max(1, canvasWidth);
+    const height = Math.max(1, canvasHeight);
+    const clickX = normX * width;
+    const clickY = normY * height;
+    let nearestBone: { start: number; end: number; t: number; normalOffset: number; length: number; distance: number } | null = null;
+    for (const [start, end] of [[11, 13], [13, 15], [12, 14], [14, 16]] as Array<[number, number]>) {
+      const a = pose[start];
+      const b = pose[end];
+      if (!a || !b || (typeof a.visibility === 'number' && a.visibility < 0.2) || (typeof b.visibility === 'number' && b.visibility < 0.2)) continue;
+      const dx = (b.x - a.x) * width;
+      const dy = (b.y - a.y) * height;
+      const lengthSquared = dx * dx + dy * dy;
+      const length = Math.sqrt(lengthSquared);
+      if (length < 6) continue;
+      const t = Math.max(0, Math.min(1, ((clickX - a.x * width) * dx + (clickY - a.y * height) * dy) / lengthSquared));
+      const offsetX = clickX - (a.x * width + dx * t);
+      const offsetY = clickY - (a.y * height + dy * t);
+      const distance = Math.hypot(offsetX, offsetY);
+      if (!nearestBone || distance < nearestBone.distance) {
+        nearestBone = {
+          start,
+          end,
+          t,
+          normalOffset: (offsetX * -dy + offsetY * dx) / lengthSquared,
+          length,
+          distance,
+        };
+      }
+    }
+    if (nearestBone && nearestBone.distance <= Math.max(height * 0.035, nearestBone.length * 0.18)) {
+      return {
+        id,
+        anchorType: 'pose',
+        landmarkIndex: nearestBone.start,
+        secondaryIndex: nearestBone.end,
+        segmentT: nearestBone.t,
+        segmentNormalOffset: nearestBone.normalOffset,
+        baseBoneLength: nearestBone.length / height,
+        offsetX: 0,
+        offsetY: 0,
+        fallbackX: normX,
+        fallbackY: normY,
+        triggerTime: time,
+        style,
+        scale,
+      };
+    }
+
     const lSh = pose[11];
     const rSh = pose[12];
     const refScale = lSh && rSh ? Math.max(0.06, Math.hypot(rSh.x - lSh.x, rSh.y - lSh.y)) : 0.22;
+    const refScalePx = lSh && rSh
+      ? Math.hypot((rSh.x - lSh.x) * width, (rSh.y - lSh.y) * height)
+      : Math.min(width, height) * 0.22;
 
     const options: Array<{ idx: number; sec?: number; x: number; y: number }> = [];
     for (const idx of [0, 11, 12, 13, 14, 15, 16, 23, 24]) {
@@ -202,13 +272,13 @@ export function createBulletWoundAtPoint(
     let bestOpt: { idx: number; sec?: number; x: number; y: number } | null = null;
     let bestDist = Number.POSITIVE_INFINITY;
     for (const opt of options) {
-      const d = Math.hypot(opt.x - normX, opt.y - normY);
+      const d = Math.hypot((opt.x - normX) * width, (opt.y - normY) * height);
       if (d < bestDist) {
         bestDist = d;
         bestOpt = opt;
       }
     }
-    if (bestOpt) {
+    if (bestOpt && bestDist <= Math.max(height * 0.035, refScalePx * 0.22)) {
       return {
         id,
         anchorType: 'pose',
@@ -236,7 +306,34 @@ export function createBulletWoundAtPoint(
     triggerTime: time,
     style,
     scale,
+    pendingBodyAnchor: poseLandmarks.length === 0,
   };
+}
+
+export function bindPendingBulletWound(
+  wound: BulletBloodWound,
+  faceLandmarks: FaceLandmarkPoint[][],
+  poseLandmarks: ArmPosePoint[][],
+  canvasWidth: number,
+  canvasHeight: number,
+  time: number,
+): BulletBloodWound {
+  if (!wound.pendingBodyAnchor || (faceLandmarks.length === 0 && poseLandmarks.length === 0)) return wound;
+  const bound = createBulletWoundAtPoint(
+    wound.fallbackX,
+    wound.fallbackY,
+    wound.triggerTime,
+    wound.style,
+    wound.scale,
+    faceLandmarks,
+    poseLandmarks,
+    canvasWidth,
+    canvasHeight,
+  );
+  if (bound.anchorType !== 'screen') {
+    return { ...wound, ...bound, id: wound.id, duration: wound.duration, pendingBodyAnchor: false };
+  }
+  return time <= wound.triggerTime + 0.45 ? wound : { ...wound, pendingBodyAnchor: false };
 }
 
 export function createPresetBulletWound(
@@ -268,10 +365,11 @@ function resolveWoundPosition(
   w: number,
   h: number,
   lift: LiftTransformOverride | null | undefined,
-): { x: number; y: number; radius: number } {
+): { x: number; y: number; radius: number; rotation: number } {
   let x = wound.fallbackX * w;
   let y = wound.fallbackY * h;
   let baseR = Math.max(8, Math.min(w, h) * 0.022);
+  let rotation = 0;
 
   if (wound.anchorType === 'face' && faceLandmarks.length > 0) {
     const face = faceLandmarks[0]!;
@@ -291,7 +389,20 @@ function resolveWoundPosition(
     const lSh = pose[11];
     const rSh = pose[12];
     const shW = lSh && rSh ? Math.max(40, Math.hypot((rSh.x - lSh.x) * w, (rSh.y - lSh.y) * h)) : w * 0.22;
-    if (p1 && p2) {
+    if (p1 && p2 && typeof wound.segmentT === 'number') {
+      const ax = p1.x * w;
+      const ay = p1.y * h;
+      const bx = p2.x * w;
+      const by = p2.y * h;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const length = Math.max(1, Math.hypot(dx, dy));
+      const t = Math.max(0, Math.min(1, wound.segmentT));
+      x = ax + dx * t - (dy / length) * (wound.segmentNormalOffset ?? 0) * length;
+      y = ay + dy * t + (dx / length) * (wound.segmentNormalOffset ?? 0) * length;
+      rotation = Math.atan2(dy, dx);
+      baseR = Math.max(7, length * 0.09);
+    } else if (p1 && p2) {
       const mx = (p1.x + p2.x) * 0.5 * w;
       const my = (p1.y + p2.y) * 0.5 * h;
       x = mx + wound.offsetX * shW;
@@ -305,7 +416,41 @@ function resolveWoundPosition(
   }
 
   const lifted = applyLift({ x, y }, lift);
-  return { x: lifted.x, y: lifted.y, radius: baseR * wound.scale };
+  return { x: lifted.x, y: lifted.y, radius: baseR * wound.scale, rotation };
+}
+
+export function getBulletWoundPosition(
+  wound: BulletBloodWound,
+  faceLandmarks: FaceLandmarkPoint[][],
+  poseLandmarks: ArmPosePoint[][],
+  w: number,
+  h: number,
+  lift?: LiftTransformOverride | null,
+) {
+  return resolveWoundPosition(wound, faceLandmarks, poseLandmarks, w, h, lift);
+}
+
+export function reanchorBulletWoundAtPoint(
+  wound: BulletBloodWound,
+  normX: number,
+  normY: number,
+  faceLandmarks: FaceLandmarkPoint[][],
+  poseLandmarks: ArmPosePoint[][],
+  canvasWidth: number,
+  canvasHeight: number,
+): BulletBloodWound {
+  const updated = createBulletWoundAtPoint(
+    normX,
+    normY,
+    wound.triggerTime,
+    wound.style,
+    wound.scale,
+    faceLandmarks,
+    poseLandmarks,
+    canvasWidth,
+    canvasHeight,
+  );
+  return { ...wound, ...updated, id: wound.id, duration: wound.duration };
 }
 
 /**
@@ -321,13 +466,55 @@ export function drawBulletBloodOverlay(
   h: number,
   time: number,
   liftTransform?: LiftTransformOverride | null,
+  state?: BulletBloodState,
 ): void {
-  if (!settings.enabled || settings.wounds.length === 0) return;
+  if (!settings.enabled || settings.wounds.length === 0) {
+    state?.positions.clear();
+    return;
+  }
+
+  if (state) {
+    const liveIds = new Set(settings.wounds.map((wound) => wound.id));
+    for (const id of state.positions.keys()) {
+      if (!liveIds.has(id)) state.positions.delete(id);
+    }
+  }
 
   for (const wound of settings.wounds) {
     const elapsed = time - wound.triggerTime;
     if (elapsed < 0 || !isBulletBloodWoundActiveAtTime(wound, time)) continue;
-    const { x, y, radius } = resolveWoundPosition(wound, faceLandmarks, poseLandmarks, w, h, liftTransform);
+    const rawPosition = resolveWoundPosition(wound, faceLandmarks, poseLandmarks, w, h, liftTransform);
+    const previous = state?.positions.get(wound.id);
+    const face = faceLandmarks[0];
+    const pose = poseLandmarks[0];
+    const primaryPose = wound.anchorType === 'pose' ? pose?.[wound.landmarkIndex] : undefined;
+    const secondaryPose = wound.anchorType === 'pose' && wound.secondaryIndex !== undefined ? pose?.[wound.secondaryIndex] : undefined;
+    const primaryFace = wound.anchorType === 'face' ? face?.[wound.landmarkIndex] : undefined;
+    const liveAnchor = wound.anchorType === 'screen'
+      || (wound.anchorType === 'pose'
+        && !!primaryPose
+        && (typeof primaryPose.visibility !== 'number' || primaryPose.visibility >= 0.2)
+        && (wound.secondaryIndex === undefined || (!!secondaryPose && (typeof secondaryPose.visibility !== 'number' || secondaryPose.visibility >= 0.2))))
+      || (wound.anchorType === 'face' && !!primaryFace);
+    const recentPrevious = previous && time >= previous.time && time - previous.time <= 0.75 ? previous : undefined;
+    const position = recentPrevious && !liveAnchor
+      ? { x: recentPrevious.x, y: recentPrevious.y, radius: recentPrevious.radius, rotation: recentPrevious.rotation }
+      : recentPrevious
+        ? (() => {
+            const dx = rawPosition.x - recentPrevious.x;
+            const dy = rawPosition.y - recentPrevious.y;
+            const alpha = 0.9;
+            const angleDelta = Math.atan2(Math.sin(rawPosition.rotation - recentPrevious.rotation), Math.cos(rawPosition.rotation - recentPrevious.rotation));
+            return {
+              x: Math.hypot(dx, dy) <= 1.2 ? recentPrevious.x : recentPrevious.x + dx * alpha,
+              y: Math.hypot(dx, dy) <= 1.2 ? recentPrevious.y : recentPrevious.y + dy * alpha,
+              radius: recentPrevious.radius + (rawPosition.radius - recentPrevious.radius) * alpha,
+              rotation: recentPrevious.rotation + angleDelta * alpha,
+            };
+          })()
+        : rawPosition;
+    const { x, y, radius, rotation } = position;
+    state?.positions.set(wound.id, { x, y, radius, rotation, time });
     const r = radius * settings.scale;
     const seed = wound.id % 997;
 
@@ -380,7 +567,11 @@ export function drawBulletBloodOverlay(
       ctx.fill();
     }
 
-    // 2) Bruised crimson halo + bullet entry crater
+    // 2) Bruised crimson halo + bullet entry crater remain oriented with the tracked surface.
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rotation);
+    ctx.translate(-x, -y);
     const haloGrad = ctx.createRadialGradient(x, y, r * 0.15, x, y, r * 1.9);
     haloGrad.addColorStop(0, `rgba(48, 4, 8, ${(0.92 * alpha).toFixed(3)})`);
     haloGrad.addColorStop(0.45, `rgba(128, 10, 18, ${(0.68 * alpha).toFixed(3)})`);
@@ -422,6 +613,7 @@ export function drawBulletBloodOverlay(
       ctx.arc(x + Math.cos(a) * dist, y + Math.sin(a) * dist, dr, 0, Math.PI * 2);
       ctx.fill();
     }
+    ctx.restore();
 
     // 3) Dynamic bullet impact blood spray burst & arterial mist
     const sprayLife = wound.style === 'arterial' ? 0.85 : 0.72;
