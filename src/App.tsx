@@ -38,6 +38,22 @@ import {
   normalizeBulletBlood,
   type BulletBloodSettings,
 } from './fx/bulletBlood';
+import {
+  createTeleportBuffers,
+  DEFAULT_TELEPORT,
+  drawTeleportOverlay,
+  normalizeTeleport,
+  type TeleportBuffers,
+  type TeleportSettings,
+} from './fx/teleport';
+import {
+  createHorrorFxBuffers,
+  DEFAULT_HORROR_FX,
+  drawHorrorFxOverlay,
+  normalizeHorrorFx,
+  type HorrorFxBuffers,
+  type HorrorFxSettings,
+} from './fx/horrorFx';
 import { createFxLayers, resizeFxLayers, applyFilter, drawOverlay, computeCameraTransform } from './fx/engine';
 import type { FilterId, OverlayId } from './fx/definitions';
 import {
@@ -552,6 +568,8 @@ interface AutoFxProject {
     levitation?: LevitationSettings;
     fireHands?: FireHandsSettings;
     bulletBlood?: BulletBloodSettings;
+    teleport?: TeleportSettings;
+    horrorFx?: HorrorFxSettings;
     backgroundChanger?: BackgroundChangerSettings;
     qualityEnhancer?: QualityEnhancerSettings;
     cinemaPacks?: CinemaPacksState;
@@ -1333,6 +1351,44 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [bulletBlood]);
+
+  const [teleport, setTeleport] = useState<TeleportSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem('autofx-teleport');
+      return raw ? normalizeTeleport(JSON.parse(raw) as Partial<TeleportSettings>) : DEFAULT_TELEPORT;
+    } catch {
+      return DEFAULT_TELEPORT;
+    }
+  });
+  const teleportRef = useRef<TeleportSettings>(teleport);
+  teleportRef.current = teleport;
+  const teleportBuffersRef = useRef<TeleportBuffers | null>(null);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('autofx-teleport', JSON.stringify(teleport));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [teleport]);
+
+  const [horrorFx, setHorrorFx] = useState<HorrorFxSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem('autofx-horror-fx');
+      return raw ? normalizeHorrorFx(JSON.parse(raw) as Partial<HorrorFxSettings>) : DEFAULT_HORROR_FX;
+    } catch {
+      return DEFAULT_HORROR_FX;
+    }
+  });
+  const horrorFxRef = useRef<HorrorFxSettings>(horrorFx);
+  horrorFxRef.current = horrorFx;
+  const horrorFxBuffersRef = useRef<HorrorFxBuffers | null>(null);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('autofx-horror-fx', JSON.stringify(horrorFx));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [horrorFx]);
   const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
   const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
   const [cinemaPacks, setCinemaPacks] = useState<CinemaPacksState>(() => normalizeCinemaPacks(DEFAULT_CINEMA_PACKS));
@@ -1798,6 +1854,7 @@ export default function App() {
     const hasFaceEffects = activeVfx === 'zombieEyes' || activeVfx === 'eyeVfx'
       || horrorEyeColor.enabled
       || bulletBlood.enabled
+      || horrorFx.enabled
       || (fireHands.enabled && (fireHands.faceLight || fireHands.coverage === 'head' || fireHands.pins.length > 0))
       || (muzzleRelightingEnabled && (activeVfx === 'muzzle' || vfxMarks.some((mark) => mark.vfx === 'muzzle')))
       || vfxMarks.some((mark) => mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx');
@@ -1809,7 +1866,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, bulletBlood.enabled, ensureFaceLandmarker, fireHands.coverage, fireHands.enabled, fireHands.faceLight, fireHands.pins.length, horrorEyeColor.enabled, muzzleRelightingEnabled, vfxMarks]);
+  }, [activeVfx, bulletBlood.enabled, ensureFaceLandmarker, fireHands.coverage, fireHands.enabled, fireHands.faceLight, fireHands.pins.length, horrorEyeColor.enabled, horrorFx.enabled, muzzleRelightingEnabled, vfxMarks]);
 
   const handleFocusEyes = useCallback(() => {
     const applyFocus = (faces: FaceLandmarkPoint[][]) => {
@@ -1866,6 +1923,8 @@ export default function App() {
     const needsPose = hasVideo
       || fireHands.enabled
       || bulletBlood.enabled
+      || teleport.enabled
+      || horrorFx.enabled
       || showBodySkeletonOverlay
       || isBodyTrackableVfx(activeVfx)
       || vfxMarks.some((mark) => !!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx));
@@ -1877,7 +1936,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, bulletBlood.enabled, ensurePoseLandmarker, fireHands.enabled, hasVideo, showBodySkeletonOverlay, vfxMarks]);
+  }, [activeVfx, bulletBlood.enabled, ensurePoseLandmarker, fireHands.enabled, hasVideo, horrorFx.enabled, showBodySkeletonOverlay, teleport.enabled, vfxMarks]);
 
   useEffect(() => {
     ensureRealVfxAssetsLoaded();
@@ -1903,6 +1962,8 @@ export default function App() {
     const hasSubjectEffects = backgroundChanger.enabled
       || levitation.enabled
       || fireHands.enabled
+      || teleport.enabled
+      || horrorFx.enabled
       || (activeVfx !== null && cinemaSubjectEffects.has(activeVfx))
       || vfxMarks.some((mark) => cinemaSubjectEffects.has(mark.vfx));
     if (hasSubjectEffects) {
@@ -1913,7 +1974,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, backgroundChanger.enabled, ensureImageSegmenter, fireHands.enabled, levitation.enabled, vfxMarks]);
+  }, [activeVfx, backgroundChanger.enabled, ensureImageSegmenter, fireHands.enabled, horrorFx.enabled, levitation.enabled, teleport.enabled, vfxMarks]);
 
   const stopTimelinePlayback = () => {
     playbackActiveRef.current = false;
@@ -1980,6 +2041,8 @@ export default function App() {
       const frameTime = video.currentTime;
       const livePreviewFx = levitationRef.current.enabled
         || fireHandsRef.current.enabled
+        || teleportRef.current.enabled
+        || horrorFxRef.current.enabled
         || (bulletBloodRef.current.enabled && bulletBloodRef.current.wounds.length > 0)
         || (horrorEyeColorRef.current.enabled && horrorEyeColorRef.current.lensPattern !== 'none' && Math.abs(horrorEyeColorRef.current.lensRotationSpeed) > 0.02);
       const renderContinuously = !video.paused || playbackActiveRef.current || isExportingRef.current || livePreviewFx;
@@ -2085,6 +2148,7 @@ export default function App() {
       const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes' || activeVfxRef.current === 'eyeVfx'
         || horrorEyeColorRef.current.enabled
         || bulletBloodRef.current.enabled
+        || horrorFxRef.current.enabled
         || (fireHandsRef.current.enabled && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0))
         || (muzzleRelightingEnabledRef.current && activeVfxRef.current === 'muzzle')
         || marksRef.current.some((mark) => (mark.vfx === 'zombieEyes' || mark.vfx === 'eyeVfx' || (muzzleRelightingEnabledRef.current && mark.vfx === 'muzzle')) && time >= mark.time);
@@ -2093,6 +2157,7 @@ export default function App() {
         faceVideoFrameCountRef.current += 1;
         const everyFrameForEyes = horrorEyeColorRef.current.enabled
           || bulletBloodRef.current.enabled
+          || horrorFxRef.current.enabled
           || (fireHandsRef.current.enabled && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0));
         const shouldInferFace = everyFrameForEyes || (faceVideoFrameCountRef.current - 1) % 3 === 0;
         if (shouldInferFace) {
@@ -2133,7 +2198,7 @@ export default function App() {
           lastValidFaceRef.current = { landmarks: copyFaceLandmarks(faceLandmarksRef.current), time };
         } else if (shouldInferFace) {
           const lastValid = lastValidFaceRef.current;
-          if (everyFrameForEyes && lastValid && Math.abs(time - lastValid.time) <= 0.35) {
+          if (everyFrameForEyes && lastValid && Math.abs(time - lastValid.time) <= 0.55) {
             faceLandmarksRef.current = lastValid.landmarks;
           } else {
             faceLandmarksRef.current = [];
@@ -2147,6 +2212,8 @@ export default function App() {
       }
       const poseDetectionNeeded = fireHandsRef.current.enabled
         || bulletBloodRef.current.enabled
+        || teleportRef.current.enabled
+        || horrorFxRef.current.enabled
         || isBodyTrackableVfx(activeVfxRef.current)
         || showBodySkeletonOverlayRef.current
         || marksRef.current.some((mark) => (!!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx)) && time >= mark.time);
@@ -2185,12 +2252,14 @@ export default function App() {
       const subjectEffectNeeded = backgroundChangerRef.current.enabled
         || levitationRef.current.enabled
         || fireHandsRef.current.enabled
+        || teleportRef.current.enabled
+        || horrorFxRef.current.enabled
         || isSubjectPipelineEffect(activeVfxRef.current)
         || marksRef.current.some((mark) => isSubjectPipelineEffect(mark.vfx) && time >= mark.time);
       if (!mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
         lastSubjectInferenceTimeRef.current = time;
         subjectInferenceFrameRef.current += 1;
-        const shouldInferSubject = (levitationRef.current.enabled || fireHandsRef.current.enabled)
+        const shouldInferSubject = (levitationRef.current.enabled || fireHandsRef.current.enabled || teleportRef.current.enabled || horrorFxRef.current.enabled)
           ? true
           : (subjectInferenceFrameRef.current - 1) % 3 === 0;
         if (shouldInferSubject) {
@@ -3008,6 +3077,23 @@ export default function App() {
         liftTransform = drawSuperpowerLevitation(ctx, w, h, subjectMaskCanvasRef.current, levitationRef.current, liveFxTime, levitationBuffersRef.current);
       }
 
+      // Draw multi-layer real horror effects (face veins clipped strictly inside oval, blood tears, tendrils, ghost double, aura, flicker)
+      if (horrorFxRef.current.enabled) {
+        horrorFxBuffersRef.current ??= createHorrorFxBuffers();
+        drawHorrorFxOverlay(
+          ctx,
+          w,
+          h,
+          horrorFxRef.current,
+          liveFxTime,
+          horrorFxBuffersRef.current,
+          faceLandmarksRef.current,
+          poseLandmarksRef.current,
+          subjectMaskCanvasRef.current,
+          liftTransform,
+        );
+      }
+
       // Draw blazing fire hands, arms, head crown & pinned face/body fire AFTER levitation using exact lift transform
       if (fireHandsRef.current.enabled) {
         fireHandsStateRef.current ??= createFireHandsState();
@@ -3035,6 +3121,22 @@ export default function App() {
           w,
           h,
           liveFxTime,
+          liftTransform,
+        );
+      }
+
+      // Apply real silhouette-tracked teleportation LAST so the person vanishes/portals/glitches out with all active effects!
+      if (teleportRef.current.enabled) {
+        teleportBuffersRef.current ??= createTeleportBuffers();
+        drawTeleportOverlay(
+          ctx,
+          w,
+          h,
+          subjectMaskCanvasRef.current,
+          poseLandmarksRef.current,
+          teleportRef.current,
+          liveFxTime,
+          teleportBuffersRef.current,
           liftTransform,
         );
       }
@@ -6858,6 +6960,8 @@ export default function App() {
       setLevitation(normalizeLevitation(state.levitation));
       setFireHands(normalizeFireHands(state.fireHands));
       setBulletBlood(normalizeBulletBlood(state.bulletBlood));
+      setTeleport(normalizeTeleport(state.teleport));
+      setHorrorFx(normalizeHorrorFx(state.horrorFx));
       setBackgroundChanger(state.backgroundChanger ? { ...DEFAULT_BACKGROUND_CHANGER, ...state.backgroundChanger } : DEFAULT_BACKGROUND_CHANGER);
       setQualityEnhancer(state.qualityEnhancer ? { ...DEFAULT_QUALITY_ENHANCER, ...state.qualityEnhancer } : DEFAULT_QUALITY_ENHANCER);
       setCinemaPacks(normalizeCinemaPacks(state.cinemaPacks));
@@ -6976,6 +7080,8 @@ export default function App() {
         levitation,
         fireHands,
         bulletBlood,
+        teleport,
+        horrorFx,
         backgroundChanger,
         qualityEnhancer,
         cinemaPacks,
@@ -7018,7 +7124,7 @@ export default function App() {
     activeBurstMode, activeEyeVfxMode, activeFilter, activeFiringAngle, activeHollywoodPreset, activeOverlay,
     activeVfx, activeWeapon, audioTrack, backgroundChanger, chromaBackgroundName, chromaEdgeSmoothness,
     chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaPreset, chromaSimilarity, cinemaPacks, currentTime,
-    exportFileName, exportFrameRate, exportQuality, exportResolution, bulletBlood, fireHands, horrorEyeColor, levitation, motionTrackEnabled, muzzleRelightingEnabled,
+    exportFileName, exportFrameRate, exportQuality, exportResolution, bulletBlood, fireHands, horrorEyeColor, horrorFx, levitation, motionTrackEnabled, muzzleRelightingEnabled, teleport,
     pendingTelekinesis, projectAspectRatio, qualityEnhancer, segments, selectedAudioClipId,
     selectedMuzzlePresetId, selectedSegmentId, selectedVfxMarkId, shakeIntensity, studioAudioSettings, vfxMarks,
   ]);
@@ -7989,6 +8095,43 @@ export default function App() {
           onClearBulletBlood={() => {
             setBulletBlood((prev) => ({ ...prev, wounds: [] }));
             setBulletBloodArmed(false);
+            renderDirtyRef.current = true;
+          }}
+          teleport={teleport}
+          onTeleportChange={(patch) => {
+            setTeleport((prev) => {
+              const next = normalizeTeleport({ ...prev, ...patch });
+              if (!prev.enabled && next.enabled) {
+                lastSubjectInferenceTimeRef.current = Number.NaN;
+                lastPoseInferenceTimeRef.current = Number.NaN;
+              }
+              return next;
+            });
+            renderDirtyRef.current = true;
+          }}
+          onTeleportTriggerNow={() => {
+            const video = videoRef.current;
+            const liveFxTime = video && !video.paused ? video.currentTime : performance.now() / 1000;
+            setTeleport((prev) => normalizeTeleport({
+              ...prev,
+              enabled: true,
+              mode: prev.mode === 'manual' ? 'blink' : prev.mode,
+              triggerAt: liveFxTime,
+            }));
+            lastSubjectInferenceTimeRef.current = Number.NaN;
+            renderDirtyRef.current = true;
+          }}
+          horrorFx={horrorFx}
+          onHorrorFxChange={(patch) => {
+            setHorrorFx((prev) => {
+              const next = normalizeHorrorFx({ ...prev, ...patch });
+              if (!prev.enabled && next.enabled) {
+                lastFaceVideoFrameTimeRef.current = null;
+                lastPoseInferenceTimeRef.current = Number.NaN;
+                lastSubjectInferenceTimeRef.current = Number.NaN;
+              }
+              return next;
+            });
             renderDirtyRef.current = true;
           }}
           backgroundChanger={backgroundChanger}

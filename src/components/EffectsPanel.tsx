@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type, Volume2, Flame, Eye, Sparkle, Droplets } from 'lucide-react';
+import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type, Volume2, Flame, Eye, Sparkle, Droplets, Zap, Skull } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
 import { ARTERIAL_BLOOD_WOUND_PRESETS, BODY_ZONE_OPTIONS, EYE_VFX_MODES, FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type BodyZoneId, type EyeVfxMode, type FiringAngle, type HollywoodVfxPreset, type VfxBlendMode, type VfxId, type VfxLayerOrder, type VfxMark, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
 import { MUZZLE_CATEGORIES, filterMuzzlePresets, type MuzzleCategory, type MuzzlePreset500 } from '../fx/muzzlePresets';
@@ -15,6 +15,10 @@ import FireHandsPanel from './FireHandsPanel';
 import type { FireHandsSettings } from '../fx/fireHands';
 import BulletBloodPanel, { type BulletBloodZone } from './BulletBloodPanel';
 import type { BulletBloodSettings } from '../fx/bulletBlood';
+import TeleportPanel from './TeleportPanel';
+import type { TeleportSettings } from '../fx/teleport';
+import HorrorFxPanel from './HorrorFxPanel';
+import type { HorrorFxSettings } from '../fx/horrorFx';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
@@ -119,6 +123,11 @@ interface EffectsPanelProps {
   onToggleBulletBloodArmed: () => void;
   onAddBulletBloodZone: (zone: BulletBloodZone) => void;
   onClearBulletBlood: () => void;
+  teleport: TeleportSettings;
+  onTeleportChange: (patch: Partial<TeleportSettings>) => void;
+  onTeleportTriggerNow: () => void;
+  horrorFx: HorrorFxSettings;
+  onHorrorFxChange: (patch: Partial<HorrorFxSettings>) => void;
   backgroundChanger: BackgroundChangerSettings;
   onBackgroundChangerChange: (patch: Partial<BackgroundChangerSettings>) => void;
   qualityEnhancer: QualityEnhancerSettings;
@@ -297,6 +306,11 @@ export default function EffectsPanel({
   onToggleBulletBloodArmed,
   onAddBulletBloodZone,
   onClearBulletBlood,
+  teleport,
+  onTeleportChange,
+  onTeleportTriggerNow,
+  horrorFx,
+  onHorrorFxChange,
   backgroundChanger,
   onBackgroundChangerChange,
   qualityEnhancer,
@@ -347,7 +361,7 @@ export default function EffectsPanel({
   const mochaImportInputRef = useRef<HTMLInputElement | null>(null);
   const [mochaImportText, setMochaImportText] = useState('');
   const [mochaImportError, setMochaImportError] = useState<string | null>(null);
-  const [activeStudioTool, setActiveStudioTool] = useState<'fire' | 'blood' | 'eyes' | 'float' | null>('fire');
+  const [activeStudioTool, setActiveStudioTool] = useState<'fire' | 'blood' | 'eyes' | 'float' | 'teleport' | 'horror' | null>('fire');
   const [presetQuery, setPresetQuery] = useState('');
   const [presetCategory, setPresetCategory] = useState<'all' | VfxPresetCategory>('all');
   const [presetLimit, setPresetLimit] = useState(36);
@@ -1516,15 +1530,17 @@ export default function EffectsPanel({
                   Herramientas de Estudio
                 </span>
                 <span className="text-[9px] text-gray-500">
-                  {[fireHands.enabled, bulletBlood.enabled, horrorEyeColor.enabled, levitation.enabled].filter(Boolean).length} activos
+                  {[fireHands.enabled, bulletBlood.enabled, horrorEyeColor.enabled, levitation.enabled, teleport.enabled, horrorFx.enabled].filter(Boolean).length} activos
                 </span>
               </div>
-              <div className="grid grid-cols-4 gap-1">
+              <div className="grid grid-cols-3 gap-1">
                 {([
                   { id: 'fire' as const, label: 'Fuego', Icon: Flame, on: fireHands.enabled, dot: 'bg-orange-400', activeCls: 'border-orange-400/70 bg-orange-500/20 text-orange-100' },
                   { id: 'blood' as const, label: 'Sangre', Icon: Droplets, on: bulletBlood.enabled, dot: 'bg-rose-400', activeCls: 'border-rose-400/70 bg-rose-500/20 text-rose-100' },
                   { id: 'eyes' as const, label: 'Ojos', Icon: Eye, on: horrorEyeColor.enabled, dot: 'bg-cyan-400', activeCls: 'border-cyan-400/70 bg-cyan-500/20 text-cyan-100' },
                   { id: 'float' as const, label: 'Flotar', Icon: Sparkle, on: levitation.enabled, dot: 'bg-violet-400', activeCls: 'border-violet-400/70 bg-violet-500/20 text-violet-100' },
+                  { id: 'teleport' as const, label: 'Teletrans.', Icon: Zap, on: teleport.enabled, dot: 'bg-purple-400', activeCls: 'border-purple-400/70 bg-purple-500/25 text-purple-100' },
+                  { id: 'horror' as const, label: 'Terror', Icon: Skull, on: horrorFx.enabled, dot: 'bg-red-400', activeCls: 'border-red-400/70 bg-red-600/25 text-red-100' },
                 ]).map((tool) => {
                   const selected = activeStudioTool === tool.id;
                   const ToolIcon = tool.Icon;
@@ -1534,14 +1550,14 @@ export default function EffectsPanel({
                       type="button"
                       onClick={() => setActiveStudioTool((prev) => (prev === tool.id ? null : tool.id))}
                       aria-pressed={selected}
-                      className={`relative flex flex-col items-center gap-0.5 rounded-md border px-1 py-1.5 text-[10px] font-semibold transition ${
+                      className={`relative flex items-center justify-center gap-1 rounded-md border px-1.5 py-1.5 text-[10px] font-semibold transition ${
                         selected
                           ? tool.activeCls
                           : 'border-night-700 bg-night-900/75 text-gray-300 hover:border-night-500 hover:text-white'
                       }`}
                     >
                       <span className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${tool.on ? `${tool.dot} shadow-sm` : 'bg-night-700'}`} />
-                      <ToolIcon className="h-3.5 w-3.5" />
+                      <ToolIcon className="h-3.5 w-3.5 flex-shrink-0" />
                       <span className="truncate">{tool.label}</span>
                     </button>
                   );
@@ -1585,6 +1601,23 @@ export default function EffectsPanel({
                 hasVideo={hasVideo}
                 subjectAiStatus={subjectAiStatus}
                 onChange={onLevitationChange}
+              />
+            )}
+            {activeStudioTool === 'teleport' && (
+              <TeleportPanel
+                settings={teleport}
+                hasVideo={hasVideo}
+                subjectAiStatus={subjectAiStatus}
+                onChange={onTeleportChange}
+                onTriggerNow={onTeleportTriggerNow}
+              />
+            )}
+            {activeStudioTool === 'horror' && (
+              <HorrorFxPanel
+                settings={horrorFx}
+                hasVideo={hasVideo}
+                faceTrackingStatus={faceTrackingStatus}
+                onChange={onHorrorFxChange}
               />
             )}
             <div className="mb-4 rounded-lg border border-fuchsia-300/25 bg-fuchsia-950/20 p-3">
