@@ -678,7 +678,7 @@ export default function EffectsPanel({
                           ? 'bg-amber-500/20 text-amber-200'
                           : 'bg-emerald-500/15 text-emerald-200'
                   }`}>
-                    {mochaOpenCvStatus === 'ready' ? 'CV LISTO' : mochaOpenCvStatus === 'loading' ? 'CARGANDO CV…' : mochaOpenCvStatus === 'error' ? 'JS OFFLINE' : 'LISTO'}
+                    {mochaOpenCvStatus === 'ready' ? 'CV LISTO' : mochaOpenCvStatus === 'loading' ? 'CARGANDO CV…' : mochaOpenCvStatus === 'error' ? 'PLANAR JS' : 'PLANAR LISTO'}
                   </span>
                 </div>
                 <div className="grid grid-cols-1 gap-1.5">

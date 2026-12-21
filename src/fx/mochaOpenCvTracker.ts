@@ -1394,16 +1394,18 @@ export function warpEffectCanvasByQuad(
   }
 }
 
-/** Fast cropped 3×3 homography-projected triangle-mesh fallback when OpenCV.js is loading or offline. */
+/** Fast cropped 4×4 homography-projected triangle-mesh warp (bounded resolution & guarded against degenerate matrices). */
 export function warpEffectFallbackQuad(
   dstCtx: CanvasRenderingContext2D,
   srcEffectCanvas: HTMLCanvasElement,
   srcQuad: MochaQuad,
   dstQuad: MochaQuad,
+  maxCropDim = 512,
 ): void {
   const bSrc = quadBounds(srcQuad);
   const bDst = quadBounds(dstQuad);
   if (bSrc.width < 2 || bSrc.height < 2 || bDst.width < 2 || bDst.height < 2) return;
+  if (!isQuadConvex(srcQuad) || !isQuadConvex(dstQuad)) return;
 
   // Instant fast-path when unwarped
   if (isQuadIdentity(srcQuad, dstQuad, 0.75)) {
@@ -1432,21 +1434,27 @@ export function warpEffectFallbackQuad(
   };
   const sExp = expandQuad(srcQuad);
   const sb = quadBounds(sExp);
-  const cropX = Math.max(0, Math.floor(sb.minX));
-  const cropY = Math.max(0, Math.floor(sb.minY));
+  const cropX = Math.max(0, Math.min(srcEffectCanvas.width - 2, Math.floor(sb.minX)));
+  const cropY = Math.max(0, Math.min(srcEffectCanvas.height - 2, Math.floor(sb.minY)));
   const cropW = Math.max(2, Math.min(srcEffectCanvas.width - cropX, Math.ceil(sb.maxX - cropX)));
   const cropH = Math.max(2, Math.min(srcEffectCanvas.height - cropY, Math.ceil(sb.maxY - cropY)));
 
-  // Blit from a tight cropped offscreen canvas instead of repeatedly sampling full HD canvas
+  // Cap offscreen crop dimensions so 32 triangle draws never stall the GPU/CPU on large 1080p quads
+  const largest = Math.max(cropW, cropH);
+  const cropScale = maxCropDim > 0 && largest > maxCropDim ? maxCropDim / largest : 1;
+  const bufW = Math.max(2, Math.round(cropW * cropScale));
+  const bufH = Math.max(2, Math.round(cropH * cropScale));
+
   if (!fallbackCropCanvas) fallbackCropCanvas = document.createElement('canvas');
-  if (fallbackCropCanvas.width !== cropW || fallbackCropCanvas.height !== cropH) {
-    fallbackCropCanvas.width = cropW;
-    fallbackCropCanvas.height = cropH;
+  if (fallbackCropCanvas.width !== bufW || fallbackCropCanvas.height !== bufH) {
+    fallbackCropCanvas.width = bufW;
+    fallbackCropCanvas.height = bufH;
   }
   const cctx = fallbackCropCanvas.getContext('2d');
   if (!cctx) return;
-  cctx.clearRect(0, 0, cropW, cropH);
-  cctx.drawImage(srcEffectCanvas, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+  cctx.setTransform(1, 0, 0, 1, 0, 0);
+  cctx.clearRect(0, 0, bufW, bufH);
+  cctx.drawImage(srcEffectCanvas, cropX, cropY, cropW, cropH, 0, 0, bufW, bufH);
 
   const subdivisions = 4;
   const bilinear = (q: MochaQuad, u: number, v: number): MochaPoint => ({
@@ -1458,11 +1466,24 @@ export function warpEffectFallbackQuad(
     sx0: number, sy0: number, sx1: number, sy1: number, sx2: number, sy2: number,
     dx0: number, dy0: number, dx1: number, dy1: number, dx2: number, dy2: number,
   ) => {
-    const lsx0 = sx0 - cropX; const lsy0 = sy0 - cropY;
-    const lsx1 = sx1 - cropX; const lsy1 = sy1 - cropY;
-    const lsx2 = sx2 - cropX; const lsy2 = sy2 - cropY;
+    const lsx0 = (sx0 - cropX) * cropScale; const lsy0 = (sy0 - cropY) * cropScale;
+    const lsx1 = (sx1 - cropX) * cropScale; const lsy1 = (sy1 - cropY) * cropScale;
+    const lsx2 = (sx2 - cropX) * cropScale; const lsy2 = (sy2 - cropY) * cropScale;
     const denom = (lsx1 - lsx0) * (lsy2 - lsy0) - (lsx2 - lsx0) * (lsy1 - lsy0);
-    if (Math.abs(denom) < 1e-4) return;
+    if (!Number.isFinite(denom) || Math.abs(denom) < 1e-3) return;
+    const a = ((dx1 - dx0) * (lsy2 - lsy0) - (dx2 - dx0) * (lsy1 - lsy0)) / denom;
+    const b = ((dy1 - dy0) * (lsy2 - lsy0) - (dy2 - dy0) * (lsy1 - lsy0)) / denom;
+    const c = ((dx2 - dx0) * (lsx1 - lsx0) - (dx1 - dx0) * (lsx2 - lsx0)) / denom;
+    const d = ((dy2 - dy0) * (lsx1 - lsx0) - (dy1 - dy0) * (lsx2 - lsx0)) / denom;
+    const e = dx0 - a * lsx0 - c * lsy0;
+    const f = dy0 - b * lsx0 - d * lsy0;
+    if (
+      !Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)
+      || !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)
+      || Math.hypot(a, b) > 32 || Math.hypot(c, d) > 32
+    ) {
+      return;
+    }
     dstCtx.save();
     dstCtx.beginPath();
     dstCtx.moveTo(dx0, dy0);
@@ -1470,12 +1491,6 @@ export function warpEffectFallbackQuad(
     dstCtx.lineTo(dx2, dy2);
     dstCtx.closePath();
     dstCtx.clip();
-    const a = ((dx1 - dx0) * (lsy2 - lsy0) - (dx2 - dx0) * (lsy1 - lsy0)) / denom;
-    const b = ((dy1 - dy0) * (lsy2 - lsy0) - (dy2 - dy0) * (lsy1 - lsy0)) / denom;
-    const c = ((dx2 - dx0) * (lsx1 - lsx0) - (dx1 - dx0) * (lsx2 - lsx0)) / denom;
-    const d = ((dy2 - dy0) * (lsx1 - lsx0) - (dy1 - dy0) * (lsx2 - lsx0)) / denom;
-    const e = dx0 - a * lsx0 - c * lsy0;
-    const f = dy0 - b * lsx0 - d * lsy0;
     dstCtx.transform(a, b, c, d, e, f);
     dstCtx.drawImage(fallbackCropCanvas!, 0, 0);
     dstCtx.restore();
