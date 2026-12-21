@@ -11,6 +11,8 @@ import HorrorEyePanel from './HorrorEyePanel';
 import type { HorrorEyeColorSettings } from '../fx/horrorEyeColor';
 import LevitationPanel from './LevitationPanel';
 import type { LevitationSettings } from '../fx/levitation';
+import FireHandsPanel from './FireHandsPanel';
+import type { FireHandsSettings } from '../fx/fireHands';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
@@ -103,6 +105,9 @@ interface EffectsPanelProps {
   levitation: LevitationSettings;
   subjectAiStatus: 'idle' | 'loading' | 'ready' | 'error';
   onLevitationChange: (patch: Partial<LevitationSettings>) => void;
+  fireHands: FireHandsSettings;
+  poseAiStatus: 'idle' | 'loading' | 'ready' | 'error';
+  onFireHandsChange: (patch: Partial<FireHandsSettings>) => void;
   backgroundChanger: BackgroundChangerSettings;
   onBackgroundChangerChange: (patch: Partial<BackgroundChangerSettings>) => void;
   qualityEnhancer: QualityEnhancerSettings;
@@ -269,6 +274,9 @@ export default function EffectsPanel({
   levitation,
   subjectAiStatus,
   onLevitationChange,
+  fireHands,
+  poseAiStatus,
+  onFireHandsChange,
   backgroundChanger,
   onBackgroundChangerChange,
   qualityEnhancer,
@@ -1480,6 +1488,12 @@ export default function EffectsPanel({
                 if (file) onImportPngOverlay(file);
                 event.currentTarget.value = '';
               }}
+            />
+            <FireHandsPanel
+              settings={fireHands}
+              hasVideo={hasVideo}
+              poseAiStatus={poseAiStatus}
+              onChange={onFireHandsChange}
             />
             <HorrorEyePanel
               settings={horrorEyeColor}

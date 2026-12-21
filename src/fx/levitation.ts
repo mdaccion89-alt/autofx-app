@@ -95,6 +95,13 @@ export function normalizeLevitation(input?: Partial<LevitationSettings> | null):
   };
 }
 
+export interface LevitationTransform {
+  liftPx: number;
+  tiltRad: number;
+  pivotX: number;
+  pivotY: number;
+}
+
 export interface LevitationBuffers {
   sourceCanvas: HTMLCanvasElement;
   personCanvas: HTMLCanvasElement;
@@ -103,6 +110,16 @@ export interface LevitationBuffers {
   inpaintMaskCanvas: HTMLCanvasElement;
   bgCleanCanvas: HTMLCanvasElement;
   dilatedMaskCanvas: HTMLCanvasElement;
+  smoothBounds: {
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    centerX: number;
+    centerY: number;
+    bodyW: number;
+    bodyH: number;
+  } | null;
 }
 
 export function createLevitationBuffers(): LevitationBuffers {
@@ -114,6 +131,7 @@ export function createLevitationBuffers(): LevitationBuffers {
     inpaintMaskCanvas: document.createElement('canvas'),
     bgCleanCanvas: document.createElement('canvas'),
     dilatedMaskCanvas: document.createElement('canvas'),
+    smoothBounds: null,
   };
 }
 
@@ -268,18 +286,36 @@ export function drawSuperpowerLevitation(
   settings: LevitationSettings,
   time: number,
   buffers: LevitationBuffers,
-): boolean {
+): LevitationTransform | null {
   if (!settings.enabled || !subjectMaskCanvas || subjectMaskCanvas.width <= 0 || subjectMaskCanvas.height <= 0) {
-    return false;
+    buffers.smoothBounds = null;
+    return null;
   }
 
-  const bounds = measureMaskBounds(subjectMaskCanvas, w, h);
-  if (!bounds) return false;
+  const rawBounds = measureMaskBounds(subjectMaskCanvas, w, h);
+  if (!rawBounds) return null;
+
+  // Smooth bounding box across frames so rings/shadow/aura never jitter like a cut-and-paste sticker
+  if (!buffers.smoothBounds) {
+    buffers.smoothBounds = { ...rawBounds };
+  } else {
+    const k = 0.28;
+    const sb = buffers.smoothBounds;
+    sb.minX += (rawBounds.minX - sb.minX) * k;
+    sb.maxX += (rawBounds.maxX - sb.maxX) * k;
+    sb.minY += (rawBounds.minY - sb.minY) * k;
+    sb.maxY += (rawBounds.maxY - sb.maxY) * k;
+    sb.centerX = (sb.minX + sb.maxX) * 0.5;
+    sb.centerY = (sb.minY + sb.maxY) * 0.5;
+    sb.bodyW = Math.max(24, sb.maxX - sb.minX);
+    sb.bodyH = Math.max(36, sb.maxY - sb.minY);
+  }
+  const bounds = buffers.smoothBounds;
 
   // 1) Snapshot current composited frame (already includes horror contact lenses!)
   const sourceCtx = ensureCanvasSize(buffers.sourceCanvas, w, h);
   const personCtx = ensureCanvasSize(buffers.personCanvas, w, h);
-  if (!sourceCtx || !personCtx) return false;
+  if (!sourceCtx || !personCtx) return null;
 
   sourceCtx.clearRect(0, 0, w, h);
   sourceCtx.drawImage(ctx.canvas, 0, 0, w, h);
@@ -324,48 +360,72 @@ export function drawSuperpowerLevitation(
   ctx.drawImage(buffers.sourceCanvas, 0, 0, w, h);
 
   if (settings.fillStrength > 0.02 && liftPx > 2) {
-    // Low-res background-only inpaint (mask out person, heavily blur surrounding pixels to diffuse them inward)
-    const lw = Math.max(48, Math.round(w / 6));
-    const lh = Math.max(27, Math.round(h / 6));
+    // Row-by-row horizontal neighbor interpolation removes the person cleanly while keeping walls/floors straight!
+    const lw = Math.max(64, Math.round(w / 6));
+    const lh = Math.max(36, Math.round(h / 6));
     const lowCtx = ensureCanvasSize(buffers.inpaintLowCanvas, lw, lh);
     const lowMaskCtx = ensureCanvasSize(buffers.inpaintMaskCanvas, lw, lh);
     const bgCleanCtx = ensureCanvasSize(buffers.bgCleanCanvas, lw, lh);
     const dilateCtx = ensureCanvasSize(buffers.dilatedMaskCanvas, w, h);
     if (lowCtx && lowMaskCtx && bgCleanCtx && dilateCtx) {
-      // Build background-only image (alpha = 0 where person stands)
       lowMaskCtx.clearRect(0, 0, lw, lh);
       lowMaskCtx.filter = 'blur(2px)';
       lowMaskCtx.drawImage(subjectMaskCanvas, 0, 0, lw, lh);
       lowMaskCtx.filter = 'none';
 
-      lowCtx.save();
       lowCtx.clearRect(0, 0, lw, lh);
       lowCtx.drawImage(buffers.sourceCanvas, 0, 0, lw, lh);
-      lowCtx.globalCompositeOperation = 'destination-out';
-      lowCtx.drawImage(buffers.inpaintMaskCanvas, 0, 0, lw, lh);
-      lowCtx.restore();
 
-      // Multi-pass dilated blur fills the silhouette cavity smoothly from left/right/top/bottom background colors
+      const srcImg = lowCtx.getImageData(0, 0, lw, lh);
+      const maskImg = lowMaskCtx.getImageData(0, 0, lw, lh);
+      const sd = srcImg.data;
+      const md = maskImg.data;
+
+      // Scan each row: find clean background pixels outside the dilated silhouette and interpolate smoothly across the gap
+      for (let y = 0; y < lh; y += 1) {
+        let x = 0;
+        while (x < lw) {
+          const mAlpha = md[(y * lw + x) * 4 + 3] ?? 0;
+          if (mAlpha < 28) {
+            x += 1;
+            continue;
+          }
+          const gapStart = x;
+          while (x < lw && (md[(y * lw + x) * 4 + 3] ?? 0) >= 28) {
+            x += 1;
+          }
+          const gapEnd = x - 1;
+          const leftIdx = Math.max(0, gapStart - 2);
+          const rightIdx = Math.min(lw - 1, gapEnd + 2);
+          const hasLeft = gapStart >= 2;
+          const hasRight = gapEnd <= lw - 3;
+
+          const lOff = (y * lw + leftIdx) * 4;
+          const rOff = (y * lw + rightIdx) * 4;
+          const span = Math.max(1, gapEnd - gapStart + 1);
+          for (let gx = gapStart; gx <= gapEnd; gx += 1) {
+            const gOff = (y * lw + gx) * 4;
+            const t = hasLeft && hasRight ? (gx - gapStart) / span : hasLeft ? 0 : 1;
+            sd[gOff] = Math.round((sd[lOff] ?? 0) * (1 - t) + (sd[rOff] ?? 0) * t);
+            sd[gOff + 1] = Math.round((sd[lOff + 1] ?? 0) * (1 - t) + (sd[rOff + 1] ?? 0) * t);
+            sd[gOff + 2] = Math.round((sd[lOff + 2] ?? 0) * (1 - t) + (sd[rOff + 2] ?? 0) * t);
+            sd[gOff + 3] = 255;
+          }
+        }
+      }
+
+      lowCtx.putImageData(srcImg, 0, 0);
       bgCleanCtx.save();
       bgCleanCtx.clearRect(0, 0, lw, lh);
-      // Horizontal side-sample fill beneath blurred layer avoids pure black alpha inside wide bodies
-      bgCleanCtx.drawImage(buffers.sourceCanvas, 0, 0, lw, lh);
-      bgCleanCtx.filter = 'blur(22px)';
-      bgCleanCtx.drawImage(buffers.inpaintLowCanvas, 0, 0, lw, lh);
-      bgCleanCtx.filter = 'blur(10px)';
-      bgCleanCtx.drawImage(buffers.inpaintLowCanvas, 0, 0, lw, lh);
-      bgCleanCtx.filter = 'blur(4px)';
+      bgCleanCtx.filter = 'blur(2.5px)';
       bgCleanCtx.drawImage(buffers.inpaintLowCanvas, 0, 0, lw, lh);
       bgCleanCtx.filter = 'none';
-      // Stretch nearby clean horizontal strips inward for extra natural room/wall continuity
-      bgCleanCtx.globalAlpha = 0.55;
-      bgCleanCtx.drawImage(buffers.bgCleanCanvas, 0, 0, lw, lh);
       bgCleanCtx.restore();
 
-      // Clip the filled patch strictly to the softly dilated original person silhouette
+      // Composite filled patch cleanly over the vacated silhouette cavity
       dilateCtx.save();
       dilateCtx.clearRect(0, 0, w, h);
-      dilateCtx.filter = `blur(${Math.max(4, Math.round(w * 0.008))}px)`;
+      dilateCtx.filter = `blur(${Math.max(4, Math.round(w * 0.007))}px)`;
       dilateCtx.drawImage(subjectMaskCanvas, 0, 0, w, h);
       dilateCtx.filter = 'none';
       dilateCtx.globalCompositeOperation = 'source-in';
@@ -562,5 +622,5 @@ export function drawSuperpowerLevitation(
   if (settings.particles) drawParticleLayer(true);
 
   ctx.restore();
-  return true;
+  return { liftPx, tiltRad, pivotX, pivotY };
 }

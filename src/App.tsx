@@ -21,6 +21,14 @@ import {
   type LevitationBuffers,
   type LevitationSettings,
 } from './fx/levitation';
+import {
+  createFireHandsState,
+  DEFAULT_FIRE_HANDS,
+  drawFireHandsOverlay,
+  normalizeFireHands,
+  type FireHandsSettings,
+  type FireHandsState,
+} from './fx/fireHands';
 import { createFxLayers, resizeFxLayers, applyFilter, drawOverlay, computeCameraTransform } from './fx/engine';
 import type { FilterId, OverlayId } from './fx/definitions';
 import {
@@ -533,6 +541,7 @@ interface AutoFxProject {
     activeEyeVfxMode?: EyeVfxMode;
     horrorEyeColor?: HorrorEyeColorSettings;
     levitation?: LevitationSettings;
+    fireHands?: FireHandsSettings;
     backgroundChanger?: BackgroundChangerSettings;
     qualityEnhancer?: QualityEnhancerSettings;
     cinemaPacks?: CinemaPacksState;
@@ -1271,6 +1280,25 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [levitation]);
+  const [fireHands, setFireHands] = useState<FireHandsSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem('autofx-fire-hands');
+      return raw ? normalizeFireHands(JSON.parse(raw) as Partial<FireHandsSettings>) : DEFAULT_FIRE_HANDS;
+    } catch {
+      return DEFAULT_FIRE_HANDS;
+    }
+  });
+  const fireHandsRef = useRef<FireHandsSettings>(fireHands);
+  fireHandsRef.current = fireHands;
+  const fireHandsStateRef = useRef<FireHandsState | null>(null);
+  const [poseAiStatus, setPoseAiStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('autofx-fire-hands', JSON.stringify(fireHands));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [fireHands]);
   const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
   const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
   const [cinemaPacks, setCinemaPacks] = useState<CinemaPacksState>(() => normalizeCinemaPacks(DEFAULT_CINEMA_PACKS));
@@ -1646,8 +1674,12 @@ export default function App() {
   }, []);
 
   const ensurePoseLandmarker = useCallback(async (): Promise<PoseLandmarker> => {
-    if (poseLandmarkerRef.current) return poseLandmarkerRef.current;
+    if (poseLandmarkerRef.current) {
+      setPoseAiStatus('ready');
+      return poseLandmarkerRef.current;
+    }
     if (poseLandmarkerPromiseRef.current) return poseLandmarkerPromiseRef.current;
+    setPoseAiStatus('loading');
     const loading = (async () => {
       const appRoot = new URL(import.meta.env.BASE_URL, window.location.href);
       const wasmRoot = new URL('mediapipe/wasm/', appRoot).href;
@@ -1678,9 +1710,11 @@ export default function App() {
     try {
       const landmarker = await loading;
       poseLandmarkerRef.current = landmarker;
+      setPoseAiStatus('ready');
       return landmarker;
     } catch (error) {
       poseLandmarkerPromiseRef.current = null;
+      setPoseAiStatus('error');
       throw error;
     }
   }, []);
@@ -1794,6 +1828,7 @@ export default function App() {
 
   useEffect(() => {
     const needsPose = hasVideo
+      || fireHands.enabled
       || showBodySkeletonOverlay
       || isBodyTrackableVfx(activeVfx)
       || vfxMarks.some((mark) => !!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx));
@@ -1805,7 +1840,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, ensurePoseLandmarker, hasVideo, showBodySkeletonOverlay, vfxMarks]);
+  }, [activeVfx, ensurePoseLandmarker, fireHands.enabled, hasVideo, showBodySkeletonOverlay, vfxMarks]);
 
   useEffect(() => {
     ensureRealVfxAssetsLoaded();
@@ -1906,6 +1941,7 @@ export default function App() {
       if (video.readyState < 2) return;
       const frameTime = video.currentTime;
       const livePreviewFx = levitationRef.current.enabled
+        || fireHandsRef.current.enabled
         || (horrorEyeColorRef.current.enabled && horrorEyeColorRef.current.lensPattern !== 'none' && Math.abs(horrorEyeColorRef.current.lensRotationSpeed) > 0.02);
       const renderContinuously = !video.paused || playbackActiveRef.current || isExportingRef.current || livePreviewFx;
       if (!renderDirtyRef.current && !renderContinuously && Math.abs(frameTime - lastRenderedVideoTime) < 0.001) return;
@@ -2066,7 +2102,8 @@ export default function App() {
           setHasDetectedEyes(detected);
         }
       }
-      const poseDetectionNeeded = isBodyTrackableVfx(activeVfxRef.current)
+      const poseDetectionNeeded = fireHandsRef.current.enabled
+        || isBodyTrackableVfx(activeVfxRef.current)
         || showBodySkeletonOverlayRef.current
         || marksRef.current.some((mark) => (!!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx)) && time >= mark.time);
       if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && poseDetectionNeeded && poseLandmarkerRef.current && time !== lastPoseInferenceTimeRef.current) {
@@ -2109,7 +2146,7 @@ export default function App() {
         lastSubjectInferenceTimeRef.current = time;
         subjectInferenceFrameRef.current += 1;
         const shouldInferSubject = levitationRef.current.enabled
-          ? (subjectInferenceFrameRef.current - 1) % 2 === 0
+          ? true
           : (subjectInferenceFrameRef.current - 1) % 3 === 0;
         if (shouldInferSubject) {
           try {
@@ -2920,9 +2957,16 @@ export default function App() {
         drawHorrorEyeColorOverlay(ctx, faceLandmarksRef.current, w, h, horrorEyeColorRef.current, liveFxTime);
       }
 
+      let liftTransform = null;
       if (levitationRef.current.enabled && subjectMaskCanvasRef.current) {
         levitationBuffersRef.current ??= createLevitationBuffers();
-        drawSuperpowerLevitation(ctx, w, h, subjectMaskCanvasRef.current, levitationRef.current, liveFxTime, levitationBuffersRef.current);
+        liftTransform = drawSuperpowerLevitation(ctx, w, h, subjectMaskCanvasRef.current, levitationRef.current, liveFxTime, levitationBuffersRef.current);
+      }
+
+      // Draw blazing fire hands & arms AFTER levitation using the exact lift transform so flames follow floating arms too
+      if (fireHandsRef.current.enabled && poseLandmarksRef.current.length > 0) {
+        fireHandsStateRef.current ??= createFireHandsState();
+        drawFireHandsOverlay(ctx, poseLandmarksRef.current, w, h, fireHandsRef.current, liveFxTime, fireHandsStateRef.current, liftTransform);
       }
 
       const exportState = exportStateRef.current;
@@ -6742,6 +6786,7 @@ export default function App() {
       setActiveEyeVfxMode(state.activeEyeVfxMode ?? 'fire');
       setHorrorEyeColor(normalizeHorrorEyeColor(state.horrorEyeColor));
       setLevitation(normalizeLevitation(state.levitation));
+      setFireHands(normalizeFireHands(state.fireHands));
       setBackgroundChanger(state.backgroundChanger ? { ...DEFAULT_BACKGROUND_CHANGER, ...state.backgroundChanger } : DEFAULT_BACKGROUND_CHANGER);
       setQualityEnhancer(state.qualityEnhancer ? { ...DEFAULT_QUALITY_ENHANCER, ...state.qualityEnhancer } : DEFAULT_QUALITY_ENHANCER);
       setCinemaPacks(normalizeCinemaPacks(state.cinemaPacks));
@@ -6858,6 +6903,7 @@ export default function App() {
         activeEyeVfxMode,
         horrorEyeColor,
         levitation,
+        fireHands,
         backgroundChanger,
         qualityEnhancer,
         cinemaPacks,
@@ -6900,7 +6946,7 @@ export default function App() {
     activeBurstMode, activeEyeVfxMode, activeFilter, activeFiringAngle, activeHollywoodPreset, activeOverlay,
     activeVfx, activeWeapon, audioTrack, backgroundChanger, chromaBackgroundName, chromaEdgeSmoothness,
     chromaEnabled, chromaEyedropperActive, chromaKeyColor, chromaPreset, chromaSimilarity, cinemaPacks, currentTime,
-    exportFileName, exportFrameRate, exportQuality, exportResolution, horrorEyeColor, levitation, motionTrackEnabled, muzzleRelightingEnabled,
+    exportFileName, exportFrameRate, exportQuality, exportResolution, fireHands, horrorEyeColor, levitation, motionTrackEnabled, muzzleRelightingEnabled,
     pendingTelekinesis, projectAspectRatio, qualityEnhancer, segments, selectedAudioClipId,
     selectedMuzzlePresetId, selectedSegmentId, selectedVfxMarkId, shakeIntensity, studioAudioSettings, vfxMarks,
   ]);
@@ -7809,6 +7855,18 @@ export default function App() {
             setLevitation((prev) => {
               const next = normalizeLevitation({ ...prev, ...patch });
               if (!prev.enabled && next.enabled) lastSubjectInferenceTimeRef.current = Number.NaN;
+              return next;
+            });
+            renderDirtyRef.current = true;
+          }}
+          fireHands={fireHands}
+          poseAiStatus={poseAiStatus}
+          onFireHandsChange={(patch) => {
+            setFireHands((prev) => {
+              const next = normalizeFireHands({ ...prev, ...patch });
+              if (!prev.enabled && next.enabled) {
+                lastPoseInferenceTimeRef.current = Number.NaN;
+              }
               return next;
             });
             renderDirtyRef.current = true;
