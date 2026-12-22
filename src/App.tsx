@@ -9,6 +9,13 @@ import Timeline, { type TimelineAudioClip, type TimelineAudioTrack, type Timelin
 import UploadZone from './components/UploadZone';
 import ViewerToolsBar from './components/ViewerToolsBar';
 import {
+  loadSavedTurboMode,
+  saveTurboMode,
+  TurboEngine,
+  type TurboMode,
+  type TurboStats,
+} from './fx/turboEngine';
+import {
   DEFAULT_HORROR_EYE_COLOR,
   drawHorrorEyeColorOverlay,
   normalizeHorrorEyeColor,
@@ -1206,6 +1213,25 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [language, setLanguage] = useState<'es' | 'en'>(() => window.localStorage.getItem('autofx-language') === 'en' ? 'en' : 'es');
   const [previewPlaybackQuality, setPreviewPlaybackQuality] = useState<'full' | 'half'>(() => window.localStorage.getItem('autofx-preview-quality') === 'half' ? 'half' : 'full');
+  const turboEngineRef = useRef<TurboEngine | null>(null);
+  if (!turboEngineRef.current) {
+    turboEngineRef.current = new TurboEngine(loadSavedTurboMode());
+  }
+  const [turboStats, setTurboStats] = useState<TurboStats>(() => turboEngineRef.current!.getStats(0));
+  useEffect(() => {
+    const engine = turboEngineRef.current;
+    if (!engine) return undefined;
+    return engine.subscribe((stats) => setTurboStats(stats));
+  }, []);
+  const handleTurboModeChange = useCallback((mode: TurboMode) => {
+    saveTurboMode(mode);
+    turboEngineRef.current?.setMode(mode);
+    renderDirtyRef.current = true;
+  }, []);
+  const handleClearTurboCache = useCallback(() => {
+    turboEngineRef.current?.clearAll();
+    renderDirtyRef.current = true;
+  }, []);
   const [autoSaveEnabled, setAutoSaveEnabled] = useState(() => window.localStorage.getItem('autofx-auto-save') !== 'false');
   const [autoSaveAvailable, setAutoSaveAvailable] = useState(false);
   const [autoSaveTimestamp, setAutoSaveTimestamp] = useState<number | null>(null);
@@ -2183,6 +2209,8 @@ export default function App() {
       }
       const w = canvas.width;
       const h = canvas.height;
+      const frameRenderStartMs = performance.now();
+      const turbo = turboEngineRef.current!;
 
       let time = video.currentTime;
       const activeSegments = segmentsRef.current;
@@ -2276,6 +2304,82 @@ export default function App() {
       const levitationActiveAtTime = isTimedEffectActiveAtTime(levitationRef.current, time);
       const teleportActiveAtTime = isTimedEffectActiveAtTime(teleportRef.current, time);
       const horrorFxActiveAtTime = isTimedEffectActiveAtTime(horrorFxRef.current, time);
+      const isPlayingNow = !video.paused || playbackActiveRef.current;
+      const activeDuration = Number.isFinite(video.duration) ? video.duration : 0;
+      turbo.setMediaSignature(`${video.currentSrc}|${Math.round(activeDuration * 100)}`);
+      const marksSig = marksRef.current.length === 0
+        ? ''
+        : marksRef.current.map((m) => `${m.id}:${Math.round(m.x)}:${Math.round(m.y)}:${Math.round((m.scale ?? 1) * 100)}:${Math.round((m.rotation ?? 0) * 10)}:${Math.round(m.time * 100)}:${m.weapon ?? ''}:${m.firingAngle ?? ''}:${m.vfx}`).join(';');
+      const fh = fireHandsRef.current;
+      const bb = bulletBloodRef.current;
+      const he = horrorEyeColorRef.current;
+      const lv = levitationRef.current;
+      const tp = teleportRef.current;
+      const hx = horrorFxRef.current;
+      const bg = backgroundChangerRef.current;
+      const sceneSig = [
+        projectAspectRatioRef.current,
+        filterRef.current,
+        overlayRef.current,
+        Math.round(shakeRef.current),
+        chromaEnabledRef.current ? `c1:${chromaConfigRef.current.keyColor}:${chromaConfigRef.current.similarity}` : 'c0',
+        fh.enabled ? `fh:${fh.placementMode}:${fh.style}:${fh.coverage}:${fh.target}:${fh.intensity}:${fh.flameSize}:${fh.faceLight}:${fh.pins.length}:${fh.startTime}:${fh.duration}` : 'fh0',
+        bb.enabled ? `bb:${bb.wounds.length}:${bb.intensity}:${bb.scale}` : 'bb0',
+        he.enabled ? `he:${he.color}:${he.intensity}:${he.startTime}:${he.duration}` : 'he0',
+        lv.enabled ? `lv:${lv.mode}:${lv.height}:${lv.auraIntensity}:${lv.startTime}:${lv.duration}` : 'lv0',
+        tp.enabled ? `tp:${tp.mode}:${tp.startTime}:${tp.duration}` : 'tp0',
+        hx.enabled ? `hx:${hx.preset}:${hx.intensity}:${hx.startTime}:${hx.duration}` : 'hx0',
+        bg.enabled ? `bg:${bg.mode}` : 'bg0',
+        marksSig,
+      ].join('|');
+      turbo.syncSceneSignature(sceneSig);
+
+      const turboScale = turbo.getRenderScale(isPlayingNow, isExportingRef.current);
+      const effectivePreviewScale = previewPlaybackQuality === 'half' ? Math.min(0.5, turboScale) : turboScale;
+      const aiSkip = turbo.getAiSkip(isPlayingNow, isExportingRef.current);
+      const canUseRamPreviewCache = !isExportingRef.current
+        && !chromaEyedropperActiveRef.current
+        && !objectRemovalDraftRef.current
+        && !mochaDrawModeRef.current
+        && !mochaDraggingCornerRef.current
+        && mochaTrackingMarkIdRef.current === null
+        && !draggingMarkRef.current
+        && !draggingStudioEffectRef.current
+        && !firePinArmedRef.current
+        && !bulletBloodArmedRef.current
+        && selectedVfxMarkIdRef.current === null
+        && !showBodySkeletonOverlayRef.current
+        && !onionSkinEnabledRef.current
+        && !traceTranslucentRef.current;
+
+      // Instant RAM Preview Cache Hit (After Effects-style green bar playback in <0.3ms!)
+      if (canUseRamPreviewCache && isPlayingNow && previewCanvasRef.current) {
+        const cachedFrame = turbo.getCachedFrame(time, effectivePreviewScale * 0.85);
+        if (cachedFrame) {
+          const preview = previewCanvasRef.current;
+          const previewWidth = Math.max(1, Math.round(w * effectivePreviewScale));
+          const previewHeight = Math.max(1, Math.round(h * effectivePreviewScale));
+          if (preview.width !== previewWidth || preview.height !== previewHeight) {
+            preview.width = previewWidth;
+            preview.height = previewHeight;
+          }
+          if (canvasAspectRef.current.w !== w || canvasAspectRef.current.h !== h) {
+            canvasAspectRef.current = { w, h };
+            recomputePreviewDisplaySize(w, h);
+          }
+          const previewContext = preview.getContext('2d');
+          if (previewContext) {
+            previewContext.imageSmoothingEnabled = true;
+            previewContext.imageSmoothingQuality = 'low';
+            previewContext.clearRect(0, 0, previewWidth, previewHeight);
+            previewContext.drawImage(cachedFrame, 0, 0, previewWidth, previewHeight);
+            turbo.recordFrameTiming(performance.now() - frameRenderStartMs, activeDuration, isPlayingNow, true);
+            return;
+          }
+        }
+      }
+
+      const cachedAi = turbo.getAiEntry(time);
       const faceDetectionNeeded = activeVfxRef.current === 'zombieEyes' || activeVfxRef.current === 'eyeVfx'
         || horrorEyeActiveAtTime
         || bulletBloodArmedRef.current
@@ -2294,8 +2398,14 @@ export default function App() {
           || bulletBloodActiveAtTime
           || horrorFxActiveAtTime
           || (fireHandsActiveAtTime && (fireHandsRef.current.faceLight || fireHandsRef.current.coverage === 'head' || fireHandsRef.current.pins.length > 0));
-        const shouldInferFace = everyFrameForEyes || (faceVideoFrameCountRef.current - 1) % 3 === 0;
-        if (shouldInferFace) {
+        const faceCadence = everyFrameForEyes ? aiSkip : Math.max(3, aiSkip + 1);
+        const hasCachedFace = Boolean(cachedAi?.faceLandmarks && !firePinArmedRef.current && !bulletBloodArmedRef.current);
+        const shouldInferFace = !hasCachedFace && ((faceVideoFrameCountRef.current - 1) % faceCadence === 0);
+        if (hasCachedFace && cachedAi?.faceLandmarks) {
+          faceInterpolationToRef.current = cachedAi.faceLandmarks;
+          faceLandmarksRef.current = cachedAi.faceLandmarks;
+          lastFaceDetectionTimeRef.current = time;
+        } else if (shouldInferFace) {
           faceInterpolationFromRef.current = copyFaceLandmarks(
             faceInterpolationToRef.current.length > 0 ? faceInterpolationToRef.current : faceLandmarksRef.current,
           );
@@ -2310,6 +2420,7 @@ export default function App() {
               w,
               h,
             )));
+            turbo.storeFaceLandmarks(time, faceInterpolationToRef.current);
             faceInterpolationStepRef.current = 0;
             lastFaceDetectionTimeRef.current = time;
           } catch {
@@ -2357,22 +2468,37 @@ export default function App() {
       if (!autoTrackBusyRef.current && !mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && poseDetectionNeeded && poseLandmarkerRef.current && time !== lastPoseInferenceTimeRef.current) {
         lastPoseInferenceTimeRef.current = time;
         poseInferenceFrameRef.current += 1;
-        try {
-          const poseTs = Math.max(Math.floor(performance.now()), nextPoseTimestampMsRef.current + 1);
-          nextPoseTimestampMsRef.current = poseTs;
-          const poseResult = poseLandmarkerRef.current.detectForVideo(video, poseTs);
-          const normalizedPoses: ArmPosePoint[][] = poseResult.landmarks.map((body) => body.map((pt) => {
-            const mapped = mapPointToCoverFrame({ x: pt.x, y: pt.y, z: pt.z }, video.videoWidth, video.videoHeight, w, h);
-            return { ...mapped, visibility: pt.visibility };
-          }));
-          if (normalizedPoses.length > 0) {
-            poseLandmarksRef.current = normalizedPoses;
-            const pixelPoses: PoseLandmarkPoint[][] = normalizedPoses.map((body) => body.map((pt) => ({
-              x: pt.x * w,
-              y: pt.y * h,
-              z: pt.z,
-              visibility: pt.visibility,
-            })));
+        const hasPendingAnchors = fireHandsRef.current.pins.some((pin) => pin.pendingBodyAnchor)
+          || bulletBloodRef.current.wounds.some((wound) => wound.pendingBodyAnchor);
+        const hasCachedPose = Boolean(cachedAi?.poseLandmarks && cachedAi.poseLandmarks.length > 0 && !hasPendingAnchors);
+        const shouldInferPose = !hasCachedPose && (hasPendingAnchors || ((poseInferenceFrameRef.current - 1) % aiSkip === 0));
+        if (hasCachedPose && cachedAi?.poseLandmarks) {
+          poseLandmarksRef.current = cachedAi.poseLandmarks;
+          const pixelPoses: PoseLandmarkPoint[][] = cachedAi.poseLandmarks.map((body) => body.map((pt) => ({
+            x: pt.x * w,
+            y: pt.y * h,
+            z: pt.z,
+            visibility: pt.visibility,
+          })));
+          bodyPoseLandmarksRef.current = smoothPoseLandmarks(bodyPoseLandmarksRef.current, pixelPoses, 0.88);
+        } else if (shouldInferPose) {
+          try {
+            const poseTs = Math.max(Math.floor(performance.now()), nextPoseTimestampMsRef.current + 1);
+            nextPoseTimestampMsRef.current = poseTs;
+            const poseResult = poseLandmarkerRef.current.detectForVideo(video, poseTs);
+            const normalizedPoses: ArmPosePoint[][] = poseResult.landmarks.map((body) => body.map((pt) => {
+              const mapped = mapPointToCoverFrame({ x: pt.x, y: pt.y, z: pt.z }, video.videoWidth, video.videoHeight, w, h);
+              return { ...mapped, visibility: pt.visibility };
+            }));
+            if (normalizedPoses.length > 0) {
+              turbo.storePoseLandmarks(time, normalizedPoses);
+              poseLandmarksRef.current = normalizedPoses;
+              const pixelPoses: PoseLandmarkPoint[][] = normalizedPoses.map((body) => body.map((pt) => ({
+                x: pt.x * w,
+                y: pt.y * h,
+                z: pt.z,
+                visibility: pt.visibility,
+              })));
             bodyPoseLandmarksRef.current = smoothPoseLandmarks(bodyPoseLandmarksRef.current, pixelPoses, 0.86);
             const fireSettings = fireHandsRef.current;
             if (fireSettings.pins.some((pin) => pin.pendingBodyAnchor)) {
@@ -2411,8 +2537,9 @@ export default function App() {
               }
             }
           }
-        } catch {
-          // Keep last valid pose frame on transient decode errors
+          } catch {
+            // Keep last valid pose frame on transient decode errors
+          }
         }
       }
       const isSubjectPipelineEffect = (id: VfxId | null) => id === 'cinemaBokeh'
@@ -2432,10 +2559,18 @@ export default function App() {
       if (!mochaTrackAbortRef.current && !mochaDrawModeRef.current && !mochaDraggingCornerRef.current && subjectEffectNeeded && imageSegmenterRef.current && time !== lastSubjectInferenceTimeRef.current) {
         lastSubjectInferenceTimeRef.current = time;
         subjectInferenceFrameRef.current += 1;
-        const shouldInferSubject = (levitationActiveAtTime || fireHandsActiveAtTime || teleportActiveAtTime || horrorFxActiveAtTime)
-          ? true
-          : (subjectInferenceFrameRef.current - 1) % 3 === 0;
-        if (shouldInferSubject) {
+        const hasCachedMask = Boolean(cachedAi?.subjectMask && cachedAi.subjectMaskWidth && cachedAi.subjectMaskHeight);
+        const maskCadence = (levitationActiveAtTime || fireHandsActiveAtTime || teleportActiveAtTime || horrorFxActiveAtTime)
+          ? aiSkip
+          : Math.max(3, aiSkip + 1);
+        const shouldInferSubject = !hasCachedMask && ((subjectInferenceFrameRef.current - 1) % maskCadence === 0);
+        if (hasCachedMask && cachedAi?.subjectMask && cachedAi.subjectMaskWidth && cachedAi.subjectMaskHeight) {
+          subjectMaskWidthRef.current = cachedAi.subjectMaskWidth;
+          subjectMaskHeightRef.current = cachedAi.subjectMaskHeight;
+          subjectMaskFromRef.current = cachedAi.subjectMask;
+          subjectMaskToRef.current = cachedAi.subjectMask;
+          subjectMaskStepRef.current = 3;
+        } else if (shouldInferSubject) {
           try {
             const inferenceTimestamp = Math.max(Math.floor(performance.now()), nextSegmenterTimestampMsRef.current + 1);
             nextSegmenterTimestampMsRef.current = inferenceTimestamp;
@@ -2465,6 +2600,7 @@ export default function App() {
                 subjectMaskFromRef.current = currentMask && currentMask.length === nextMask.length ? currentMask : new Float32Array(nextMask);
                 subjectMaskToRef.current = nextMask;
                 subjectMaskStepRef.current = 0;
+                turbo.storeSubjectMask(time, nextMask, maskWidth, maskHeight);
               }
               result.close();
             });
@@ -3316,8 +3452,8 @@ export default function App() {
       const exportState = exportStateRef.current;
       if (exportState) drawExportFrame(canvas, exportState.canvas);
       const preview = previewCanvasRef.current;
+      const previewScale = effectivePreviewScale;
       if (preview) {
-        const previewScale = previewPlaybackQuality === 'half' ? 0.5 : 1;
         const previewWidth = Math.max(1, Math.round(w * previewScale));
         const previewHeight = Math.max(1, Math.round(h * previewScale));
         if (preview.width !== previewWidth || preview.height !== previewHeight) {
@@ -3331,9 +3467,12 @@ export default function App() {
         const previewContext = preview.getContext('2d');
         if (previewContext) {
           previewContext.imageSmoothingEnabled = true;
-          previewContext.imageSmoothingQuality = 'high';
+          previewContext.imageSmoothingQuality = isPlayingNow && !isExportingRef.current ? 'low' : 'high';
           previewContext.clearRect(0, 0, previewWidth, previewHeight);
           previewContext.drawImage(canvas, 0, 0, previewWidth, previewHeight);
+          if (canUseRamPreviewCache && !isExportingRef.current) {
+            turbo.storeCachedFrame(time, canvas, previewScale);
+          }
           if (!isExportingRef.current) {
             if (traceTranslucentRef.current && !playbackActiveRef.current && video.readyState >= 2) {
               previewContext.save();
@@ -3623,6 +3762,7 @@ export default function App() {
           }
         }
       }
+      turbo.recordFrameTiming(performance.now() - frameRenderStartMs, activeDuration, isPlayingNow, false);
     };
 
     rafRef.current = requestAnimationFrame(render);
@@ -9687,6 +9827,9 @@ export default function App() {
             currentTime={currentTime}
             duration={segments.length > 0 ? duration : 0}
             videoVolume={videoVolume}
+            turboStats={turboStats}
+            onTurboModeChange={handleTurboModeChange}
+            onClearTurboCache={handleClearTurboCache}
             onTogglePlay={togglePlay}
             onSeek={seek}
             onVideoVolumeChange={changeVideoVolume}

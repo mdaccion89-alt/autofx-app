@@ -411,6 +411,8 @@ export interface FireHandsState {
   lastTime: number;
   rngState: number;
   maskSampleCanvas: HTMLCanvasElement;
+  cachedMaskSnapshot: MaskSnapshot | null;
+  cachedMaskTime: number;
 }
 
 export function createFireHandsState(): FireHandsState {
@@ -422,6 +424,8 @@ export function createFireHandsState(): FireHandsState {
     lastTime: Number.NaN,
     rngState: 918273,
     maskSampleCanvas: document.createElement('canvas'),
+    cachedMaskSnapshot: null,
+    cachedMaskTime: Number.NaN,
   };
 }
 
@@ -476,8 +480,13 @@ interface MaskSnapshot {
 function buildMaskSnapshot(
   maskCanvas: HTMLCanvasElement | null | undefined,
   state: FireHandsState,
+  time: number,
 ): MaskSnapshot | null {
   if (!maskCanvas || maskCanvas.width <= 0 || maskCanvas.height <= 0) return null;
+  // Reuse the previous mask snapshot within ~45ms to avoid synchronous getImageData readbacks on every rAF tick
+  if (state.cachedMaskSnapshot && Number.isFinite(state.cachedMaskTime) && Math.abs(time - state.cachedMaskTime) < 0.045) {
+    return state.cachedMaskSnapshot;
+  }
   const mw = 96;
   const mh = Math.max(54, Math.round((maskCanvas.height / Math.max(1, maskCanvas.width)) * mw));
   if (state.maskSampleCanvas.width !== mw || state.maskSampleCanvas.height !== mh) {
@@ -490,7 +499,10 @@ function buildMaskSnapshot(
     mctx.clearRect(0, 0, mw, mh);
     mctx.drawImage(maskCanvas, 0, 0, mw, mh);
     const data = mctx.getImageData(0, 0, mw, mh).data;
-    return { data, mw, mh };
+    const snap = { data, mw, mh };
+    state.cachedMaskSnapshot = snap;
+    state.cachedMaskTime = time;
+    return snap;
   } catch {
     return null;
   }
@@ -892,7 +904,7 @@ function drawRealFirePlume(
   ctx.transform(1, 0, clampedLean, 1, 0, 0);
   if (flip) ctx.scale(-1, 1);
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  ctx.imageSmoothingQuality = 'low';
 
   // Primary authentic photographic flame sheet (screen keeps every fine wisp & spark)
   ctx.globalCompositeOperation = 'screen';
@@ -955,7 +967,7 @@ function drawRealFireSheetAlongSegment(
   ctx.translate(cx, cy);
   ctx.rotate(blendedAng);
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  ctx.imageSmoothingQuality = 'low';
 
   // Layer A: Main wide real fire sheet
   ctx.save();
@@ -1319,7 +1331,7 @@ export function drawFireHandsOverlay(
   const midRgb = hexToRgb(settings.midColor);
   const outerRgb = hexToRgb(settings.outerColor);
 
-  const maskSnap = buildMaskSnapshot(subjectMaskCanvas, state);
+  const maskSnap = buildMaskSnapshot(subjectMaskCanvas, state, time);
   const includeArms = bodyActive && settings.coverage !== 'head' && settings.coverage !== 'chest';
   const includeFullArms = bodyActive && (settings.coverage === 'fullArms' || settings.coverage === 'body');
   const includeForearms = settings.coverage === 'forearms' || includeFullArms;
