@@ -372,46 +372,49 @@ export function applyQualityEnhancer(
   videoTime: number,
 ): void {
   if (!settings.enabled || !state.workCtx) return;
-  ensureSize(state.workCanvas, width, height);
+  const bufScale = Math.min(1, 960 / Math.max(1, width));
+  const bw = Math.max(2, Math.round(width * bufScale));
+  const bh = Math.max(2, Math.round(height * bufScale));
+  ensureSize(state.workCanvas, bw, bh);
   const wctx = state.workCtx;
 
   const hasFilter = settings.contrast > 0.01 || settings.autoGrade || settings.denoise > 0.01;
   if (hasFilter) {
     wctx.save();
     wctx.setTransform(1, 0, 0, 1, 0, 0);
-    wctx.clearRect(0, 0, width, height);
+    wctx.clearRect(0, 0, bw, bh);
     const contrast = (1 + settings.contrast * 0.24).toFixed(3);
     const saturate = (settings.autoGrade ? 1.12 : 1).toFixed(3);
     const brightness = (1 + settings.contrast * 0.03).toFixed(3);
     wctx.filter = `contrast(${contrast}) saturate(${saturate}) brightness(${brightness})`;
-    wctx.drawImage(targetCtx.canvas, 0, 0, width, height);
+    wctx.drawImage(targetCtx.canvas, 0, 0, bw, bh);
     wctx.filter = 'none';
     wctx.restore();
 
     targetCtx.save();
     targetCtx.setTransform(1, 0, 0, 1, 0, 0);
-    targetCtx.drawImage(state.workCanvas, 0, 0);
+    targetCtx.drawImage(state.workCanvas, 0, 0, width, height);
 
     // Subtle denoise smoothing pass on flat areas
     if (settings.denoise > 0.02) {
       targetCtx.globalAlpha = Math.min(0.24, settings.denoise * 0.22);
       targetCtx.filter = `blur(${(0.5 + settings.denoise * 1.1).toFixed(2)}px)`;
-      targetCtx.drawImage(state.workCanvas, 0, 0);
+      targetCtx.drawImage(state.workCanvas, 0, 0, width, height);
       targetCtx.filter = 'none';
       targetCtx.globalAlpha = 1;
     }
     targetCtx.restore();
   }
 
-  // Adaptive unsharp-mask style detail boost via blurred subtraction approximation
+  // Adaptive unsharp-mask style detail boost via downscaled difference pass
   if (settings.sharpen > 0.02) {
     wctx.save();
     wctx.setTransform(1, 0, 0, 1, 0, 0);
-    wctx.clearRect(0, 0, width, height);
-    wctx.drawImage(targetCtx.canvas, 0, 0, width, height);
+    wctx.clearRect(0, 0, bw, bh);
+    wctx.drawImage(targetCtx.canvas, 0, 0, bw, bh);
     wctx.globalCompositeOperation = 'difference';
-    wctx.filter = 'blur(1.4px)';
-    wctx.drawImage(targetCtx.canvas, 0, 0, width, height);
+    wctx.filter = 'blur(1.2px)';
+    wctx.drawImage(targetCtx.canvas, 0, 0, bw, bh);
     wctx.filter = 'none';
     wctx.restore();
 
@@ -419,7 +422,7 @@ export function applyQualityEnhancer(
     targetCtx.setTransform(1, 0, 0, 1, 0, 0);
     targetCtx.globalCompositeOperation = 'lighter';
     targetCtx.globalAlpha = Math.min(0.52, settings.sharpen * 0.48);
-    targetCtx.drawImage(state.workCanvas, 0, 0);
+    targetCtx.drawImage(state.workCanvas, 0, 0, width, height);
     targetCtx.restore();
   }
 

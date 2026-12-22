@@ -8,6 +8,16 @@ import PlayerControls from './components/PlayerControls';
 import Timeline, { type TimelineAudioClip, type TimelineAudioTrack, type TimelineEffectClip, type VideoSegment } from './components/Timeline';
 import UploadZone from './components/UploadZone';
 import ViewerToolsBar from './components/ViewerToolsBar';
+import FilmoraProPanel from './components/FilmoraProPanel';
+import {
+  createFilmoraBuffers,
+  DEFAULT_FILMORA_STATE,
+  getFilmoraSignature,
+  isFilmoraStateActive,
+  renderFilmoraCinemaPass,
+  type FilmoraCinemaState,
+  type FilmoraRuntimeBuffers,
+} from './fx/filmoraCinemaSuite';
 import {
   loadSavedTurboMode,
   saveTurboMode,
@@ -232,7 +242,7 @@ type ExportResolution = '720p' | '1080p' | '4k';
 type ProjectAspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 type ProjectMediaKind = 'video' | 'audio' | 'image';
 type AutoEditStyle = 'action' | 'zombie' | 'scifi';
-type WorkspaceTab = 'media' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma' | 'tools';
+type WorkspaceTab = 'media' | 'filmora' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma' | 'tools';
 type AutoVfxStage = 'idle' | 'models' | 'tracking' | 'occlusion' | 'baking' | 'complete' | 'error';
 
 interface AutoVfxErrorState {
@@ -1529,6 +1539,33 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [horrorFx]);
+  const [filmoraState, setFilmoraState] = useState<FilmoraCinemaState>(DEFAULT_FILMORA_STATE);
+  const filmoraStateRef = useRef<FilmoraCinemaState>(filmoraState);
+  filmoraStateRef.current = filmoraState;
+  const filmoraBuffersRef = useRef<FilmoraRuntimeBuffers | null>(null);
+  const handleFilmoraChange = useCallback((patch: Partial<FilmoraCinemaState>) => {
+    setFilmoraState((prev) => ({ ...prev, ...patch }));
+    renderDirtyRef.current = true;
+  }, []);
+  const handleFilmoraReset = useCallback(() => {
+    setFilmoraState(DEFAULT_FILMORA_STATE);
+    renderDirtyRef.current = true;
+  }, []);
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (filmoraState.freezeFrame) {
+      if (!v.paused) {
+        v.pause();
+        setIsPlaying(false);
+      }
+      return;
+    }
+    const clampedRate = Math.max(0.25, Math.min(4, filmoraState.playbackSpeed || 1));
+    if (Math.abs(v.playbackRate - clampedRate) > 0.01) {
+      v.playbackRate = clampedRate;
+    }
+  }, [filmoraState.playbackSpeed, filmoraState.freezeFrame]);
   const [backgroundChanger, setBackgroundChanger] = useState<BackgroundChangerSettings>(DEFAULT_BACKGROUND_CHANGER);
   const [qualityEnhancer, setQualityEnhancer] = useState<QualityEnhancerSettings>(DEFAULT_QUALITY_ENHANCER);
   const [cinemaPacks, setCinemaPacks] = useState<CinemaPacksState>(() => normalizeCinemaPacks(DEFAULT_CINEMA_PACKS));
@@ -2193,6 +2230,14 @@ export default function App() {
         || isTimedEffectActiveAtTime(teleportRef.current, frameTime)
         || isTimedEffectActiveAtTime(horrorFxRef.current, frameTime)
         || isBulletBloodActiveAtTime(bulletBloodRef.current, frameTime)
+        || isFilmoraStateActive(filmoraStateRef.current, frameTime) && (
+          filmoraStateRef.current.fxId !== 'none'
+          || filmoraStateRef.current.kenBurns !== 'none'
+          || filmoraStateRef.current.beatPulse
+          || (filmoraStateRef.current.transitionType !== 'none'
+            && frameTime >= filmoraStateRef.current.transitionStartTime
+            && frameTime <= filmoraStateRef.current.transitionStartTime + filmoraStateRef.current.transitionDuration)
+        )
         || (isTimedEffectActiveAtTime(horrorEyeColorRef.current, frameTime)
           && horrorEyeColorRef.current.lensPattern !== 'none'
           && Math.abs(horrorEyeColorRef.current.lensRotationSpeed) > 0.02);
@@ -2330,6 +2375,7 @@ export default function App() {
         tp.enabled ? `tp:${tp.mode}:${tp.startTime}:${tp.duration}` : 'tp0',
         hx.enabled ? `hx:${hx.preset}:${hx.intensity}:${hx.startTime}:${hx.duration}` : 'hx0',
         bg.enabled ? `bg:${bg.mode}` : 'bg0',
+        `fm:${getFilmoraSignature(filmoraStateRef.current)}`,
         marksSig,
       ].join('|');
       turbo.syncSceneSignature(sceneSig);
@@ -3446,6 +3492,20 @@ export default function App() {
           liveFxTime,
           teleportBuffersRef.current,
           liftTransform,
+        );
+      }
+
+      // Apply Filmora & Cinema Pro Suite (1,200+ live LUTs, optical VFX, transitions, masks, split-screen, color grading & transforms)
+      if (isFilmoraStateActive(filmoraStateRef.current, liveFxTime)) {
+        filmoraBuffersRef.current ??= createFilmoraBuffers();
+        renderFilmoraCinemaPass(
+          ctx,
+          w,
+          h,
+          filmoraStateRef.current,
+          liveFxTime,
+          filmoraBuffersRef.current,
+          isPlayingNow && !isExportingRef.current,
         );
       }
 
@@ -9030,7 +9090,7 @@ export default function App() {
             <>
               <nav className="flex h-11 flex-shrink-0 items-stretch gap-0.5 overflow-x-auto border-b border-night-700 px-1.5" aria-label="Paneles principales">
                 {([
-                  ['media', 'Medios'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'Efectos (LUTs)'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'], ['tools', 'Herramientas'],
+                  ['media', 'Medios'], ['filmora', 'Cine Pro'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'LUTs'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'], ['tools', 'Herram.'],
                 ] as Array<[WorkspaceTab, string]>).map(([tab, label]) => (
                   <button key={tab} type="button" onClick={() => changeWorkspaceTab(tab)} aria-pressed={workspaceTab === tab} className={`min-w-fit flex-1 whitespace-nowrap border-b-2 px-2 text-[10px] font-semibold transition ${workspaceTab === tab ? 'border-neon-cyan bg-neon-cyan/10 text-cyan-100' : 'border-transparent text-gray-500 hover:bg-night-800 hover:text-gray-200'}`}>
                     {label}
@@ -9130,7 +9190,16 @@ export default function App() {
           {projectMedia.length > 0 && <p className="border-t border-night-700 px-3 py-2 text-[10px] text-gray-500">Clic para cargar · arrastra a Video o Música</p>}
         </aside>
                 )}
-        {workspaceTab !== 'media' && (
+        {workspaceTab === 'filmora' && (
+          <FilmoraProPanel
+            state={filmoraState}
+            playheadTime={currentTime}
+            hasVideo={hasVideo && !!duration}
+            onChange={handleFilmoraChange}
+            onReset={handleFilmoraReset}
+          />
+        )}
+        {workspaceTab !== 'media' && workspaceTab !== 'filmora' && (
         <EffectsPanel
           language={language}
           activeTab={(workspaceTab === 'filters' ? 'auto' : workspaceTab) as EffectsPanelTab}

@@ -257,34 +257,37 @@ export function applyNukeCopyCatPass(
   const s = Math.max(0, Math.min(1, strength));
   if (s <= 0.01 || !buffers.workCtx || !buffers.detailCtx) return;
 
-  ensureBufferSize(buffers.workCanvas, width, height);
-  ensureBufferSize(buffers.detailCanvas, width, height);
+  const capScale = Math.min(1, 768 / Math.max(1, width));
+  const bw = Math.max(2, Math.round(width * capScale));
+  const bh = Math.max(2, Math.round(height * capScale));
+  ensureBufferSize(buffers.workCanvas, bw, bh);
+  ensureBufferSize(buffers.detailCanvas, bw, bh);
   const wctx = buffers.workCtx;
   const dctx = buffers.detailCtx;
 
   // Gentle local denoise base
   wctx.save();
   wctx.setTransform(1, 0, 0, 1, 0, 0);
-  wctx.clearRect(0, 0, width, height);
-  wctx.drawImage(targetCtx.canvas, 0, 0, width, height);
+  wctx.clearRect(0, 0, bw, bh);
+  wctx.drawImage(targetCtx.canvas, 0, 0, bw, bh);
   wctx.restore();
 
   targetCtx.save();
   targetCtx.setTransform(1, 0, 0, 1, 0, 0);
   targetCtx.globalAlpha = Math.min(0.14, 0.12 * s);
   targetCtx.filter = `blur(${(0.55 + 0.55 * s).toFixed(2)}px)`;
-  targetCtx.drawImage(buffers.workCanvas, 0, 0);
+  targetCtx.drawImage(buffers.workCanvas, 0, 0, width, height);
   targetCtx.filter = 'none';
   targetCtx.restore();
 
   // High-frequency residual deblur / restoration
   dctx.save();
   dctx.setTransform(1, 0, 0, 1, 0, 0);
-  dctx.clearRect(0, 0, width, height);
-  dctx.drawImage(buffers.workCanvas, 0, 0);
+  dctx.clearRect(0, 0, bw, bh);
+  dctx.drawImage(buffers.workCanvas, 0, 0, bw, bh);
   dctx.globalCompositeOperation = 'difference';
-  dctx.filter = 'blur(1.2px)';
-  dctx.drawImage(buffers.workCanvas, 0, 0);
+  dctx.filter = 'blur(1.1px)';
+  dctx.drawImage(buffers.workCanvas, 0, 0, bw, bh);
   dctx.filter = 'none';
   dctx.restore();
 
@@ -292,7 +295,7 @@ export function applyNukeCopyCatPass(
   targetCtx.setTransform(1, 0, 0, 1, 0, 0);
   targetCtx.globalCompositeOperation = 'lighter';
   targetCtx.globalAlpha = Math.min(0.24, 0.22 * s);
-  targetCtx.drawImage(buffers.detailCanvas, 0, 0);
+  targetCtx.drawImage(buffers.detailCanvas, 0, 0, width, height);
 
   // Subtle filmic toe / black-level match so blacks unite across VFX + plate
   targetCtx.globalCompositeOperation = 'soft-light';
