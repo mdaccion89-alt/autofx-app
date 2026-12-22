@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type, Volume2, Flame, Eye, Sparkle, Droplets, Zap, Skull } from 'lucide-react';
+import { Sparkles, Film, Wand2, Pipette, ImagePlus, Loader2, CircleCheck, CircleAlert, Search, Type, Volume2, Flame, Eye, Sparkle, Droplets, Zap, Skull, Crosshair } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
 import { ARTERIAL_BLOOD_WOUND_PRESETS, BODY_ZONE_OPTIONS, EYE_VFX_MODES, FIRING_ANGLES, HOLLYWOOD_VFX_PRESET_COUNTS, HOLLYWOOD_VFX_PRESETS, REALTIME_AFTER_EFFECT_PRESETS, isFaceVfx, isMotionTrackableVfx, VFX_EFFECTS, WEAPONS, type BodyZoneId, type EyeVfxMode, type FiringAngle, type HollywoodVfxPreset, type VfxBlendMode, type VfxId, type VfxLayerOrder, type VfxMark, type VfxPresetCategory, type VfxTitle, type VfxTitleAnimation, type VfxTitleFontStyle, type VfxTitlePreset, vfxColor } from '../fx/vfx';
 import { MUZZLE_CATEGORIES, filterMuzzlePresets, type MuzzleCategory, type MuzzlePreset500 } from '../fx/muzzlePresets';
@@ -21,6 +21,8 @@ import TeleportPanel from './TeleportPanel';
 import type { TeleportSettings } from '../fx/teleport';
 import HorrorFxPanel from './HorrorFxPanel';
 import type { HorrorFxSettings } from '../fx/horrorFx';
+import AutoWeaponPanel from './AutoWeaponPanel';
+import { isAutoWeaponActiveAtTime, type AutoWeaponSettings } from '../fx/autoWeaponTracker';
 import AfterEffectsToolsToolbar, { type AfterEffectsToolId } from './AfterEffectsToolsToolbar';
 
 interface EffectsPanelProps {
@@ -135,6 +137,9 @@ interface EffectsPanelProps {
   onTeleportTriggerNow: () => void;
   horrorFx: HorrorFxSettings;
   onHorrorFxChange: (patch: Partial<HorrorFxSettings>) => void;
+  autoWeapon: AutoWeaponSettings;
+  onAutoWeaponChange: (patch: Partial<AutoWeaponSettings>) => void;
+  onAutoWeaponFireNow: () => void;
   backgroundChanger: BackgroundChangerSettings;
   onBackgroundChangerChange: (patch: Partial<BackgroundChangerSettings>) => void;
   qualityEnhancer: QualityEnhancerSettings;
@@ -322,6 +327,9 @@ export default function EffectsPanel({
   onTeleportTriggerNow,
   horrorFx,
   onHorrorFxChange,
+  autoWeapon,
+  onAutoWeaponChange,
+  onAutoWeaponFireNow,
   backgroundChanger,
   onBackgroundChangerChange,
   qualityEnhancer,
@@ -372,7 +380,7 @@ export default function EffectsPanel({
   const mochaImportInputRef = useRef<HTMLInputElement | null>(null);
   const [mochaImportText, setMochaImportText] = useState('');
   const [mochaImportError, setMochaImportError] = useState<string | null>(null);
-  const [activeStudioTool, setActiveStudioTool] = useState<'fire' | 'blood' | 'eyes' | 'float' | 'teleport' | 'horror' | null>('fire');
+  const [activeStudioTool, setActiveStudioTool] = useState<'weapon' | 'fire' | 'blood' | 'eyes' | 'float' | 'teleport' | 'horror' | null>('weapon');
   const [presetQuery, setPresetQuery] = useState('');
   const [presetCategory, setPresetCategory] = useState<'all' | VfxPresetCategory>('all');
   const [presetLimit, setPresetLimit] = useState(36);
@@ -447,6 +455,7 @@ export default function EffectsPanel({
       }
       return { startTime: playheadTime, duration: bulletBlood.duration, hasPlacedEffect: false, label: 'próxima herida' };
     }
+    if (activeStudioTool === 'weapon') return { startTime: autoWeapon.startTime, duration: autoWeapon.duration, hasPlacedEffect: true, label: 'auto-arma' };
     if (activeStudioTool === 'eyes') return { startTime: horrorEyeColor.startTime, duration: horrorEyeColor.duration, hasPlacedEffect: true, label: 'ojos' };
     if (activeStudioTool === 'float') return { startTime: levitation.startTime, duration: levitation.duration, hasPlacedEffect: true, label: 'flotar' };
     if (activeStudioTool === 'teleport') return { startTime: teleport.startTime, duration: teleport.duration, hasPlacedEffect: true, label: 'teletransporte' };
@@ -485,6 +494,7 @@ export default function EffectsPanel({
       ...patch,
       ...(patch.startTime === undefined ? {} : { triggerAt: patch.startTime }),
     });
+    else if (activeStudioTool === 'weapon') onAutoWeaponChange(patch);
     else if (activeStudioTool === 'horror') onHorrorFxChange(patch);
   };
 
@@ -512,6 +522,7 @@ export default function EffectsPanel({
     : 20;
   const canSetStudioRangeAtPlayhead = Boolean(hasVideo && studioRange?.hasPlacedEffect);
   const activeStudioEffectCount = [
+    isAutoWeaponActiveAtTime(autoWeapon, playheadTime),
     isFireHandsActiveAtTime(fireHands, playheadTime),
     isBulletBloodActiveAtTime(bulletBlood, playheadTime),
     isTimedEffectActiveAtTime(horrorEyeColor, playheadTime),
@@ -1664,6 +1675,7 @@ export default function EffectsPanel({
               </div>
               <div className="grid grid-cols-3 gap-1">
                 {([
+                  { id: 'weapon' as const, label: 'Armas IA', Icon: Crosshair, on: isAutoWeaponActiveAtTime(autoWeapon, playheadTime), dot: 'bg-amber-400', activeCls: 'border-amber-400/75 bg-amber-500/20 text-amber-100' },
                   { id: 'fire' as const, label: 'Fuego', Icon: Flame, on: isFireHandsActiveAtTime(fireHands, playheadTime), dot: 'bg-orange-400', activeCls: 'border-orange-400/70 bg-orange-500/20 text-orange-100' },
                   { id: 'blood' as const, label: 'Sangre', Icon: Droplets, on: isBulletBloodActiveAtTime(bulletBlood, playheadTime), dot: 'bg-rose-400', activeCls: 'border-rose-400/70 bg-rose-500/20 text-rose-100' },
                   { id: 'eyes' as const, label: 'Ojos', Icon: Eye, on: isTimedEffectActiveAtTime(horrorEyeColor, playheadTime), dot: 'bg-cyan-400', activeCls: 'border-cyan-400/70 bg-cyan-500/20 text-cyan-100' },
@@ -1693,6 +1705,15 @@ export default function EffectsPanel({
                 })}
               </div>
             </div>
+            {activeStudioTool === 'weapon' && (
+              <AutoWeaponPanel
+                settings={autoWeapon}
+                hasVideo={hasVideo}
+                poseAiStatus={poseAiStatus}
+                onChange={onAutoWeaponChange}
+                onFireNow={onAutoWeaponFireNow}
+              />
+            )}
             {activeStudioTool === 'fire' && (
               <FireHandsPanel
                 settings={fireHands}

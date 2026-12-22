@@ -9,6 +9,7 @@ import Timeline, { type TimelineAudioClip, type TimelineAudioTrack, type Timelin
 import UploadZone from './components/UploadZone';
 import ViewerToolsBar from './components/ViewerToolsBar';
 import FilmoraProPanel from './components/FilmoraProPanel';
+import AutoWeaponPanel from './components/AutoWeaponPanel';
 import {
   createFilmoraBuffers,
   DEFAULT_FILMORA_STATE,
@@ -83,6 +84,16 @@ import {
   type HorrorFxBuffers,
   type HorrorFxSettings,
 } from './fx/horrorFx';
+import {
+  createAutoWeaponRuntimeState,
+  DEFAULT_AUTO_WEAPON,
+  drawAutoWeaponOverlay,
+  isAutoWeaponActiveAtTime,
+  normalizeAutoWeapon,
+  queueManualWeaponFire,
+  type AutoWeaponRuntimeState,
+  type AutoWeaponSettings,
+} from './fx/autoWeaponTracker';
 import { isTimedEffectActiveAtTime } from './fx/effectTiming';
 import { createFxLayers, resizeFxLayers, applyFilter, drawOverlay, computeCameraTransform } from './fx/engine';
 import type { FilterId, OverlayId } from './fx/definitions';
@@ -242,7 +253,7 @@ type ExportResolution = '720p' | '1080p' | '4k';
 type ProjectAspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 type ProjectMediaKind = 'video' | 'audio' | 'image';
 type AutoEditStyle = 'action' | 'zombie' | 'scifi';
-type WorkspaceTab = 'media' | 'filmora' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma' | 'tools';
+type WorkspaceTab = 'media' | 'weapons' | 'filmora' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma' | 'tools';
 type AutoVfxStage = 'idle' | 'models' | 'tracking' | 'occlusion' | 'baking' | 'complete' | 'error';
 
 interface AutoVfxErrorState {
@@ -1539,6 +1550,43 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [horrorFx]);
+  const [autoWeapon, setAutoWeapon] = useState<AutoWeaponSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem('autofx-auto-weapon');
+      return raw ? normalizeAutoWeapon(JSON.parse(raw) as Partial<AutoWeaponSettings>) : DEFAULT_AUTO_WEAPON;
+    } catch {
+      return DEFAULT_AUTO_WEAPON;
+    }
+  });
+  const autoWeaponRef = useRef<AutoWeaponSettings>(autoWeapon);
+  autoWeaponRef.current = autoWeapon;
+  const autoWeaponRuntimeRef = useRef<AutoWeaponRuntimeState | null>(null);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('autofx-auto-weapon', JSON.stringify(autoWeapon));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [autoWeapon]);
+  const handleAutoWeaponFireNow = useCallback(() => {
+    autoWeaponRuntimeRef.current ??= createAutoWeaponRuntimeState();
+    queueManualWeaponFire(autoWeaponRuntimeRef.current, autoWeaponRef.current.fireMode === 'burst' ? 3 : 1);
+    lastPoseInferenceTimeRef.current = Number.NaN;
+    renderDirtyRef.current = true;
+  }, []);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+      if (event.code === 'KeyF' && autoWeaponRef.current.enabled) {
+        event.preventDefault();
+        handleAutoWeaponFireNow();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleAutoWeaponFireNow]);
   const [filmoraState, setFilmoraState] = useState<FilmoraCinemaState>(DEFAULT_FILMORA_STATE);
   const filmoraStateRef = useRef<FilmoraCinemaState>(filmoraState);
   filmoraStateRef.current = filmoraState;
@@ -2109,6 +2157,7 @@ export default function App() {
       || bulletBlood.enabled
       || teleport.enabled
       || horrorFx.enabled
+      || autoWeapon.enabled
       || showBodySkeletonOverlay
       || isBodyTrackableVfx(activeVfx)
       || vfxMarks.some((mark) => !!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx));
@@ -2120,7 +2169,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [activeVfx, bulletBlood.enabled, ensurePoseLandmarker, fireHands.enabled, hasVideo, horrorFx.enabled, showBodySkeletonOverlay, teleport.enabled, vfxMarks]);
+  }, [activeVfx, autoWeapon.enabled, bulletBlood.enabled, ensurePoseLandmarker, fireHands.enabled, hasVideo, horrorFx.enabled, showBodySkeletonOverlay, teleport.enabled, vfxMarks]);
 
   useEffect(() => {
     ensureRealVfxAssetsLoaded();
@@ -2230,6 +2279,7 @@ export default function App() {
         || isTimedEffectActiveAtTime(teleportRef.current, frameTime)
         || isTimedEffectActiveAtTime(horrorFxRef.current, frameTime)
         || isBulletBloodActiveAtTime(bulletBloodRef.current, frameTime)
+        || isAutoWeaponActiveAtTime(autoWeaponRef.current, frameTime)
         || isFilmoraStateActive(filmoraStateRef.current, frameTime) && (
           filmoraStateRef.current.fxId !== 'none'
           || filmoraStateRef.current.kenBurns !== 'none'
@@ -2349,6 +2399,7 @@ export default function App() {
       const levitationActiveAtTime = isTimedEffectActiveAtTime(levitationRef.current, time);
       const teleportActiveAtTime = isTimedEffectActiveAtTime(teleportRef.current, time);
       const horrorFxActiveAtTime = isTimedEffectActiveAtTime(horrorFxRef.current, time);
+      const autoWeaponActiveAtTime = isAutoWeaponActiveAtTime(autoWeaponRef.current, time);
       const isPlayingNow = !video.paused || playbackActiveRef.current;
       const activeDuration = Number.isFinite(video.duration) ? video.duration : 0;
       turbo.setMediaSignature(`${video.currentSrc}|${Math.round(activeDuration * 100)}`);
@@ -2361,6 +2412,7 @@ export default function App() {
       const lv = levitationRef.current;
       const tp = teleportRef.current;
       const hx = horrorFxRef.current;
+      const aw = autoWeaponRef.current;
       const bg = backgroundChangerRef.current;
       const sceneSig = [
         projectAspectRatioRef.current,
@@ -2374,6 +2426,7 @@ export default function App() {
         lv.enabled ? `lv:${lv.mode}:${lv.height}:${lv.auraIntensity}:${lv.startTime}:${lv.duration}` : 'lv0',
         tp.enabled ? `tp:${tp.mode}:${tp.startTime}:${tp.duration}` : 'tp0',
         hx.enabled ? `hx:${hx.preset}:${hx.intensity}:${hx.startTime}:${hx.duration}` : 'hx0',
+        aw.enabled ? `aw:${aw.weaponSelection}:${aw.fireMode}:${aw.fireRateRpm}:${Math.round(aw.muzzleScale * 100)}:${aw.shellCasings ? 1 : 0}:${aw.showLockReticle ? 1 : 0}` : 'aw0',
         bg.enabled ? `bg:${bg.mode}` : 'bg0',
         `fm:${getFilmoraSignature(filmoraStateRef.current)}`,
         marksSig,
@@ -2384,6 +2437,7 @@ export default function App() {
       const effectivePreviewScale = previewPlaybackQuality === 'half' ? Math.min(0.5, turboScale) : turboScale;
       const aiSkip = turbo.getAiSkip(isPlayingNow, isExportingRef.current);
       const canUseRamPreviewCache = !isExportingRef.current
+        && !autoWeaponActiveAtTime
         && !chromaEyedropperActiveRef.current
         && !objectRemovalDraftRef.current
         && !mochaDrawModeRef.current
@@ -2508,6 +2562,7 @@ export default function App() {
         || bulletBloodActiveAtTime
         || teleportActiveAtTime
         || horrorFxActiveAtTime
+        || autoWeaponActiveAtTime
         || isBodyTrackableVfx(activeVfxRef.current)
         || showBodySkeletonOverlayRef.current
         || marksRef.current.some((mark) => (!!mark.bodyAnchor || isBodyTrackableVfx(mark.vfx)) && isVfxMarkActiveAtTime(mark, time));
@@ -3479,6 +3534,26 @@ export default function App() {
         );
       }
 
+      let autoWeaponRecoilX = 0;
+      let autoWeaponRecoilY = 0;
+      // Draw automatic weapon detection, real muzzle flash plates, tracer streaks, smoke & tumbling brass shell casings locked to moving weapon barrel
+      if (autoWeaponActiveAtTime) {
+        autoWeaponRuntimeRef.current ??= createAutoWeaponRuntimeState();
+        const recoil = drawAutoWeaponOverlay(
+          ctx,
+          video,
+          poseLandmarksRef.current,
+          w,
+          h,
+          liveFxTime,
+          autoWeaponRef.current,
+          autoWeaponRuntimeRef.current,
+          isPlayingNow,
+        );
+        autoWeaponRecoilX = recoil.recoilX;
+        autoWeaponRecoilY = recoil.recoilY;
+      }
+
       // Apply real silhouette-tracked teleportation LAST so the person vanishes/portals/glitches out with all active effects!
       if (teleportActiveAtTime) {
         teleportBuffersRef.current ??= createTeleportBuffers();
@@ -3529,7 +3604,16 @@ export default function App() {
           previewContext.imageSmoothingEnabled = true;
           previewContext.imageSmoothingQuality = isPlayingNow && !isExportingRef.current ? 'low' : 'high';
           previewContext.clearRect(0, 0, previewWidth, previewHeight);
-          previewContext.drawImage(canvas, 0, 0, previewWidth, previewHeight);
+          const rx = autoWeaponRecoilX * previewScale;
+          const ry = autoWeaponRecoilY * previewScale;
+          const zoomPad = Math.hypot(rx, ry) > 0.35 ? 1.03 : 1;
+          if (zoomPad > 1) {
+            const dw = previewWidth * zoomPad;
+            const dh = previewHeight * zoomPad;
+            previewContext.drawImage(canvas, (previewWidth - dw) * 0.5 + rx, (previewHeight - dh) * 0.5 + ry, dw, dh);
+          } else {
+            previewContext.drawImage(canvas, 0, 0, previewWidth, previewHeight);
+          }
           if (canUseRamPreviewCache && !isExportingRef.current) {
             turbo.storeCachedFrame(time, canvas, previewScale);
           }
@@ -9090,9 +9174,23 @@ export default function App() {
             <>
               <nav className="flex h-11 flex-shrink-0 items-stretch gap-0.5 overflow-x-auto border-b border-night-700 px-1.5" aria-label="Paneles principales">
                 {([
-                  ['media', 'Medios'], ['filmora', 'Cine Pro'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'LUTs'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'], ['tools', 'Herram.'],
+                  ['media', 'Medios'], ['weapons', 'Armas IA'], ['filmora', 'Cine Pro'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'LUTs'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'], ['tools', 'Herram.'],
                 ] as Array<[WorkspaceTab, string]>).map(([tab, label]) => (
-                  <button key={tab} type="button" onClick={() => changeWorkspaceTab(tab)} aria-pressed={workspaceTab === tab} className={`min-w-fit flex-1 whitespace-nowrap border-b-2 px-2 text-[10px] font-semibold transition ${workspaceTab === tab ? 'border-neon-cyan bg-neon-cyan/10 text-cyan-100' : 'border-transparent text-gray-500 hover:bg-night-800 hover:text-gray-200'}`}>
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => changeWorkspaceTab(tab)}
+                    aria-pressed={workspaceTab === tab}
+                    className={`min-w-fit flex-1 whitespace-nowrap border-b-2 px-2 text-[10px] font-semibold transition ${
+                      workspaceTab === tab
+                        ? tab === 'weapons'
+                          ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                          : 'border-neon-cyan bg-neon-cyan/10 text-cyan-100'
+                        : tab === 'weapons'
+                          ? 'border-transparent text-amber-300/90 hover:bg-amber-500/10 hover:text-amber-100'
+                          : 'border-transparent text-gray-500 hover:bg-night-800 hover:text-gray-200'
+                    }`}
+                  >
                     {label}
                   </button>
                 ))}
@@ -9190,6 +9288,31 @@ export default function App() {
           {projectMedia.length > 0 && <p className="border-t border-night-700 px-3 py-2 text-[10px] text-gray-500">Clic para cargar · arrastra a Video o Música</p>}
         </aside>
                 )}
+        {workspaceTab === 'weapons' && (
+          <div className="h-full min-h-0 overflow-y-auto bg-night-900/80 p-3">
+            <AutoWeaponPanel
+              settings={autoWeapon}
+              hasVideo={hasVideo && !!duration}
+              poseAiStatus={poseAiStatus}
+              onChange={(patch) => {
+                setAutoWeapon((prev) => {
+                  const playheadTime = videoRef.current?.currentTime ?? currentTime;
+                  const next = normalizeAutoWeapon({
+                    ...prev,
+                    ...patch,
+                    ...(!prev.enabled && patch.enabled ? { startTime: patch.startTime ?? playheadTime } : {}),
+                  });
+                  if (!prev.enabled && next.enabled) {
+                    lastPoseInferenceTimeRef.current = Number.NaN;
+                  }
+                  return next;
+                });
+                renderDirtyRef.current = true;
+              }}
+              onFireNow={handleAutoWeaponFireNow}
+            />
+          </div>
+        )}
         {workspaceTab === 'filmora' && (
           <FilmoraProPanel
             state={filmoraState}
@@ -9199,7 +9322,7 @@ export default function App() {
             onReset={handleFilmoraReset}
           />
         )}
-        {workspaceTab !== 'media' && workspaceTab !== 'filmora' && (
+        {workspaceTab !== 'media' && workspaceTab !== 'weapons' && workspaceTab !== 'filmora' && (
         <EffectsPanel
           language={language}
           activeTab={(workspaceTab === 'filters' ? 'auto' : workspaceTab) as EffectsPanelTab}
@@ -9395,6 +9518,23 @@ export default function App() {
             });
             renderDirtyRef.current = true;
           }}
+          autoWeapon={autoWeapon}
+          onAutoWeaponChange={(patch) => {
+            setAutoWeapon((prev) => {
+              const playheadTime = videoRef.current?.currentTime ?? currentTime;
+              const next = normalizeAutoWeapon({
+                ...prev,
+                ...patch,
+                ...(!prev.enabled && patch.enabled ? { startTime: patch.startTime ?? playheadTime } : {}),
+              });
+              if (!prev.enabled && next.enabled) {
+                lastPoseInferenceTimeRef.current = Number.NaN;
+              }
+              return next;
+            });
+            renderDirtyRef.current = true;
+          }}
+          onAutoWeaponFireNow={handleAutoWeaponFireNow}
           backgroundChanger={backgroundChanger}
           onBackgroundChangerChange={(patch) => {
             setBackgroundChanger((prev) => ({ ...prev, ...patch }));

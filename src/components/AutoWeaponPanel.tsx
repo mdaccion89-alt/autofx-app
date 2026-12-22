@@ -1,0 +1,256 @@
+import { Crosshair, Flame, Loader2, CircleCheck, CircleAlert, Volume2 } from 'lucide-react';
+import type { AutoWeaponFireMode, AutoWeaponSelection, AutoWeaponSettings } from '../fx/autoWeaponTracker';
+
+interface AutoWeaponPanelProps {
+  settings: AutoWeaponSettings;
+  hasVideo: boolean;
+  poseAiStatus: 'idle' | 'loading' | 'ready' | 'error';
+  onChange: (patch: Partial<AutoWeaponSettings>) => void;
+  onFireNow: () => void;
+}
+
+const WEAPON_OPTIONS: Array<{ id: AutoWeaponSelection; label: string }> = [
+  { id: 'auto', label: 'Auto (Detectar tamaño del cañón)' },
+  { id: 'pistol9mm', label: 'Pistola 9mm' },
+  { id: 'acp45', label: 'Pistola .45 ACP' },
+  { id: 'revolver', label: 'Revólver .357' },
+  { id: 'smg', label: 'Subfusil SMG / MP5' },
+  { id: 'ar15', label: 'Rifle AR-15 / M4' },
+  { id: 'ak47', label: 'Rifle AK-47' },
+  { id: 'shotgun', label: 'Escopeta 12ga (Casquillo Rojo)' },
+  { id: 'sniper', label: 'Sniper / Francotirador' },
+  { id: 'sniper50', label: 'Sniper .50 Cal' },
+  { id: 'minigun', label: 'Minigun / Ametralladora' },
+  { id: 'silenced', label: 'Con Silenciador' },
+];
+
+const FIRE_MODES: Array<{ id: AutoWeaponFireMode; label: string }> = [
+  { id: 'auto', label: 'Automático' },
+  { id: 'burst', label: 'Ráfaga ×3' },
+  { id: 'single', label: 'Tiro a tiro' },
+  { id: 'manual', label: 'Manual (F)' },
+];
+
+export default function AutoWeaponPanel({
+  settings,
+  hasVideo,
+  poseAiStatus,
+  onChange,
+  onFireNow,
+}: AutoWeaponPanelProps) {
+  return (
+    <section className="mb-4 space-y-3 rounded-lg border border-amber-400/45 bg-gradient-to-br from-amber-950/35 via-night-900 to-night-950 p-3">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-200">
+            <Crosshair className="h-3.5 w-3.5 flex-shrink-0 text-amber-400" />
+            Auto-Detectar Arma y Disparar
+          </h3>
+          <p className="mt-0.5 text-[10px] leading-relaxed text-amber-100/70">
+            Sigue la mano y el cañón del arma en movimiento, dispara fogonazos reales y expulsa casquillos girando con gravedad.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={settings.enabled}
+          aria-label="Activar autodetección de arma"
+          disabled={!hasVideo}
+          onClick={() => onChange({ enabled: !settings.enabled })}
+          className={`relative mt-0.5 h-5 w-9 flex-shrink-0 rounded-full transition disabled:opacity-40 ${
+            settings.enabled ? 'bg-amber-400' : 'bg-night-600'
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
+              settings.enabled ? 'translate-x-4' : 'translate-x-0.5'
+            }`}
+          />
+        </button>
+      </div>
+
+      {/* AI tracking status */}
+      <div
+        className={`flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-[10px] ${
+          poseAiStatus === 'loading'
+            ? 'border-cyan-400/35 bg-cyan-500/10 text-cyan-100'
+            : poseAiStatus === 'ready'
+              ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-100'
+              : poseAiStatus === 'error'
+                ? 'border-red-400/35 bg-red-950/50 text-red-200'
+                : 'border-night-700 bg-night-900/70 text-gray-400'
+        }`}
+      >
+        {poseAiStatus === 'loading' ? (
+          <Loader2 className="h-3 w-3 flex-shrink-0 animate-spin" />
+        ) : poseAiStatus === 'ready' ? (
+          <CircleCheck className="h-3 w-3 flex-shrink-0" />
+        ) : poseAiStatus === 'error' ? (
+          <CircleAlert className="h-3 w-3 flex-shrink-0" />
+        ) : (
+          <Crosshair className="h-3 w-3 flex-shrink-0" />
+        )}
+        <span className="truncate">
+          {poseAiStatus === 'loading'
+            ? 'Cargando rastreo corporal e IA de arma…'
+            : poseAiStatus === 'ready'
+              ? 'Rastreo IA de mano y cañón listo'
+              : poseAiStatus === 'error'
+                ? 'Error cargando modelo de pose local'
+                : 'Activa el interruptor para rastrear el arma'}
+        </span>
+      </div>
+
+      {/* Instant manual fire trigger */}
+      <button
+        type="button"
+        disabled={!hasVideo}
+        onClick={() => {
+          if (!settings.enabled) onChange({ enabled: true });
+          onFireNow();
+        }}
+        className="flex w-full items-center justify-center gap-2 rounded-md bg-gradient-to-r from-orange-500 to-red-600 px-3 py-2 text-xs font-bold text-white shadow transition hover:from-orange-400 hover:to-red-500 active:scale-[0.98] disabled:opacity-40"
+      >
+        <Flame className="h-4 w-4" />
+        Disparar Ahora (Tecla F)
+      </button>
+
+      {/* Weapon selector */}
+      <label className="block space-y-1">
+        <span className="text-[10px] font-semibold text-gray-300">Tipo de Arma / Fogonazo</span>
+        <select
+          value={settings.weaponSelection}
+          onChange={(e) => onChange({ weaponSelection: e.target.value as AutoWeaponSelection })}
+          className="w-full rounded-md border border-night-600 bg-night-900 px-2 py-1.5 text-[11px] text-white outline-none focus:border-amber-400"
+        >
+          {WEAPON_OPTIONS.map((w) => (
+            <option key={w.id} value={w.id}>
+              {w.label}
+            </option>
+          ))}
+        </select>
+      </label>
+
+      {/* Fire mode selector */}
+      <div className="space-y-1">
+        <span className="text-[10px] font-semibold text-gray-300">Modo de Disparo</span>
+        <div className="grid grid-cols-2 gap-1">
+          {FIRE_MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => onChange({ fireMode: m.id })}
+              className={`rounded border px-2 py-1.5 text-[10px] font-semibold transition ${
+                settings.fireMode === m.id
+                  ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                  : 'border-night-700 bg-night-900 text-gray-400 hover:border-night-500 hover:text-white'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Hand preference */}
+      <div className="space-y-1">
+        <span className="text-[10px] font-semibold text-gray-300">Mano / Brazo que Sostiene el Arma</span>
+        <div className="grid grid-cols-3 gap-1">
+          {([
+            ['auto', 'Auto'],
+            ['right', 'Derecha'],
+            ['left', 'Izquierda'],
+          ] as const).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => onChange({ handPreference: id })}
+              className={`rounded border px-2 py-1 text-[10px] font-semibold transition ${
+                settings.handPreference === id
+                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                  : 'border-night-700 bg-night-900 text-gray-400 hover:text-white'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Sliders */}
+      <div className="space-y-2 rounded-md border border-night-700 bg-night-950/60 p-2.5">
+        <label className="block space-y-1">
+          <span className="flex justify-between text-[10px] text-gray-300">
+            <span>Cadencia (RPM)</span>
+            <span className="font-mono text-amber-200">{settings.fireRateRpm}</span>
+          </span>
+          <input
+            type="range"
+            min={60}
+            max={900}
+            step={15}
+            value={settings.fireRateRpm}
+            onChange={(e) => onChange({ fireRateRpm: Number(e.target.value) })}
+            className="w-full accent-amber-400"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="flex justify-between text-[10px] text-gray-300">
+            <span>Tamaño del Fogonazo</span>
+            <span className="font-mono text-amber-200">{Math.round(settings.muzzleScale * 100)}%</span>
+          </span>
+          <input
+            type="range"
+            min={0.5}
+            max={2.2}
+            step={0.05}
+            value={settings.muzzleScale}
+            onChange={(e) => onChange({ muzzleScale: Number(e.target.value) })}
+            className="w-full accent-amber-400"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="flex justify-between text-[10px] text-gray-300">
+            <span>Sensibilidad Detección Cañón</span>
+            <span className="font-mono text-cyan-200">{Math.round(settings.detectionSensitivity * 100)}%</span>
+          </span>
+          <input
+            type="range"
+            min={0.2}
+            max={1}
+            step={0.05}
+            value={settings.detectionSensitivity}
+            onChange={(e) => onChange({ detectionSensitivity: Number(e.target.value) })}
+            className="w-full accent-cyan-400"
+          />
+        </label>
+      </div>
+
+      {/* Real FX toggles */}
+      <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+        {([
+          ['shellCasings', 'Casquillos reales'],
+          ['relighting', 'Luz en rostro/ropa'],
+          ['smoke', 'Humo de cañón'],
+          ['tracers', 'Trazadores y chispas'],
+          ['soundEnabled', 'Sonido disparo'],
+          ['recoilKick', 'Retroceso cámara'],
+          ['showLockReticle', 'Mira de bloqueo'],
+        ] as Array<[keyof AutoWeaponSettings, string]>).map(([key, label]) => (
+          <label
+            key={key}
+            className="flex cursor-pointer items-center justify-between gap-1.5 rounded border border-night-700 bg-night-900/75 px-2 py-1.5 text-gray-200 hover:border-amber-400/40"
+          >
+            <span className="truncate">{key === 'soundEnabled' ? <span className="inline-flex items-center gap-1"><Volume2 className="h-3 w-3 text-emerald-300" />{label}</span> : label}</span>
+            <input
+              type="checkbox"
+              checked={Boolean(settings[key])}
+              onChange={(e) => onChange({ [key]: e.target.checked } as Partial<AutoWeaponSettings>)}
+              className="accent-amber-400"
+            />
+          </label>
+        ))}
+      </div>
+    </section>
+  );
+}
