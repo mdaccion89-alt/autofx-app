@@ -3,6 +3,7 @@ import { FaceLandmarker, FilesetResolver, ImageSegmenter, PoseLandmarker } from 
 import { AlertTriangle, Download, FolderOpen, Loader2, X, Plus, Trash2, Film, Music2, Image as ImageIcon, Check, RefreshCw, Maximize2, Minimize2, StepBack, StepForward, Pause, Play, Keyboard, ChevronLeft, ChevronRight } from 'lucide-react';
 import Header from './components/Header';
 import EffectsPanel, { type EffectsPanelTab } from './components/EffectsPanel';
+import { getAfterEffectsToolForShortcut, type AfterEffectsToolId } from './components/AfterEffectsToolsToolbar';
 import PlayerControls from './components/PlayerControls';
 import Timeline, { type TimelineAudioClip, type TimelineAudioTrack, type TimelineEffectClip, type VideoSegment } from './components/Timeline';
 import UploadZone from './components/UploadZone';
@@ -139,6 +140,7 @@ import {
   type EyeVfxMode,
   type VfxBlendMode,
   type VfxLayerOrder,
+  type VfxPaintStroke,
 } from './fx/vfx';
 import { getMuzzlePresetById, type MuzzlePreset500 } from './fx/muzzlePresets';
 import {
@@ -223,7 +225,7 @@ type ExportResolution = '720p' | '1080p' | '4k';
 type ProjectAspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 type ProjectMediaKind = 'video' | 'audio' | 'image';
 type AutoEditStyle = 'action' | 'zombie' | 'scifi';
-type WorkspaceTab = 'media' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma';
+type WorkspaceTab = 'media' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma' | 'tools';
 type AutoVfxStage = 'idle' | 'models' | 'tracking' | 'occlusion' | 'baking' | 'complete' | 'error';
 
 interface AutoVfxErrorState {
@@ -378,6 +380,12 @@ interface DraggingStudioEffect {
 interface ObjectRemovalDraft {
   pointerId: number;
   selection: ObjectRemovalSelection;
+  startPoint: { x: number; y: number };
+}
+
+interface PaintStrokeDraft {
+  pointerId: number;
+  stroke: VfxPaintStroke;
 }
 
 function usesMotionTracking(mark: VfxMark): boolean {
@@ -395,6 +403,73 @@ function isPointInPolygon(x: number, y: number, points: Array<{ x: number; y: nu
     if (crosses) inside = !inside;
   }
   return inside;
+}
+
+function getAfterEffectsMaskMode(tool: AfterEffectsToolId): ObjectRemovalSelection['mode'] | null {
+  if (tool === 'rectangleMask') return 'rectangle';
+  if (tool === 'roundedRectangleMask') return 'roundedRectangle';
+  if (tool === 'ellipseMask') return 'ellipse';
+  if (tool === 'polygonMask' || tool === 'pen') return 'polygon';
+  if (tool === 'starMask') return 'star';
+  return null;
+}
+
+function createMaskShapePoints(
+  mode: Exclude<ObjectRemovalSelection['mode'], 'brush'>,
+  start: { x: number; y: number },
+  end: { x: number; y: number },
+): Array<{ x: number; y: number }> {
+  const left = Math.min(start.x, end.x);
+  const right = Math.max(start.x, end.x);
+  const top = Math.min(start.y, end.y);
+  const bottom = Math.max(start.y, end.y);
+  const centerX = (left + right) / 2;
+  const centerY = (top + bottom) / 2;
+  const width = Math.max(1, right - left);
+  const height = Math.max(1, bottom - top);
+  if (mode === 'rectangle') return [{ x: left, y: top }, { x: right, y: bottom }];
+  if (mode === 'ellipse') {
+    return Array.from({ length: 36 }, (_, index) => {
+      const angle = index / 36 * Math.PI * 2;
+      return { x: centerX + Math.cos(angle) * width / 2, y: centerY + Math.sin(angle) * height / 2 };
+    });
+  }
+  if (mode === 'roundedRectangle') {
+    const radius = Math.min(width, height) * 0.18;
+    const corners = [
+      { x: right - radius, y: top + radius, start: -Math.PI / 2 },
+      { x: right - radius, y: bottom - radius, start: 0 },
+      { x: left + radius, y: bottom - radius, start: Math.PI / 2 },
+      { x: left + radius, y: top + radius, start: Math.PI },
+    ];
+    return corners.flatMap((corner) => Array.from({ length: 6 }, (_, index) => {
+      const angle = corner.start + index / 5 * Math.PI / 2;
+      return { x: corner.x + Math.cos(angle) * radius, y: corner.y + Math.sin(angle) * radius };
+    }));
+  }
+  const vertexCount = mode === 'star' ? 10 : 6;
+  return Array.from({ length: vertexCount }, (_, index) => {
+    const angle = -Math.PI / 2 + index / vertexCount * Math.PI * 2;
+    const inner = mode === 'star' && index % 2 === 1 ? 0.46 : 1;
+    return { x: centerX + Math.cos(angle) * width / 2 * inner, y: centerY + Math.sin(angle) * height / 2 * inner };
+  });
+}
+
+function createShapeOverlay(tool: AfterEffectsToolId): VfxMark['pngOverlay'] | null {
+  const width = 200;
+  const height = 150;
+  const shape = tool === 'roundedRectangle'
+    ? '<rect x="4" y="4" width="192" height="142" rx="28" />'
+    : tool === 'ellipse'
+      ? '<ellipse cx="100" cy="75" rx="94" ry="69" />'
+      : tool === 'polygon'
+        ? '<polygon points="100,4 190,54 156,146 44,146 10,54" />'
+        : tool === 'star'
+          ? '<polygon points="100,4 122,52 174,58 136,94 146,146 100,120 54,146 64,94 26,58 78,52" />'
+          : '<rect x="4" y="4" width="192" height="142" />';
+  const styledShape = shape.replace(/\s\/>$/, ' fill="#22d3ee" fill-opacity="0.16" stroke="#67e8f9" stroke-width="5" stroke-linejoin="round"/>');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${styledShape}</svg>`;
+  return { dataUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`, width, height, name: `Shape: ${tool}` };
 }
 
 function mapVideoPointToRender(x: number, y: number, transform: DOMMatrix): { x: number; y: number } {
@@ -1067,6 +1142,18 @@ export default function App() {
   const faceTrackersRef = useRef(new Map<number, { faceX: number; faceY: number; landmarkIndex: number }>());
   const latestFaceTargetsRef = useRef(new Map<number, FaceVfxTarget>());
   const objectRemovalDraftRef = useRef<ObjectRemovalDraft | null>(null);
+  const paintStrokeDraftRef = useRef<PaintStrokeDraft | null>(null);
+  const cloneStampSourceRef = useRef<{ x: number; y: number } | null>(null);
+  const pendingPuppetPinKindRef = useRef<NonNullable<VfxMark['puppetPin']>['kind']>('position');
+  const pendingRotoToolRef = useRef<NonNullable<VfxMark['rotoMode']> | null>(null);
+  const panBehindDragRef = useRef<{ id: number; pointerId: number; startX: number; startY: number; offsetX: number; offsetY: number } | null>(null);
+  const previewToolGestureRef = useRef<{
+    pointerId: number;
+    tool: AfterEffectsToolId;
+    clientX: number;
+    clientY: number;
+    initialViewport: { x: number; y: number; zoom: number; rotation: number };
+  } | null>(null);
   const titlePlacementArmedRef = useRef(false);
   const pendingTitleRef = useRef<VfxTitle | null>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
@@ -1103,7 +1190,7 @@ export default function App() {
   const [isMediaBinDragOver, setIsMediaBinDragOver] = useState(false);
   const [isPreviewDragOver, setIsPreviewDragOver] = useState(false);
   const [isMediaBinCollapsed, setIsMediaBinCollapsed] = useState(false);
-  const [workspaceTab, setWorkspaceTab] = useState<'media' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma'>('media');
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('media');
   const [mediaBinMessage, setMediaBinMessage] = useState('');
   const [videoName, setVideoName] = useState('');
   const [isPlaying, setIsPlaying] = useState(false);
@@ -1157,6 +1244,7 @@ export default function App() {
   });
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeVfx, setActiveVfx] = useState<VfxId | null>(null);
+  const [activeEditorTool, setActiveEditorTool] = useState<AfterEffectsToolId>('selection');
   const [automaticEffectIntegration, setAutomaticEffectIntegration] = useState(true);
   const [muzzleRelightingEnabled, setMuzzleRelightingEnabled] = useState(true);
   const [titlePlacementArmed, setTitlePlacementArmed] = useState(false);
@@ -1224,6 +1312,7 @@ export default function App() {
   const [viewerPan, setViewerPan] = useState({ x: 0, y: 0 });
   const viewerPanRef = useRef({ x: 0, y: 0 });
   viewerPanRef.current = viewerPan;
+  const [viewerRotation, setViewerRotation] = useState(0);
   const [viewerPanMode, setViewerPanMode] = useState(false);
   const viewerPanModeRef = useRef(false);
   viewerPanModeRef.current = viewerPanMode;
@@ -1275,6 +1364,7 @@ export default function App() {
   const handleResetViewerView = useCallback(() => {
     setViewerZoom(1);
     setViewerPan({ x: 0, y: 0 });
+    setViewerRotation(0);
     setViewerPanMode(false);
   }, []);
   const captureOnionFrame = useCallback(() => {
@@ -4973,6 +5063,9 @@ export default function App() {
         ...(activeVfx === 'squibHit' || activeVfx === 'arterialPump' || activeVfx === 'pumpedBlood' || activeVfx === 'blood' ? { burstX: normalizedX, burstY: normalizedY } : {}),
         ...(objectRemoval ? { objectRemoval } : {}),
         ...(pngOverlay ? { pngOverlay } : {}),
+        ...(activeVfx === 'cloneScene' && pendingRotoToolRef.current
+          ? { rotoMode: pendingRotoToolRef.current, rotoAnchorX: normalizedX, rotoAnchorY: normalizedY }
+          : {}),
         motionTrack: shouldMotionTrack && !bodyAnchor,
         realisticBlend: automaticEffectIntegration,
         ...(faceAnchor ? { faceAnchor } : {}),
@@ -5056,6 +5149,7 @@ export default function App() {
         pendingPngOverlayRef.current = null;
         setActiveVfx(null);
       }
+      if (pendingRotoToolRef.current) pendingRotoToolRef.current = null;
     },
     [activeBurstMode, activeEyeVfxMode, activeFiringAngle, activeHollywoodPreset, activeVfx, activeWeapon, automaticEffectIntegration, duration, motionTrackEnabled, pendingTelekinesis, selectedMuzzlePresetId],
   );
@@ -6115,6 +6209,22 @@ export default function App() {
     if (!canvas || !preview) return null;
     const rect = preview.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
+    if (Math.abs(viewerRotation) > 0.001) {
+      const baseWidth = previewDisplaySize?.width ?? canvas.width;
+      const baseHeight = previewDisplaySize?.height ?? canvas.height;
+      const dx = clientX - (rect.left + rect.width / 2);
+      const dy = clientY - (rect.top + rect.height / 2);
+      const radians = viewerRotation * Math.PI / 180;
+      const cosine = Math.cos(radians);
+      const sine = Math.sin(radians);
+      const zoom = Math.max(0.01, viewerZoomRef.current);
+      const unrotatedX = (dx * cosine + dy * sine) / zoom + baseWidth / 2;
+      const unrotatedY = (-dx * sine + dy * cosine) / zoom + baseHeight / 2;
+      return {
+        x: Math.max(0, Math.min(canvas.width, unrotatedX / baseWidth * canvas.width)),
+        y: Math.max(0, Math.min(canvas.height, unrotatedY / baseHeight * canvas.height)),
+      };
+    }
     return {
       x: Math.max(0, Math.min(canvas.width, ((clientX - rect.left) / rect.width) * canvas.width)),
       y: Math.max(0, Math.min(canvas.height, ((clientY - rect.top) / rect.height) * canvas.height)),
@@ -6597,13 +6707,14 @@ export default function App() {
     return null;
   };
 
-  const beginMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
+  const beginMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>, forcedMode?: DraggingMark['mode']) => {
     if (pendingKeyframePathRef.current || chromaEyedropperActiveRef.current || isAutoEditing || isExporting || event.button !== 0) return;
     const point = canvasPointWithoutCamera(event.clientX, event.clientY);
     if (!point) return;
     const hit = findMarkAtPoint(point.x, point.y);
     if (!hit) return;
-    const { mark, mode } = hit;
+    const { mark } = hit;
+    const mode = forcedMode ?? hit.mode;
 
     const currentTime = videoRef.current?.currentTime ?? mark.time;
     const transform = getVfxMarkTransformAtTime(mark, currentTime);
@@ -6651,6 +6762,91 @@ export default function App() {
     setActiveVfx(null);
     setSelectedVfxMarkId(null);
     setSelectedStudioEffectId(null);
+  };
+
+  const selectAfterEffectsTool = (tool: AfterEffectsToolId) => {
+    setActiveEditorTool(tool);
+    pendingPngOverlayRef.current = null;
+    pendingRotoToolRef.current = null;
+    if (tool !== 'cloneStamp') cloneStampSourceRef.current = null;
+    if (tool !== 'hand') setViewerPanMode(false);
+
+    if (tool === 'horizontalType' || tool === 'verticalType') {
+      armTitlePlacement({
+        preset: 'lowerThird',
+        text: 'TEXTO',
+        subtitle: '',
+        fontStyle: 'clean',
+        color: '#ffffff',
+        accentColor: '#e879f9',
+        animation: 'fade',
+        fontSize: 48,
+        shadow: true,
+        duration: 4.5,
+      });
+      return;
+    }
+
+    if (tool === 'hand' || tool === 'zoom' || tool === 'rotation' || tool === 'orbitCamera' || tool === 'trackXYCamera' || tool === 'trackZCamera' || tool === 'panBehind' || tool === 'selection') {
+      titlePlacementArmedRef.current = false;
+      pendingTitleRef.current = null;
+      setTitlePlacementArmed(false);
+      setActiveVfx(null);
+      if (tool === 'hand') setViewerPanMode(true);
+      return;
+    }
+
+    const maskMode = getAfterEffectsMaskMode(tool);
+    if (maskMode) {
+      setObjectRemovalMode(maskMode === 'brush' ? 'brush' : 'rectangle');
+      setActiveVfx('objectRemoval');
+      return;
+    }
+
+    if (tool === 'rectangle' || tool === 'roundedRectangle' || tool === 'ellipse' || tool === 'polygon' || tool === 'star') {
+      pendingPngOverlayRef.current = createShapeOverlay(tool);
+      setActiveVfx('pngOverlay');
+      return;
+    }
+
+    if (tool === 'pen' && selectedVfxMarkIdRef.current !== null) {
+      armSelectedMarkKeyframePath();
+      setActiveVfx(null);
+      return;
+    }
+    if (tool === 'addVertex' || tool === 'deleteVertex' || tool === 'convertVertex') {
+      setActiveVfx(null);
+      return;
+    }
+    if (tool === 'pen') {
+      setActiveVfx('objectRemoval');
+      return;
+    }
+
+    if (tool === 'brush' || tool === 'cloneStamp' || tool === 'eraser') {
+      setActiveVfx('paintStroke');
+      return;
+    }
+
+    if (tool === 'rotoBrush' || tool === 'refineEdge') {
+      pendingRotoToolRef.current = tool;
+      setActiveVfx('cloneScene');
+      return;
+    }
+
+    if (tool === 'puppetPositionPin' || tool === 'puppetStarch' || tool === 'puppetOverlap' || tool === 'puppetBendPin') {
+      pendingPuppetPinKindRef.current = tool === 'puppetStarch'
+        ? 'starch'
+        : tool === 'puppetOverlap'
+          ? 'overlap'
+          : tool === 'puppetBendPin'
+            ? 'bend'
+            : 'position';
+      setActiveVfx('puppetPin');
+      return;
+    }
+
+    setActiveVfx(null);
   };
 
   const updateMarkDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -6889,7 +7085,7 @@ export default function App() {
   };
 
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (event.button === 1 || (viewerPanModeRef.current && event.button === 0 && viewerZoomRef.current > 1.01)) {
+    if (event.button === 1 || (viewerPanModeRef.current && activeEditorTool !== 'hand' && event.button === 0 && viewerZoomRef.current > 1.01)) {
       event.preventDefault();
       viewerPanDragRef.current = {
         pointerId: event.pointerId,
@@ -6899,6 +7095,122 @@ export default function App() {
         startPanY: viewerPanRef.current.y,
       };
       suppressCanvasClickRef.current = true;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+    if (activeEditorTool === 'hand' || activeEditorTool === 'orbitCamera' || activeEditorTool === 'trackXYCamera' || activeEditorTool === 'trackZCamera') {
+      if (event.button !== 0) return;
+      previewToolGestureRef.current = {
+        pointerId: event.pointerId,
+        tool: activeEditorTool,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        initialViewport: { x: viewerPanRef.current.x, y: viewerPanRef.current.y, zoom: viewerZoomRef.current, rotation: viewerRotation },
+      };
+      suppressCanvasClickRef.current = true;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+    if (activeEditorTool === 'zoom') {
+      if (event.button !== 0) return;
+      handleViewerZoomChange(viewerZoomRef.current + (event.altKey ? -0.5 : 0.5));
+      suppressCanvasClickRef.current = true;
+      event.preventDefault();
+      window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+      return;
+    }
+    if (activeEditorTool === 'rotation') {
+      beginMarkDrag(event, 'rotate');
+      return;
+    }
+    if (activeEditorTool === 'panBehind') {
+      if (event.button !== 0) return;
+      const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+      if (!point) return;
+      const selected = marksRef.current.find((mark) => mark.id === selectedVfxMarkIdRef.current);
+      const hit = selected ? null : findMarkAtPoint(point.x, point.y);
+      const mark = selected ?? hit?.mark;
+      if (!mark) return;
+      panBehindDragRef.current = {
+        id: mark.id,
+        pointerId: event.pointerId,
+        startX: point.x,
+        startY: point.y,
+        offsetX: mark.anchorOffsetX ?? 0,
+        offsetY: mark.anchorOffsetY ?? 0,
+      };
+      setSelectedVfxMarkId(mark.id);
+      setSelectedStudioEffectId(null);
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+    if (activeEditorTool === 'brush' || activeEditorTool === 'cloneStamp' || activeEditorTool === 'eraser') {
+      const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+      if (!point || isAutoEditing || isExporting || event.button !== 0) return;
+      if (activeEditorTool === 'cloneStamp' && event.altKey) {
+        cloneStampSourceRef.current = point;
+        suppressCanvasClickRef.current = true;
+        event.preventDefault();
+        return;
+      }
+      const mode: VfxPaintStroke['mode'] = activeEditorTool === 'brush' ? 'brush' : activeEditorTool === 'cloneStamp' ? 'cloneStamp' : 'eraser';
+      const source = cloneStampSourceRef.current ?? { x: point.x - 42, y: point.y - 42 };
+      paintStrokeDraftRef.current = {
+        pointerId: event.pointerId,
+        stroke: {
+          mode,
+          points: [point],
+          radius: 9,
+          color: '#ef4444',
+          ...(mode === 'cloneStamp' ? { sourceOffsetX: point.x - source.x, sourceOffsetY: point.y - source.y } : {}),
+        },
+      };
+      suppressCanvasClickRef.current = true;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+    if (activeEditorTool === 'puppetPositionPin' || activeEditorTool === 'puppetStarch' || activeEditorTool === 'puppetOverlap' || activeEditorTool === 'puppetBendPin') {
+      const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+      const video = videoRef.current;
+      if (!point || !video || isAutoEditing || isExporting || event.button !== 0) return;
+      const time = video.currentTime;
+      const mark: VfxMark = {
+        id: ++vfxIdCounter.current,
+        vfx: 'puppetPin',
+        x: point.x,
+        y: point.y,
+        time,
+        duration: Math.max(0.2, (Number.isFinite(video.duration) ? video.duration : duration) - time),
+        keyframes: [{ time, x: point.x, y: point.y, scale: 1, rotation: 0 }],
+        puppetPin: { kind: pendingPuppetPinKindRef.current, restX: point.x, restY: point.y },
+      };
+      setVfxMarks((previous) => [...previous, mark]);
+      setSelectedVfxMarkId(mark.id);
+      setSelectedStudioEffectId(null);
+      setSelectedSegmentId(null);
+      setSelectedAudioClipId(null);
+      draggingMarkRef.current = {
+        id: mark.id,
+        pointerId: event.pointerId,
+        mode: 'move',
+        pointerStartX: point.x,
+        pointerStartY: point.y,
+        markStartX: point.x,
+        markStartY: point.y,
+        markStartScale: 1,
+        pointerStartDistance: 1,
+        markStartRotation: 0,
+        rotationPointerStartAngle: 0,
+        faceOffsetStartX: 0,
+        faceOffsetStartY: 0,
+        bodyOffsetStartX: 0,
+        bodyOffsetStartY: 0,
+      };
+      suppressCanvasClickRef.current = true;
+      event.preventDefault();
       event.currentTarget.setPointerCapture(event.pointerId);
       return;
     }
@@ -6944,6 +7256,75 @@ export default function App() {
       }
     }
     if (beginStudioEffectDrag(event)) return;
+    if (activeEditorTool === 'addVertex' || activeEditorTool === 'deleteVertex' || activeEditorTool === 'convertVertex') {
+      const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+      const mark = marksRef.current.find((candidate) => candidate.id === selectedVfxMarkIdRef.current);
+      if (point && mark?.objectRemoval && mark.objectRemoval.mode !== 'brush' && mark.objectRemoval.points.length > 0) {
+        const selection = mark.objectRemoval;
+        const points = [...selection.points];
+        const smoothPoints = [...(selection.smoothPoints ?? [])];
+        if (activeEditorTool === 'addVertex' && points.length >= 2) {
+          let closestSegment = 0;
+          let closestDistance = Number.POSITIVE_INFINITY;
+          for (let index = 0; index < points.length; index += 1) {
+            const first = points[index]!;
+            const second = points[(index + 1) % points.length]!;
+            const dx = second.x - first.x;
+            const dy = second.y - first.y;
+            const denominator = dx * dx + dy * dy || 1;
+            const ratio = Math.max(0, Math.min(1, ((point.x - first.x) * dx + (point.y - first.y) * dy) / denominator));
+            const distance = Math.hypot(point.x - (first.x + ratio * dx), point.y - (first.y + ratio * dy));
+            if (distance < closestDistance) { closestDistance = distance; closestSegment = index; }
+          }
+          const insertIndex = closestSegment + 1;
+          points.splice(insertIndex, 0, point);
+          smoothPoints.splice(0, smoothPoints.length, ...smoothPoints.map((index) => index >= insertIndex ? index + 1 : index));
+        } else {
+          const closestIndex = points.reduce((best, candidate, index) =>
+            Math.hypot(point.x - candidate.x, point.y - candidate.y) < Math.hypot(point.x - points[best]!.x, point.y - points[best]!.y) ? index : best, 0);
+          if (activeEditorTool === 'deleteVertex' && points.length > 3) {
+            points.splice(closestIndex, 1);
+            smoothPoints.splice(0, smoothPoints.length, ...smoothPoints.filter((index) => index !== closestIndex).map((index) => index > closestIndex ? index - 1 : index));
+          } else if (activeEditorTool === 'convertVertex') {
+            const smoothIndex = smoothPoints.indexOf(closestIndex);
+            if (smoothIndex >= 0) smoothPoints.splice(smoothIndex, 1);
+            else smoothPoints.push(closestIndex);
+          }
+        }
+        setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id
+          ? { ...candidate, objectRemoval: { ...selection, points, smoothPoints } }
+          : candidate));
+      } else if (point && mark && activeEditorTool === 'addVertex') {
+        const time = videoRef.current?.currentTime ?? mark.time;
+        const transform = getVfxMarkTransformAtTime(mark, time);
+        setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id
+          ? upsertVfxMarkKeyframe(candidate, { time, x: point.x, y: point.y, scale: transform.scale, rotation: transform.rotation, affine: transform.affine })
+          : candidate));
+      } else if (mark && activeEditorTool === 'deleteVertex') {
+        const frames = mark.keyframes?.length ? [...mark.keyframes] : normalizeVfxMarkKeyframes(mark).keyframes ?? [];
+        if (frames.length > 1) {
+          const time = videoRef.current?.currentTime ?? mark.time;
+          const removable = frames.map((frame, index) => ({ frame, index }))
+            .filter(({ frame }) => frame.time > mark.time + 1 / 120)
+            .sort((a, b) => Math.abs(a.frame.time - time) - Math.abs(b.frame.time - time))[0];
+          if (removable) {
+            frames.splice(removable.index, 1);
+            setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id
+              ? { ...candidate, keyframes: frames, keyframeMode: frames.length > 1 }
+              : candidate));
+          }
+        }
+      } else if (mark && activeEditorTool === 'convertVertex' && mark.keyframePath) {
+        setVfxMarks((previous) => previous.map((candidate) => candidate.id === mark.id && candidate.keyframePath
+          ? { ...candidate, keyframePath: { ...candidate.keyframePath, easing: candidate.keyframePath.easing === 'linear' ? 'easeInOut' : 'linear' } }
+          : candidate));
+      }
+      event.preventDefault();
+      suppressCanvasClickRef.current = true;
+      window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+      renderDirtyRef.current = true;
+      return;
+    }
     if (titlePlacementArmedRef.current) {
       if (isAutoEditing || isExporting || event.button !== 0) return;
       const point = canvasPointWithoutCamera(event.clientX, event.clientY);
@@ -6958,7 +7339,8 @@ export default function App() {
         y: point.y,
         time: video.currentTime,
         scale: 1,
-        keyframes: [{ time: video.currentTime, x: point.x, y: point.y, scale: 1, rotation: 0 }],
+        rotation: activeEditorTool === 'verticalType' ? 90 : 0,
+        keyframes: [{ time: video.currentTime, x: point.x, y: point.y, scale: 1, rotation: activeEditorTool === 'verticalType' ? 90 : 0 }],
         title: { ...title, duration: Math.max(0.2, Math.min(title.duration, availableDuration)) },
         realisticBlend: automaticEffectIntegrationRef.current,
         motionTrack: false,
@@ -7002,19 +7384,38 @@ export default function App() {
     const point = canvasPointWithoutCamera(event.clientX, event.clientY);
     if (!point) return;
     event.preventDefault();
+    const mode = getAfterEffectsMaskMode(activeEditorTool) ?? objectRemovalMode;
     const selection: ObjectRemovalSelection = {
-      mode: objectRemovalMode,
-      points: objectRemovalMode === 'brush' ? [point] : [point, point],
+      mode,
+      points: mode === 'brush' || activeEditorTool === 'pen'
+        ? [point]
+        : mode === 'rectangle'
+          ? [point, point]
+          : createMaskShapePoints(mode, point, point),
       radius: objectRemovalBrushSize / 2,
       feather: Math.max(3, objectRemovalBrushSize * 0.12),
     };
-    const draft = { pointerId: event.pointerId, selection };
+    const draft = { pointerId: event.pointerId, selection, startPoint: point };
     objectRemovalDraftRef.current = draft;
     setObjectRemovalDraft(draft);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const handleCanvasPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const viewportGesture = previewToolGestureRef.current;
+    if (viewportGesture?.pointerId === event.pointerId) {
+      const deltaX = event.clientX - viewportGesture.clientX;
+      const deltaY = event.clientY - viewportGesture.clientY;
+      const initial = viewportGesture.initialViewport;
+      if (viewportGesture.tool === 'hand' || viewportGesture.tool === 'trackXYCamera') {
+        setViewerPan(clampViewerPan(initial.zoom, { x: initial.x + deltaX, y: initial.y + deltaY }));
+      } else if (viewportGesture.tool === 'orbitCamera') {
+        setViewerRotation(initial.rotation + deltaX * 0.25);
+      } else {
+        handleViewerZoomChange(Math.max(1, Math.min(5, initial.zoom * Math.exp(-deltaY * 0.01))));
+      }
+      return;
+    }
     const panDrag = viewerPanDragRef.current;
     if (panDrag && panDrag.pointerId === event.pointerId) {
       event.preventDefault();
@@ -7024,9 +7425,30 @@ export default function App() {
       }));
       return;
     }
+    const panBehindDrag = panBehindDragRef.current;
+    if (panBehindDrag?.pointerId === event.pointerId) {
+      const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+      if (!point) return;
+      setVfxMarks((previous) => previous.map((mark) => mark.id === panBehindDrag.id
+        ? { ...mark, anchorOffsetX: panBehindDrag.offsetX + point.x - panBehindDrag.startX, anchorOffsetY: panBehindDrag.offsetY + point.y - panBehindDrag.startY }
+        : mark));
+      renderDirtyRef.current = true;
+      return;
+    }
     if (mochaDrawModeRef.current) {
       mochaCursorPointRef.current = canvasPoint(event.clientX, event.clientY);
       renderDirtyRef.current = true;
+      return;
+    }
+    const paintDraft = paintStrokeDraftRef.current;
+    if (paintDraft?.pointerId === event.pointerId) {
+      const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+      if (!point) return;
+      const previous = paintDraft.stroke.points[paintDraft.stroke.points.length - 1];
+      if (Math.hypot(point.x - previous.x, point.y - previous.y) >= 2) {
+        paintDraft.stroke.points.push(point);
+        renderDirtyRef.current = true;
+      }
       return;
     }
     if (draggingStudioEffectRef.current?.pointerId === event.pointerId) {
@@ -7071,7 +7493,9 @@ export default function App() {
     if (!point) return;
     let points: Array<{ x: number; y: number }>;
     if (draft.selection.mode === 'rectangle') {
-      points = [draft.selection.points[0], point];
+      points = [draft.startPoint, point];
+    } else if (draft.selection.mode !== 'brush' && activeEditorTool !== 'pen') {
+      points = createMaskShapePoints(draft.selection.mode, draft.startPoint, point);
     } else {
       const previous = draft.selection.points[draft.selection.points.length - 1];
       points = Math.hypot(point.x - previous.x, point.y - previous.y) >= 3
@@ -7084,9 +7508,53 @@ export default function App() {
   };
 
   const handleCanvasPointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (previewToolGestureRef.current?.pointerId === event.pointerId) {
+      previewToolGestureRef.current = null;
+      window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+      return;
+    }
     if (viewerPanDragRef.current?.pointerId === event.pointerId) {
       viewerPanDragRef.current = null;
       window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+      return;
+    }
+    if (panBehindDragRef.current?.pointerId === event.pointerId) {
+      panBehindDragRef.current = null;
+      window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+      return;
+    }
+    const paintDraft = paintStrokeDraftRef.current;
+    if (paintDraft?.pointerId === event.pointerId) {
+      const point = canvasPointWithoutCamera(event.clientX, event.clientY);
+      const points = [...paintDraft.stroke.points];
+      const last = points[points.length - 1];
+      if (point && last && Math.hypot(point.x - last.x, point.y - last.y) >= 1) points.push(point);
+      const video = videoRef.current;
+      paintStrokeDraftRef.current = null;
+      if (video && hasVideo && points.length > 0) {
+        const time = video.currentTime;
+        const origin = points[0];
+        const mark: VfxMark = {
+          id: ++vfxIdCounter.current,
+          vfx: 'paintStroke',
+          x: origin.x,
+          y: origin.y,
+          time,
+          duration: Math.max(0.2, (Number.isFinite(video.duration) ? video.duration : duration) - time),
+          scale: 1,
+          keyframes: [{ time, x: origin.x, y: origin.y, scale: 1, rotation: 0 }],
+          paintStroke: { ...paintDraft.stroke, points },
+        };
+        setVfxMarks((previous) => [...previous, mark]);
+        setSelectedVfxMarkId(mark.id);
+        setSelectedStudioEffectId(null);
+        setSelectedSegmentId(null);
+        setSelectedAudioClipId(null);
+      }
+      renderDirtyRef.current = true;
+      suppressCanvasClickRef.current = true;
+      window.setTimeout(() => { suppressCanvasClickRef.current = false; }, 50);
+      event.preventDefault();
       return;
     }
     if (draggingStudioEffectRef.current?.pointerId === event.pointerId) {
@@ -7114,15 +7582,27 @@ export default function App() {
     }
     const point = canvasPointWithoutCamera(event.clientX, event.clientY);
     let selection = draft.selection;
-    if (point) {
-      selection = selection.mode === 'rectangle'
-        ? { ...selection, points: [selection.points[0], point] }
-        : { ...selection, points: [...selection.points, point] };
+    if (point && selection.mode === 'rectangle') {
+      selection = { ...selection, points: [draft.startPoint, point] };
+    } else if (point && selection.mode !== 'brush' && activeEditorTool !== 'pen') {
+      selection = { ...selection, points: createMaskShapePoints(selection.mode, draft.startPoint, point) };
+    } else if (point) {
+      const last = selection.points[selection.points.length - 1];
+      if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= 1) {
+        selection = { ...selection, points: [...selection.points, point] };
+      }
     }
     objectRemovalDraftRef.current = null;
     setObjectRemovalDraft(null);
-    if (selection.mode === 'rectangle') {
-      if (selection.points.length < 2 || Math.abs(selection.points[1].x - selection.points[0].x) < 4 || Math.abs(selection.points[1].y - selection.points[0].y) < 4) return;
+    if (selection.mode !== 'brush') {
+      if (selection.mode === 'rectangle' && (selection.points.length < 2 || Math.abs(selection.points[1].x - selection.points[0].x) < 4 || Math.abs(selection.points[1].y - selection.points[0].y) < 4)) return;
+      const bounds = selection.points.reduce((result, item) => ({
+        left: Math.min(result.left, item.x),
+        right: Math.max(result.right, item.x),
+        top: Math.min(result.top, item.y),
+        bottom: Math.max(result.bottom, item.y),
+      }), { left: Number.POSITIVE_INFINITY, right: Number.NEGATIVE_INFINITY, top: Number.POSITIVE_INFINITY, bottom: Number.NEGATIVE_INFINITY });
+      if (bounds.right - bounds.left < 4 || bounds.bottom - bounds.top < 4) return;
     }
     const minX = Math.min(...selection.points.map((item) => item.x));
     const maxX = Math.max(...selection.points.map((item) => item.x));
@@ -7142,8 +7622,21 @@ export default function App() {
   };
 
   const handleCanvasPointerCancel = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (previewToolGestureRef.current?.pointerId === event.pointerId) {
+      previewToolGestureRef.current = null;
+      return;
+    }
     if (viewerPanDragRef.current?.pointerId === event.pointerId) {
       viewerPanDragRef.current = null;
+      return;
+    }
+    if (panBehindDragRef.current?.pointerId === event.pointerId) {
+      panBehindDragRef.current = null;
+      return;
+    }
+    if (paintStrokeDraftRef.current?.pointerId === event.pointerId) {
+      paintStrokeDraftRef.current = null;
+      renderDirtyRef.current = true;
       return;
     }
     if (draggingStudioEffectRef.current?.pointerId === event.pointerId) {
@@ -7962,6 +8455,13 @@ export default function App() {
       }
       if (typing || event.repeat) return;
 
+      const toolShortcut = getAfterEffectsToolForShortcut(event, activeEditorTool);
+      if (toolShortcut) {
+        event.preventDefault();
+        selectAfterEffectsTool(toolShortcut);
+        return;
+      }
+
       if (command && key === 's') {
         event.preventDefault();
         void handleSaveProject();
@@ -8011,9 +8511,9 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    deleteSelectedItem, deleteSelectedSegment, handleSaveProject, isShortcutsOpen, redoEdit, selectedAudioClipId,
+    activeEditorTool, deleteSelectedItem, deleteSelectedSegment, handleSaveProject, isShortcutsOpen, redoEdit, selectedAudioClipId,
     selectedSegmentId, selectedVfxMarkId, splitAtPlayhead, startTimelinePlayback,
-    stepFrame, stopTimelinePlayback, toggleFullscreen, togglePlay, undoEdit, cancelMochaDrawQuad,
+    stepFrame, stopTimelinePlayback, toggleFullscreen, togglePlay, undoEdit, cancelMochaDrawQuad, selectAfterEffectsTool,
   ]);
 
   const editDuration = segments.reduce((total, segment) => total + getSegmentEditDuration(segment), 0);
@@ -8390,7 +8890,7 @@ export default function App() {
             <>
               <nav className="flex h-11 flex-shrink-0 items-stretch gap-0.5 overflow-x-auto border-b border-night-700 px-1.5" aria-label="Paneles principales">
                 {([
-                  ['media', 'Medios'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'Efectos (LUTs)'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'],
+                  ['media', 'Medios'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'Efectos (LUTs)'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'], ['tools', 'Herramientas'],
                 ] as Array<[WorkspaceTab, string]>).map(([tab, label]) => (
                   <button key={tab} type="button" onClick={() => changeWorkspaceTab(tab)} aria-pressed={workspaceTab === tab} className={`min-w-fit flex-1 whitespace-nowrap border-b-2 px-2 text-[10px] font-semibold transition ${workspaceTab === tab ? 'border-neon-cyan bg-neon-cyan/10 text-cyan-100' : 'border-transparent text-gray-500 hover:bg-night-800 hover:text-gray-200'}`}>
                     {label}
@@ -8494,6 +8994,8 @@ export default function App() {
         <EffectsPanel
           language={language}
           activeTab={(workspaceTab === 'filters' ? 'auto' : workspaceTab) as EffectsPanelTab}
+          activeEditorTool={activeEditorTool}
+          onEditorToolChange={selectAfterEffectsTool}
           autoEditStyle={autoEditStyle}
           onAutoEditStyleChange={setAutoEditStyle}
           hasVideo={hasVideo && !!duration}
@@ -9115,16 +9617,16 @@ export default function App() {
                     return;
                   }
                   if (isAutoEditing || isExporting) return;
-                  if (activeVfx && activeVfx !== 'objectRemoval' && activeVfx !== 'title') addVfxMark(e.clientX, e.clientY);
+                  if (activeVfx && activeVfx !== 'objectRemoval' && activeVfx !== 'title' && activeVfx !== 'paintStroke' && activeVfx !== 'puppetPin') addVfxMark(e.clientX, e.clientY);
                 }}
                 style={{
                   ...(previewDisplaySize ? { width: `${previewDisplaySize.width}px`, height: `${previewDisplaySize.height}px` } : {}),
-                  transform: `translate(${viewerPan.x}px, ${viewerPan.y}px) scale(${viewerZoom})`,
+                  transform: `translate(${viewerPan.x}px, ${viewerPan.y}px) scale(${viewerZoom}) rotate(${viewerRotation}deg)`,
                   transformOrigin: 'center center',
                 }}
                 className={`max-h-full max-w-full rounded-lg shadow-neon-sm ${
                   hasVideo ? 'block' : 'hidden'
-                } touch-none ${viewerPanMode && viewerZoom > 1.01 ? 'cursor-grab active:cursor-grabbing' : mochaDrawMode || objectRemovalDraft || titlePlacementArmed || bulletBloodArmed || firePinArmed ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
+                } touch-none ${activeEditorTool === 'hand' || activeEditorTool === 'orbitCamera' || activeEditorTool === 'trackXYCamera' || activeEditorTool === 'trackZCamera' || (viewerPanMode && viewerZoom > 1.01) ? 'cursor-grab active:cursor-grabbing' : activeEditorTool === 'zoom' ? 'cursor-zoom-in' : mochaDrawMode || objectRemovalDraft || titlePlacementArmed || bulletBloodArmed || firePinArmed || ['panBehind', 'rectangleMask', 'roundedRectangleMask', 'ellipseMask', 'polygonMask', 'starMask', 'rectangle', 'roundedRectangle', 'ellipse', 'polygon', 'star', 'pen', 'addVertex', 'deleteVertex', 'convertVertex', 'brush', 'cloneStamp', 'eraser', 'rotoBrush', 'refineEdge', 'puppetPositionPin', 'puppetStarch', 'puppetOverlap', 'puppetBendPin'].includes(activeEditorTool) ? 'cursor-crosshair' : selectedVfxMarkId ? 'cursor-grab' : activeVfx && hasVideo ? 'cursor-crosshair' : ''}`}
               />
               {isPreviewDragOver && <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-black/45 text-sm font-semibold text-cyan-100">Suelta para cargar en la vista previa</div>}
               {!isFullscreen && (

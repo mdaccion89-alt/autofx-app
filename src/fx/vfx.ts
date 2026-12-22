@@ -60,6 +60,8 @@ export type VfxId =
   | 'speedEcho'
   | 'cloneScene'
   | 'objectRemoval'
+  | 'paintStroke'
+  | 'puppetPin'
   | 'pngOverlay'
   | 'title';
 
@@ -103,6 +105,7 @@ VFX_EFFECTS.push(
 );
 
 export function getVfxNominalDuration(id: VfxId): number {
+  if (id === 'paintStroke' || id === 'puppetPin') return Number.POSITIVE_INFINITY;
   return VFX_EFFECTS.find((effect) => effect.id === id)?.duration ?? 4.5;
 }
 
@@ -552,6 +555,9 @@ export interface VfxMark {
   rotation?: number;
   flipX?: boolean;
   flipY?: boolean;
+  /** Local anchor displacement used by the Pan Behind tool without moving the visible mark. */
+  anchorOffsetX?: number;
+  anchorOffsetY?: number;
   /** Manual screen-space offset for face effects while their landmarks keep tracking. */
   faceOffsetX?: number;
   faceOffsetY?: number;
@@ -591,6 +597,14 @@ export interface VfxMark {
   title?: VfxTitle;
   /** Imported transparent PNG, embedded in the project for offline playback and export. */
   pngOverlay?: { dataUrl: string; width: number; height: number; name?: string };
+  /** Canvas brush, clone stamp, or eraser stroke persisted on the paint layer. */
+  paintStroke?: VfxPaintStroke;
+  /** Puppet pin rest point and pin behavior, animated through the mark's keyframes. */
+  puppetPin?: { kind: 'position' | 'starch' | 'overlap' | 'bend'; restX: number; restY: number };
+  /** Rotoscoped subject cutout mode; refineEdge uses a wider soft matte. */
+  rotoMode?: 'rotoBrush' | 'refineEdge';
+  rotoAnchorX?: number;
+  rotoAnchorY?: number;
   /** Optional, deterministic two-point screen-space animation path. */
   keyframePath?: VfxKeyframePath;
   /** Timestamped transform samples used by the editable motion path. */
@@ -987,10 +1001,20 @@ export interface VfxTitle {
 }
 
 export interface ObjectRemovalSelection {
-  mode: 'brush' | 'rectangle';
+  mode: 'brush' | 'rectangle' | 'roundedRectangle' | 'ellipse' | 'polygon' | 'star';
   points: Array<{ x: number; y: number }>;
+  smoothPoints?: number[];
   radius: number;
   feather: number;
+}
+
+export interface VfxPaintStroke {
+  mode: 'brush' | 'cloneStamp' | 'eraser';
+  points: Array<{ x: number; y: number }>;
+  radius: number;
+  color: string;
+  sourceOffsetX?: number;
+  sourceOffsetY?: number;
 }
 
 export function isFaceVfx(id: VfxId | null): boolean {
@@ -1668,6 +1692,8 @@ export function findTrackedFace(
 }
 
 export function vfxLabel(id: VfxId): string {
+  if (id === 'paintStroke') return 'Paint Stroke';
+  if (id === 'puppetPin') return 'Puppet Pin';
   return VFX_EFFECTS.find((v) => v.id === id)?.label ?? id;
 }
 
@@ -1727,6 +1753,10 @@ export function vfxColor(id: VfxId): string {
       return '#d6d3d1';
     case 'objectRemoval':
       return '#34d399';
+    case 'paintStroke':
+      return '#ef4444';
+    case 'puppetPin':
+      return '#f0abfc';
     case 'title':
       return '#e879f9';
     case 'cinematicRain':
@@ -1823,6 +1853,8 @@ export function getVfxBounds(
     speedEcho: [280, 240],
     cloneScene: [width, height],
     objectRemoval: [120, 120],
+    paintStroke: [120, 120],
+    puppetPin: [48, 48],
     pngOverlay: [160, 160],
     title: [640, 160],
     pumpedBlood: [210, 190],
@@ -1860,6 +1892,15 @@ export function getVfxBounds(
       top: Math.min(...selection.points.map((point) => point.y)) - padding,
       right: Math.max(...selection.points.map((point) => point.x)) + padding,
       bottom: Math.max(...selection.points.map((point) => point.y)) + padding,
+    };
+  } else if (mark.vfx === 'paintStroke' && mark.paintStroke?.points.length) {
+    const stroke = mark.paintStroke;
+    const padding = Math.max(2, stroke.radius);
+    bounds = {
+      left: Math.min(...stroke.points.map((point) => point.x)) - padding,
+      top: Math.min(...stroke.points.map((point) => point.y)) - padding,
+      right: Math.max(...stroke.points.map((point) => point.x)) + padding,
+      bottom: Math.max(...stroke.points.map((point) => point.y)) + padding,
     };
   } else if (mark.vfx === 'title' && mark.title) {
     const title = mark.title;
@@ -1980,7 +2021,9 @@ function transformMarkPoint(point: { x: number; y: number }, mark: VfxMark, offs
 function applyVfxTransform(ctx: CanvasRenderingContext2D, mark: VfxMark, target?: BodyVfxTarget | VfxSurfaceTarget): void {
   const followRotation = mark.followRotation !== false;
   const followScale = mark.followScale !== false;
-  ctx.translate(target?.x ?? mark.x, target?.y ?? mark.y);
+  const anchorX = (target?.x ?? mark.x) + (mark.anchorOffsetX ?? 0);
+  const anchorY = (target?.y ?? mark.y) + (mark.anchorOffsetY ?? 0);
+  ctx.translate(anchorX, anchorY);
   const surfaceAffine = target?.affine ?? mark.affine;
   if (surfaceAffine && followRotation && followScale) {
     const [a, b, c, d] = surfaceAffine;
@@ -1999,7 +2042,7 @@ function applyVfxTransform(ctx: CanvasRenderingContext2D, mark: VfxMark, target?
   ctx.rotate((mark.rotation ?? 0) * Math.PI / 180);
   ctx.scale(mark.flipX ? -1 : 1, mark.flipY ? -1 : 1);
   ctx.scale(getVfxScale(mark), getVfxScale(mark));
-  ctx.translate(-mark.x, -mark.y);
+  ctx.translate(-anchorX, -anchorY);
 }
 
 interface ObjectRemovalCanvases {
@@ -2010,6 +2053,33 @@ interface ObjectRemovalCanvases {
 }
 
 const objectRemovalCanvases = new WeakMap<HTMLCanvasElement, ObjectRemovalCanvases>();
+
+function getSmoothedMaskPoints(points: Array<{ x: number; y: number }>, smoothPoints?: number[]): Array<{ x: number; y: number }> {
+  if (points.length < 3 || !smoothPoints?.length) return points;
+  const smoothSet = new Set(smoothPoints);
+  const smoothed: Array<{ x: number; y: number }> = [];
+  for (let index = 0; index < points.length; index += 1) {
+    const current = points[index]!;
+    if (!smoothSet.has(index)) {
+      smoothed.push(current);
+      continue;
+    }
+    const previous = points[(index - 1 + points.length) % points.length]!;
+    const next = points[(index + 1) % points.length]!;
+    const start = { x: (previous.x + current.x) * 0.5, y: (previous.y + current.y) * 0.5 };
+    const end = { x: (current.x + next.x) * 0.5, y: (current.y + next.y) * 0.5 };
+    const steps = 6;
+    for (let step = 0; step <= steps; step += 1) {
+      const t = step / steps;
+      const inverse = 1 - t;
+      smoothed.push({
+        x: inverse * inverse * start.x + 2 * inverse * t * current.x + t * t * end.x,
+        y: inverse * inverse * start.y + 2 * inverse * t * current.y + t * t * end.y,
+      });
+    }
+  }
+  return smoothed;
+}
 
 /**
  * Fills a selected video region from clean surrounding patches. Eight donor
@@ -2028,7 +2098,7 @@ export function applyObjectRemovalMask(
   const height = ctx.canvas.height;
   if (!selection?.points.length || width < 2 || height < 2) return;
 
-  const selectionPoints = selection.mode === 'rectangle' && selection.points.length >= 2
+  const rawSelectionPoints = selection.mode === 'rectangle' && selection.points.length >= 2
     ? [
         { x: selection.points[0].x, y: selection.points[0].y },
         { x: selection.points[1].x, y: selection.points[0].y },
@@ -2036,6 +2106,9 @@ export function applyObjectRemovalMask(
         { x: selection.points[0].x, y: selection.points[1].y },
       ]
     : selection.points;
+  const selectionPoints = selection.mode === 'brush'
+    ? rawSelectionPoints
+    : getSmoothedMaskPoints(rawSelectionPoints, selection.smoothPoints);
   const points = selectionPoints.map((point) => {
     const rotated = transformMarkPoint(point, mark, offsetX, offsetY);
     return new DOMPoint(rotated.x, rotated.y).matrixTransform(transform);
@@ -2243,6 +2316,17 @@ function drawObjectRemovalOutline(ctx: CanvasRenderingContext2D, mark: VfxMark, 
     const first = selection.points[0];
     const second = selection.points[1];
     ctx.rect(first.x, first.y, second.x - first.x, second.y - first.y);
+    ctx.fill();
+    ctx.stroke();
+  } else if (selection.mode !== 'brush' && selection.points.length >= 3) {
+    const points = getSmoothedMaskPoints(selection.points, selection.smoothPoints);
+    ctx.moveTo(points[0].x, points[0].y);
+    for (let index = 1; index < points.length; index += 1) {
+      ctx.lineTo(points[index].x, points[index].y);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
   } else {
     ctx.lineWidth = selection.radius * 2;
     ctx.lineCap = 'round';
@@ -7100,7 +7184,7 @@ function copySourceFrame(ctx: CanvasRenderingContext2D, width: number, height: n
   return cinemaSourceCanvas;
 }
 
-function makeSubjectCutout(source: HTMLCanvasElement, subjectMask: HTMLCanvasElement, width: number, height: number): HTMLCanvasElement | null {
+function makeSubjectCutout(source: HTMLCanvasElement, subjectMask: HTMLCanvasElement, width: number, height: number, edgeBlur = 1.2): HTMLCanvasElement | null {
   cinemaSubjectCanvas = resizeCanvas(cinemaSubjectCanvas, width, height);
   const subjectContext = cinemaSubjectCanvas?.getContext('2d');
   if (!cinemaSubjectCanvas || !subjectContext) return null;
@@ -7108,7 +7192,7 @@ function makeSubjectCutout(source: HTMLCanvasElement, subjectMask: HTMLCanvasEle
   subjectContext.clearRect(0, 0, width, height);
   subjectContext.drawImage(source, 0, 0, width, height);
   subjectContext.globalCompositeOperation = 'destination-in';
-  subjectContext.filter = 'blur(1.2px)';
+  subjectContext.filter = `blur(${Math.max(0, edgeBlur)}px)`;
   subjectContext.drawImage(subjectMask, 0, 0, width, height);
   subjectContext.filter = 'none';
   subjectContext.globalCompositeOperation = 'source-over';
@@ -7146,8 +7230,17 @@ function drawClonedSubject(ctx: CanvasRenderingContext2D, mark: VfxMark, width: 
   if (!subjectMask) return;
   const source = copySourceFrame(ctx, width, height);
   if (!source) return;
-  const subject = makeSubjectCutout(source, subjectMask, width, height);
+  const subject = makeSubjectCutout(source, subjectMask, width, height, mark.rotoMode === 'refineEdge' ? 2.4 : 0.8);
   if (!subject) return;
+  if (mark.rotoMode) {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.drawImage(subject, mark.x - (mark.rotoAnchorX ?? mark.x), mark.y - (mark.rotoAnchorY ?? mark.y));
+    ctx.restore();
+    return;
+  }
   const offsetX = (mark.x < width * 0.5 ? 1 : -1) * width * 0.27;
   const splitX = Math.max(0, Math.min(width, mark.x));
   ctx.save();
@@ -7372,6 +7465,161 @@ function drawWarpedTriangle(
   ctx.restore();
 }
 
+const puppetWarpLayers = new WeakMap<HTMLCanvasElement, HTMLCanvasElement>();
+const paintStrokeLayers = new WeakMap<HTMLCanvasElement, HTMLCanvasElement>();
+
+function getCanvasLayer(
+  cache: WeakMap<HTMLCanvasElement, HTMLCanvasElement>,
+  output: HTMLCanvasElement,
+  width: number,
+  height: number,
+): HTMLCanvasElement {
+  let layer = cache.get(output);
+  if (!layer) {
+    layer = document.createElement('canvas');
+    cache.set(output, layer);
+  }
+  if (layer.width !== width || layer.height !== height) {
+    layer.width = width;
+    layer.height = height;
+  }
+  return layer;
+}
+
+function applyPuppetPinDeformation(
+  outputContext: CanvasRenderingContext2D,
+  marks: VfxMark[],
+  videoTime: number,
+  width: number,
+  height: number,
+): void {
+  const activePins = marks.filter((mark) => mark.vfx === 'puppetPin' && mark.puppetPin
+    && videoTime >= mark.time && videoTime <= mark.time + getVfxMarkDuration(mark))
+    .map((mark) => ({ mark, pin: mark.puppetPin!, transform: getVfxMarkTransformAtTime(mark, videoTime) }));
+  if (activePins.length === 0 || !activePins.some(({ pin, transform }) => Math.hypot(transform.x - pin.restX, transform.y - pin.restY) > 0.5)) return;
+
+  const layer = getCanvasLayer(puppetWarpLayers, outputContext.canvas, width, height);
+  const layerContext = layer.getContext('2d');
+  if (!layerContext) return;
+  layerContext.setTransform(1, 0, 0, 1, 0, 0);
+  layerContext.clearRect(0, 0, width, height);
+  layerContext.drawImage(outputContext.canvas, 0, 0);
+
+  const influenceRadius = Math.max(48, Math.min(width, height) * 0.42);
+  const points: VfxPlanarMesh['points'] = [];
+  for (let row = 0; row < 4; row += 1) {
+    for (let column = 0; column < 4; column += 1) {
+      const sourceX = column / 3 * width;
+      const sourceY = row / 3 * height;
+      let weightedX = 0;
+      let weightedY = 0;
+      let totalWeight = 0;
+      let rigidity = 0;
+      for (const { pin, transform } of activePins) {
+        const dx = sourceX - pin.restX;
+        const dy = sourceY - pin.restY;
+        const weight = Math.exp(-(dx * dx + dy * dy) / (2 * influenceRadius * influenceRadius));
+        if (pin.kind === 'position' || pin.kind === 'bend' || pin.kind === 'overlap') {
+          const strength = pin.kind === 'bend' ? 0.68 : pin.kind === 'overlap' ? 0.82 : 1;
+          weightedX += (transform.x - pin.restX) * weight * strength;
+          weightedY += (transform.y - pin.restY) * weight * strength;
+          totalWeight += weight;
+        } else if (pin.kind === 'starch') {
+          rigidity = Math.max(rigidity, weight);
+        }
+      }
+      const rigidityFactor = 1 - Math.min(0.92, rigidity * 0.92);
+      const limit = Math.max(width, height) * 0.18;
+      const displacementX = Math.max(-limit, Math.min(limit, weightedX / Math.max(1, totalWeight) * rigidityFactor));
+      const displacementY = Math.max(-limit, Math.min(limit, weightedY / Math.max(1, totalWeight) * rigidityFactor));
+      points.push([sourceX + displacementX, sourceY + displacementY]);
+    }
+  }
+
+  outputContext.save();
+  outputContext.setTransform(1, 0, 0, 1, 0, 0);
+  outputContext.clearRect(0, 0, width, height);
+  compositeVfxMesh(outputContext, layer, { columns: 4, rows: 4, spanX: width, spanY: height, points }, width / 2, height / 2);
+  outputContext.restore();
+}
+
+function drawPuppetPin(ctx: CanvasRenderingContext2D, mark: VfxMark): void {
+  const kind = mark.puppetPin?.kind ?? 'position';
+  const color = kind === 'starch' ? '#fbbf24' : kind === 'overlap' ? '#60a5fa' : kind === 'bend' ? '#c084fc' : '#f0abfc';
+  const glyph = kind === 'starch' ? 'S' : kind === 'overlap' ? 'O' : kind === 'bend' ? 'B' : 'P';
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = '#111827';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(mark.x, mark.y + 4);
+  ctx.lineTo(mark.x, mark.y + 17);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(mark.x, mark.y, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 10px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(glyph, mark.x, mark.y + 0.5);
+  ctx.restore();
+}
+
+function drawPaintStrokes(
+  outputContext: CanvasRenderingContext2D,
+  source: HTMLCanvasElement,
+  marks: VfxMark[],
+  videoTime: number,
+  width: number,
+  height: number,
+): void {
+  const strokes = marks.filter((mark) => mark.vfx === 'paintStroke' && mark.paintStroke
+    && videoTime >= mark.time && videoTime <= mark.time + getVfxMarkDuration(mark));
+  if (strokes.length === 0) return;
+  const layer = getCanvasLayer(paintStrokeLayers, outputContext.canvas, width, height);
+  const context = layer.getContext('2d');
+  if (!context) return;
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.clearRect(0, 0, width, height);
+
+  for (const sourceMark of strokes) {
+    const stroke = sourceMark.paintStroke;
+    if (!stroke?.points.length) continue;
+    const transform = getVfxMarkTransformAtTime(sourceMark, videoTime);
+    const mark = { ...sourceMark, ...transform };
+    context.save();
+    applyVfxTransform(context, mark);
+    context.globalCompositeOperation = stroke.mode === 'eraser' ? 'destination-out' : 'source-over';
+    context.strokeStyle = stroke.color;
+    context.fillStyle = stroke.color;
+    context.lineWidth = Math.max(1, stroke.radius * 2);
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+    context.beginPath();
+    context.moveTo(stroke.points[0].x, stroke.points[0].y);
+    if (stroke.points.length === 1) {
+      context.arc(stroke.points[0].x, stroke.points[0].y, Math.max(1, stroke.radius), 0, Math.PI * 2);
+    } else {
+      for (let index = 1; index < stroke.points.length; index += 1) context.lineTo(stroke.points[index].x, stroke.points[index].y);
+    }
+    if (stroke.mode === 'cloneStamp') {
+      context.clip();
+      context.drawImage(source, stroke.sourceOffsetX ?? 0, stroke.sourceOffsetY ?? 0);
+    } else if (stroke.points.length === 1) context.fill();
+    else context.stroke();
+    context.restore();
+  }
+
+  outputContext.save();
+  outputContext.setTransform(1, 0, 0, 1, 0, 0);
+  outputContext.globalAlpha = 1;
+  outputContext.globalCompositeOperation = 'source-over';
+  outputContext.drawImage(layer, 0, 0);
+  outputContext.restore();
+}
+
 function compositeVfxMesh(
   outputContext: CanvasRenderingContext2D,
   layer: HTMLCanvasElement,
@@ -7411,6 +7659,7 @@ function compositeVfxMesh(
 /** Dibuja todas las marcas VFX activas para el segundo actual del video. */
 export function drawVfxMarks(frame: VfxFrame): void {
   const { ctx: outputContext, width, height, marks, videoTime, pendingTelekinesis, selectedMarkId, showSelection, faceTargets, bodyTargets, surfaceTargets, velocities, selectionTransform, subjectMask, motionEchoBuffer, faceLandmarks = [], poseLandmarks = [], sourceFrameCanvas, skipMochaIds } = frame;
+  applyPuppetPinDeformation(outputContext, marks, videoTime, width, height);
   let ctx = outputContext;
   // The trajectories are derived from the playhead time and allocate no particle objects.
   // These per-frame budgets bound work while settled pools remain rendered at their fixed marks.
@@ -7561,6 +7810,9 @@ export function drawVfxMarks(frame: VfxFrame): void {
       case 'cloneScene':
         drawClonedSubject(ctx, m, width, height, subjectMask);
         break;
+      case 'paintStroke':
+      case 'puppetPin':
+        break;
       case 'objectRemoval':
         break;
       case 'pngOverlay':
@@ -7673,6 +7925,8 @@ export function drawVfxMarks(frame: VfxFrame): void {
     }
   }
 
+  drawPaintStrokes(outputContext, sourceFrameCanvas ?? outputContext.canvas, marks, videoTime, width, height);
+
   if (pendingTelekinesis && videoTime >= pendingTelekinesis.time) {
     fillTelekinesisHole(ctx, pendingTelekinesis.x, pendingTelekinesis.y, pendingTelekinesis.radius);
   }
@@ -7682,6 +7936,10 @@ export function drawVfxMarks(frame: VfxFrame): void {
     if (selected) {
       if (selected.vfx === 'objectRemoval' && selected.objectRemoval) {
         drawObjectRemovalOutline(ctx, selected, selectionTransform);
+      }
+      if (selected.vfx === 'puppetPin') {
+        const pinTransform = getVfxMarkTransformAtTime(selected, videoTime);
+        drawPuppetPin(ctx, { ...selected, ...pinTransform });
       }
       ctx.save();
       if (selected.vfx === 'title' && selectionTransform) {

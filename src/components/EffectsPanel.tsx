@@ -21,10 +21,13 @@ import TeleportPanel from './TeleportPanel';
 import type { TeleportSettings } from '../fx/teleport';
 import HorrorFxPanel from './HorrorFxPanel';
 import type { HorrorFxSettings } from '../fx/horrorFx';
+import AfterEffectsToolsToolbar, { type AfterEffectsToolId } from './AfterEffectsToolsToolbar';
 
 interface EffectsPanelProps {
   language: 'es' | 'en';
   activeTab: EffectsPanelTab;
+  activeEditorTool: AfterEffectsToolId;
+  onEditorToolChange: (tool: AfterEffectsToolId) => void;
   autoEditStyle: 'action' | 'zombie' | 'scifi';
   onAutoEditStyleChange: (style: 'action' | 'zombie' | 'scifi') => void;
   objectRemovalMode: 'brush' | 'rectangle';
@@ -189,7 +192,7 @@ interface EffectsPanelProps {
   onCancelBodyBake: () => void;
 }
 
-export type EffectsPanelTab = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio';
+export type EffectsPanelTab = 'auto' | 'vfx' | 'titles' | 'chroma' | 'audio' | 'tools';
 const INITIAL_TITLE: VfxTitle = {
   preset: 'lowerThird',
   text: 'TU NOMBRE',
@@ -210,6 +213,8 @@ const HOLLYWOOD_LUT_IDS: FilterId[] = [
 export default function EffectsPanel({
   language,
   activeTab,
+  activeEditorTool,
+  onEditorToolChange,
   autoEditStyle,
   onAutoEditStyleChange,
   objectRemovalMode,
@@ -514,6 +519,20 @@ export default function EffectsPanel({
     isTimedEffectActiveAtTime(teleport, playheadTime),
     isTimedEffectActiveAtTime(horrorFx, playheadTime),
   ].filter(Boolean).length;
+
+  if (activeTab === 'tools') {
+    return (
+      <div className="flex h-full min-h-0 w-full flex-col bg-night-900/70">
+        <div role="status" aria-live="polite" className="mx-3 mt-3 flex items-center gap-2 rounded-md border border-green-500/40 bg-green-500/10 px-3 py-2 text-[11px] text-green-200">
+          <CircleCheck className="h-3.5 w-3.5 flex-shrink-0" />
+          <span className="min-w-0 flex-1 truncate">LEO AUTO VFX ENGINE v1.9.0 • Offline GPU/CPU</span>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-1">
+          <AfterEffectsToolsToolbar activeTool={activeEditorTool} onToolSelect={onEditorToolChange} />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col bg-night-900/70">
