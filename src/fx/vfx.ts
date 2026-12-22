@@ -3566,13 +3566,243 @@ function drawPresetMuzzleGeometry(
   ctx.restore();
 }
 
+function drawMuzzleSpike(
+  ctx: CanvasRenderingContext2D,
+  angle: number,
+  length: number,
+  halfWidth: number,
+  seed: number,
+  coreColor: string,
+  midColor: string,
+  outerColor: string,
+  alpha: number,
+): void {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const nx = -sin;
+  const ny = cos;
+  const wobble = (rnd(seed + 7) - 0.5) * halfWidth * 0.65;
+  const midL = length * (0.42 + rnd(seed + 3) * 0.16);
+  const tipX = cos * length + nx * wobble;
+  const tipY = sin * length + ny * wobble;
+  const c1x = cos * midL + nx * (halfWidth * 1.15);
+  const c1y = sin * midL + ny * (halfWidth * 1.15);
+  const c2x = cos * midL - nx * (halfWidth * 1.15);
+  const c2y = sin * midL - ny * (halfWidth * 1.15);
+
+  const grad = ctx.createLinearGradient(0, 0, tipX, tipY);
+  grad.addColorStop(0, coreColor);
+  grad.addColorStop(0.26, midColor);
+  grad.addColorStop(0.72, outerColor);
+  grad.addColorStop(1, 'rgba(180, 42, 8, 0)');
+
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(nx * halfWidth * 0.45, ny * halfWidth * 0.45);
+  ctx.quadraticCurveTo(c1x, c1y, tipX, tipY);
+  ctx.quadraticCurveTo(c2x, c2y, -nx * halfWidth * 0.45, -ny * halfWidth * 0.45);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawMachDiamondSpear(
+  ctx: CanvasRenderingContext2D,
+  length: number,
+  maxRadius: number,
+  diamonds: number,
+  fade: number,
+  plasma: boolean,
+): void {
+  ctx.save();
+  const spear = ctx.createLinearGradient(-4, 0, length, 0);
+  if (plasma) {
+    spear.addColorStop(0, `rgba(255,255,255,${0.95 * fade})`);
+    spear.addColorStop(0.25, `rgba(165,243,252,${0.86 * fade})`);
+    spear.addColorStop(0.7, `rgba(56,189,248,${0.48 * fade})`);
+    spear.addColorStop(1, 'rgba(14,165,233,0)');
+  } else {
+    spear.addColorStop(0, `rgba(255,255,248,${0.96 * fade})`);
+    spear.addColorStop(0.2, `rgba(255,235,148,${0.88 * fade})`);
+    spear.addColorStop(0.58, `rgba(255,145,38,${0.56 * fade})`);
+    spear.addColorStop(0.86, `rgba(218,62,16,${0.26 * fade})`);
+    spear.addColorStop(1, 'rgba(140,22,4,0)');
+  }
+  ctx.fillStyle = spear;
+  ctx.beginPath();
+  ctx.moveTo(-4, -maxRadius * 0.34);
+  ctx.quadraticCurveTo(length * 0.28, -maxRadius * 1.15, length, 0);
+  ctx.quadraticCurveTo(length * 0.28, maxRadius * 1.15, -4, maxRadius * 0.34);
+  ctx.closePath();
+  ctx.fill();
+
+  // Supersonic Mach shock diamonds down the core of the jet
+  ctx.globalCompositeOperation = 'lighter';
+  for (let d = 0; d < diamonds; d += 1) {
+    const t = (d + 0.55) / (diamonds + 0.65);
+    const dx = t * length * 0.86;
+    const dw = Math.max(4, (length / (diamonds + 1)) * 0.42 * (1 - t * 0.32));
+    const dh = Math.max(2.2, maxRadius * 0.46 * (1 - t * 0.45));
+    const a = (1 - t * 0.48) * fade * 0.85;
+    ctx.fillStyle = plasma ? `rgba(224,242,254,${a})` : `rgba(255,252,226,${a})`;
+    ctx.beginPath();
+    ctx.moveTo(dx - dw, 0);
+    ctx.lineTo(dx, -dh);
+    ctx.lineTo(dx + dw, 0);
+    ctx.lineTo(dx, dh);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+interface WeaponFlashProfile {
+  duration: number;
+  forwardLen: number;
+  forwardWid: number;
+  sideVents: number;
+  sideVentAngle: number;
+  sideVentLen: number;
+  starCount: number;
+  starLen: number;
+  machDiamonds: number;
+  cylinderVent: boolean;
+  smokeCloudBoost: number;
+  sparkBoost: number;
+  anamorphicMul: number;
+  coreTint: string;
+  midTint: string;
+  outerTint: string;
+  streakRgb: string;
+  plateAlpha: number;
+}
+
+function getWeaponFlashProfile(weapon: WeaponId): WeaponFlashProfile {
+  switch (weapon) {
+    case 'revolver':
+      return {
+        duration: 0.19, forwardLen: 122, forwardWid: 26,
+        sideVents: 2, sideVentAngle: 1.57, sideVentLen: 46,
+        starCount: 6, starLen: 68, machDiamonds: 1, cylinderVent: true,
+        smokeCloudBoost: 1.25, sparkBoost: 1.35, anamorphicMul: 0.72,
+        coreTint: 'rgba(255,255,244,0.98)', midTint: 'rgba(255,214,102,0.92)', outerTint: 'rgba(234,88,12,0.58)',
+        streakRgb: '255,198,96', plateAlpha: 0.62,
+      };
+    case 'acp45':
+      return {
+        duration: 0.17, forwardLen: 112, forwardWid: 28,
+        sideVents: 2, sideVentAngle: 1.22, sideVentLen: 38,
+        starCount: 5, starLen: 66, machDiamonds: 1, cylinderVent: false,
+        smokeCloudBoost: 1.05, sparkBoost: 1.05, anamorphicMul: 0.68,
+        coreTint: 'rgba(255,255,242,0.98)', midTint: 'rgba(255,200,82,0.92)', outerTint: 'rgba(220,76,18,0.58)',
+        streakRgb: '255,190,82', plateAlpha: 0.64,
+      };
+    case 'smg':
+      return {
+        duration: 0.13, forwardLen: 96, forwardWid: 22,
+        sideVents: 2, sideVentAngle: 1.05, sideVentLen: 42,
+        starCount: 6, starLen: 56, machDiamonds: 2, cylinderVent: false,
+        smokeCloudBoost: 0.9, sparkBoost: 1.25, anamorphicMul: 0.65,
+        coreTint: 'rgba(255,255,250,0.98)', midTint: 'rgba(255,228,128,0.92)', outerTint: 'rgba(249,115,22,0.54)',
+        streakRgb: '255,212,110', plateAlpha: 0.56,
+      };
+    case 'ar15':
+    case 'assaultRifle':
+      return {
+        duration: 0.16, forwardLen: 148, forwardWid: 26,
+        sideVents: 4, sideVentAngle: 1.08, sideVentLen: 64,
+        starCount: 5, starLen: 88, machDiamonds: 3, cylinderVent: false,
+        smokeCloudBoost: 1.0, sparkBoost: 1.25, anamorphicMul: 0.95,
+        coreTint: 'rgba(255,255,248,0.98)', midTint: 'rgba(255,224,112,0.9)', outerTint: 'rgba(234,88,12,0.58)',
+        streakRgb: '255,200,104', plateAlpha: 0.68,
+      };
+    case 'ak47':
+      return {
+        duration: 0.18, forwardLen: 162, forwardWid: 36,
+        sideVents: 4, sideVentAngle: 0.94, sideVentLen: 82,
+        starCount: 7, starLen: 102, machDiamonds: 3, cylinderVent: false,
+        smokeCloudBoost: 1.28, sparkBoost: 1.55, anamorphicMul: 1.08,
+        coreTint: 'rgba(255,252,232,0.98)', midTint: 'rgba(255,184,56,0.95)', outerTint: 'rgba(220,52,12,0.68)',
+        streakRgb: '255,156,58', plateAlpha: 0.66,
+      };
+    case 'shotgun':
+      return {
+        duration: 0.25, forwardLen: 215, forwardWid: 62,
+        sideVents: 2, sideVentAngle: 0.72, sideVentLen: 104,
+        starCount: 9, starLen: 126, machDiamonds: 2, cylinderVent: false,
+        smokeCloudBoost: 1.95, sparkBoost: 2.05, anamorphicMul: 1.25,
+        coreTint: 'rgba(255,252,235,0.98)', midTint: 'rgba(255,172,48,0.95)', outerTint: 'rgba(196,42,10,0.72)',
+        streakRgb: '255,146,48', plateAlpha: 0.74,
+      };
+    case 'sniper':
+    case 'sniper50':
+      return {
+        duration: 0.22, forwardLen: 225, forwardWid: 34,
+        sideVents: 4, sideVentAngle: 2.18, sideVentLen: 132,
+        starCount: 4, starLen: 112, machDiamonds: 4, cylinderVent: false,
+        smokeCloudBoost: 1.65, sparkBoost: 1.5, anamorphicMul: 1.5,
+        coreTint: 'rgba(255,255,255,1)', midTint: 'rgba(255,244,172,0.92)', outerTint: 'rgba(249,115,22,0.58)',
+        streakRgb: '255,232,148', plateAlpha: 0.56,
+      };
+    case 'minigun':
+      return {
+        duration: 0.16, forwardLen: 178, forwardWid: 44,
+        sideVents: 6, sideVentAngle: 1.15, sideVentLen: 92,
+        starCount: 10, starLen: 114, machDiamonds: 3, cylinderVent: false,
+        smokeCloudBoost: 1.5, sparkBoost: 2.1, anamorphicMul: 1.22,
+        coreTint: 'rgba(255,255,245,1)', midTint: 'rgba(255,212,72,0.95)', outerTint: 'rgba(234,68,14,0.68)',
+        streakRgb: '255,186,62', plateAlpha: 0.65,
+      };
+    case 'silenced':
+      return {
+        duration: 0.09, forwardLen: 46, forwardWid: 10,
+        sideVents: 0, sideVentAngle: 0, sideVentLen: 0,
+        starCount: 3, starLen: 24, machDiamonds: 0, cylinderVent: false,
+        smokeCloudBoost: 0.85, sparkBoost: 0.35, anamorphicMul: 0.22,
+        coreTint: 'rgba(255,250,224,0.82)', midTint: 'rgba(255,196,108,0.48)', outerTint: 'rgba(180,82,24,0.22)',
+        streakRgb: '220,180,120', plateAlpha: 0.22,
+      };
+    case 'flintlock':
+      return {
+        duration: 0.3, forwardLen: 170, forwardWid: 56,
+        sideVents: 2, sideVentAngle: 1.65, sideVentLen: 48,
+        starCount: 7, starLen: 88, machDiamonds: 0, cylinderVent: true,
+        smokeCloudBoost: 2.6, sparkBoost: 1.9, anamorphicMul: 0.62,
+        coreTint: 'rgba(255,246,204,0.94)', midTint: 'rgba(255,168,48,0.88)', outerTint: 'rgba(190,64,14,0.62)',
+        streakRgb: '255,168,68', plateAlpha: 0.58,
+      };
+    case 'sciFiLaser':
+    case 'sciFiPlasma':
+      return {
+        duration: 0.19, forwardLen: 172, forwardWid: 30,
+        sideVents: 4, sideVentAngle: 1.18, sideVentLen: 72,
+        starCount: 8, starLen: 92, machDiamonds: 4, cylinderVent: false,
+        smokeCloudBoost: 0.35, sparkBoost: 1.4, anamorphicMul: 1.65,
+        coreTint: 'rgba(255,255,255,1)', midTint: 'rgba(103,232,249,0.94)', outerTint: 'rgba(14,165,233,0.62)',
+        streakRgb: '56,189,248', plateAlpha: 0,
+      };
+    default: // pistol9mm
+      return {
+        duration: 0.15, forwardLen: 102, forwardWid: 24,
+        sideVents: 2, sideVentAngle: 1.28, sideVentLen: 36,
+        starCount: 5, starLen: 60, machDiamonds: 1, cylinderVent: false,
+        smokeCloudBoost: 0.9, sparkBoost: 1.0, anamorphicMul: 0.6,
+        coreTint: 'rgba(255,255,246,0.98)', midTint: 'rgba(255,214,96,0.92)', outerTint: 'rgba(234,88,12,0.56)',
+        streakRgb: '255,198,92', plateAlpha: 0.62,
+      };
+  }
+}
+
 function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
-  const flashDuration = 0.17;
-  const spillDuration = 0.055;
-  const fade = 1 - elapsed / flashDuration;
   const weapon = mark.weapon ?? 'pistol9mm';
+  const profile = getWeaponFlashProfile(weapon);
+  const flashDuration = profile.duration;
+  const spillDuration = Math.min(0.075, flashDuration * 0.42);
+  const fade = Math.max(0, 1 - elapsed / flashDuration);
   const plasmaVent = weapon === 'sciFiLaser' || weapon === 'sciFiPlasma';
-  const rawAngle = mark.firingAngle ?? 'side';
+  const rawAngle = mark.firingAngle ?? 'right';
   const angle = rawAngle === 'left' || rawAngle === 'right' ? 'side' : rawAngle === 'topDown' ? 'front' : rawAngle;
   const preset = getVfxPresetForMark(mark);
   const seed = getMarkSeed(mark);
@@ -3580,139 +3810,235 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
     ? 'suppressedFlash'
     : weapon === 'shotgun' || weapon === 'flintlock'
       ? 'dragonBreath'
-      : weapon === 'sciFiLaser' || weapon === 'sciFiPlasma'
+      : plasmaVent
         ? 'electricArc'
         : weapon === 'minigun'
           ? 'multiPetal'
           : 'starburst';
 
+  // Ambient screen illumination spill synced to peak flash frame
   if (elapsed < spillDuration) {
     const spill = Math.max(0, 1 - elapsed / spillDuration);
-    const lightReach = Math.max(width, height) * (angle === 'front' ? 0.46 : angle === 'back' ? 0.3 : 0.38);
-    const lightX = mark.x + (angle === 'side' ? lightReach * 0.1 : angle === 'back' ? -lightReach * 0.025 : 0);
+    const lightReach = Math.max(width, height) * (angle === 'front' ? 0.5 : angle === 'back' ? 0.34 : 0.4) * (weapon === 'silenced' ? 0.3 : 1);
+    const lightDir = rawAngle === 'left' ? -1 : rawAngle === 'back' ? -0.3 : angle === 'front' ? 0 : 1;
+    const lightX = mark.x + lightDir * lightReach * 0.12;
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
     const warmth = ctx.createRadialGradient(lightX, mark.y, 0, lightX, mark.y, lightReach);
-    warmth.addColorStop(0, plasmaVent ? `rgba(207,250,254,${0.3 * spill})` : `rgba(255,236,190,${0.34 * spill})`);
-    warmth.addColorStop(0.16, plasmaVent ? `rgba(34,211,238,${0.19 * spill})` : `rgba(255,161,69,${0.2 * spill})`);
-    warmth.addColorStop(0.48, plasmaVent ? `rgba(8,145,178,${0.07 * spill})` : `rgba(221,75,28,${0.075 * spill})`);
-    warmth.addColorStop(1, plasmaVent ? 'rgba(34,211,238,0)' : 'rgba(255,80,20,0)');
+    warmth.addColorStop(0, plasmaVent ? `rgba(207,250,254,${0.32 * spill})` : `rgba(255,236,188,${0.36 * spill})`);
+    warmth.addColorStop(0.18, plasmaVent ? `rgba(34,211,238,${0.2 * spill})` : `rgba(255,156,56,${0.22 * spill})`);
+    warmth.addColorStop(0.5, plasmaVent ? `rgba(8,145,178,${0.08 * spill})` : `rgba(221,72,22,${0.08 * spill})`);
+    warmth.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = warmth;
-    ctx.fillRect(0, 0, width, height);
+    ctx.fillRect(-width, -height, width * 3, height * 3);
     ctx.restore();
   }
 
   if (elapsed >= flashDuration) return;
 
   ctx.save();
-  ctx.globalCompositeOperation = 'lighter';
   ctx.translate(mark.x, mark.y);
+  // Accurate mirroring for BOTH firing positions (left <-> right), front, back & topDown
   if (rawAngle === 'left') ctx.scale(-1, 1);
-  if (rawAngle === 'topDown') ctx.rotate(Math.PI / 2);
-  ctx.rotate((rnd(seed + 3) - 0.5) * 0.42);
+  if (rawAngle === 'topDown') ctx.rotate(Math.PI * 0.5);
+  ctx.rotate((rnd(seed + 3) - 0.5) * (weapon === 'silenced' ? 0.12 : 0.34));
 
-  const waveProgress = Math.min(1, elapsed / 0.14);
-  const waveAlpha = (1 - waveProgress) * 0.58;
-  if (waveAlpha > 0) {
+  const scaleAnim = 0.78 + fade * 0.32;
+  const frontMode = angle === 'front';
+  const backMode = angle === 'back';
+
+  // 1) Supersonic shockwave pressure ring
+  const waveProgress = Math.min(1, elapsed / Math.min(0.16, flashDuration * 0.92));
+  const waveAlpha = (1 - waveProgress) * (weapon === 'silenced' ? 0.25 : 0.58);
+  if (waveAlpha > 0.02) {
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    ctx.strokeStyle = plasmaVent ? `rgba(165,243,252,${waveAlpha})` : `rgba(255,223,169,${waveAlpha})`;
-    ctx.lineWidth = (angle === 'front' ? 2.4 : 1.8) * (1 - waveProgress * 0.55);
+    ctx.strokeStyle = plasmaVent ? `rgba(165,243,252,${waveAlpha})` : `rgba(255,226,174,${waveAlpha})`;
+    ctx.lineWidth = (frontMode ? 2.6 : 2.0) * (1 - waveProgress * 0.55);
     ctx.beginPath();
-    if (angle === 'front') {
-      const radius = 10 + waveProgress * (weapon === 'shotgun' ? 62 : 46);
-      ctx.ellipse(0, 0, radius, radius * 0.92, 0, 0, Math.PI * 2);
-    } else if (angle === 'side') {
-      const radiusX = 16 + waveProgress * (weapon === 'sniper' || weapon === 'sniper50' ? 94 : 66);
-      const radiusY = 7 + waveProgress * 20;
-      ctx.ellipse(18 + waveProgress * 24, 0, radiusX, radiusY, 0, -Math.PI * 0.45, Math.PI * 0.45);
-      ctx.ellipse(18 + waveProgress * 24, 0, radiusX, radiusY, 0, Math.PI * 0.55, Math.PI * 1.45);
+    if (frontMode) {
+      const r = 10 + waveProgress * profile.forwardLen * 0.42;
+      ctx.ellipse(0, 0, r, r * 0.94, 0, 0, Math.PI * 2);
+    } else if (backMode) {
+      const r = 14 + waveProgress * profile.forwardLen * 0.3;
+      ctx.ellipse(-6, 0, r * 0.78, r * 1.1, 0, 0, Math.PI * 2);
     } else {
-      const radius = 13 + waveProgress * 38;
-      ctx.ellipse(-4, 0, radius * 0.76, radius * 1.05, 0, 0, Math.PI * 2);
+      const rx = 16 + waveProgress * profile.forwardLen * 0.52;
+      const ry = 8 + waveProgress * profile.forwardWid * 0.85;
+      ctx.ellipse(22 + waveProgress * 28, 0, rx, ry, 0, -Math.PI * 0.46, Math.PI * 0.46);
+      ctx.ellipse(22 + waveProgress * 28, 0, rx, ry, 0, Math.PI * 0.54, Math.PI * 1.46);
     }
     ctx.stroke();
     ctx.restore();
   }
 
-  const geometry = preset?.geometry ?? defaultGeometry;
-  const realMuzzle = !plasmaVent ? getRealVfxPlate('muzzleFlash') : null;
+  // 2) Warm saturated outer fireball body (source-over / screen prevents neon blowout over bright daylight)
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  const bloomR = (frontMode ? profile.forwardWid * 2.25 : profile.forwardLen * 0.62) * scaleAnim;
+  const bloomGrad = ctx.createRadialGradient(frontMode ? 0 : profile.forwardLen * 0.22, 0, 2, frontMode ? 0 : profile.forwardLen * 0.22, 0, bloomR);
+  bloomGrad.addColorStop(0, profile.coreTint);
+  bloomGrad.addColorStop(0.28, profile.midTint);
+  bloomGrad.addColorStop(0.68, profile.outerTint);
+  bloomGrad.addColorStop(1, 'rgba(120,20,4,0)');
+  ctx.globalAlpha = Math.min(0.92, fade * 1.05);
+  ctx.fillStyle = bloomGrad;
+  ctx.beginPath();
+  if (frontMode) {
+    ctx.arc(0, 0, bloomR, 0, Math.PI * 2);
+  } else {
+    ctx.ellipse(profile.forwardLen * 0.24, 0, bloomR, profile.forwardWid * 1.38 * scaleAnim, 0, 0, Math.PI * 2);
+  }
+  ctx.fill();
+  ctx.restore();
+
+  // 3) Weapon-specific distinct volumetric geometry
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  if (frontMode) {
+    // Camera-facing iconic rosette / star blast
+    const count = profile.starCount + (weapon === 'shotgun' ? 2 : 0);
+    for (let i = 0; i < count; i += 1) {
+      const a = (i / count) * Math.PI * 2 + rnd(seed + i * 17) * 0.32 + elapsed * 1.4;
+      const len = profile.starLen * (0.72 + rnd(seed + i * 29) * 0.56) * scaleAnim;
+      const hw = (profile.forwardWid * 0.38) * (0.65 + rnd(seed + i * 13) * 0.52);
+      drawMuzzleSpike(ctx, a, len, hw, seed + i * 19, profile.coreTint, profile.midTint, profile.outerTint, fade * 0.92);
+    }
+  } else if (backMode) {
+    // Over-the-shoulder / rear silhouette wrap flare
+    for (let i = 0; i < profile.starCount; i += 1) {
+      const a = ((i / Math.max(1, profile.starCount - 1)) - 0.5) * Math.PI * 1.65 + (rnd(seed + i * 11) - 0.5) * 0.24;
+      const len = profile.starLen * 0.78 * (0.7 + rnd(seed + i * 23) * 0.5) * scaleAnim;
+      drawMuzzleSpike(ctx, a, len, profile.forwardWid * 0.3, seed + i * 13, profile.coreTint, profile.midTint, profile.outerTint, fade * 0.85);
+    }
+  } else {
+    // Side firing (works identically mirrored for BOTH left and right!)
+    // Forward incandescent jet + supersonic Mach diamonds
+    drawMachDiamondSpear(ctx, profile.forwardLen * scaleAnim, profile.forwardWid * scaleAnim, profile.machDiamonds, fade, plasmaVent);
+
+    // Asymmetric jagged secondary forward spikes for organic realism
+    const fwdSpikes = Math.max(2, Math.floor(profile.starCount * 0.65));
+    for (let i = 0; i < fwdSpikes; i += 1) {
+      const a = (rnd(seed + 41 + i * 17) - 0.5) * (weapon === 'shotgun' ? 1.15 : 0.72);
+      const len = profile.forwardLen * (0.48 + rnd(seed + 53 + i * 11) * 0.42) * scaleAnim;
+      const hw = profile.forwardWid * (0.2 + rnd(seed + 61 + i * 7) * 0.16);
+      drawMuzzleSpike(ctx, a, len, hw, seed + i * 31, profile.coreTint, profile.midTint, profile.outerTint, fade * 0.86);
+    }
+
+    // Muzzle brake / compensator lateral gas vents (huge backward-angled V-blast on Barrett .50!)
+    if (profile.sideVents > 0) {
+      const pairs = Math.ceil(profile.sideVents / 2);
+      for (let p = 0; p < pairs; p += 1) {
+        const ventOffset = p === 0 ? 0 : 12 * p;
+        const spreadAngle = profile.sideVentAngle + (rnd(seed + 71 + p * 19) - 0.5) * 0.14;
+        const ventLen = profile.sideVentLen * (p === 0 ? 1 : 0.72) * scaleAnim;
+        const ventHw = Math.max(7, profile.forwardWid * (weapon === 'sniper' || weapon === 'sniper50' ? 0.52 : 0.42));
+        for (const sign of [-1, 1]) {
+          ctx.save();
+          ctx.translate(ventOffset, 0);
+          drawMuzzleSpike(
+            ctx,
+            sign * spreadAngle,
+            ventLen * (0.85 + rnd(seed + 83 + p * 7 + sign) * 0.3),
+            ventHw,
+            seed + 97 + p * 11 + sign,
+            profile.coreTint,
+            profile.midTint,
+            profile.outerTint,
+            fade * 0.9,
+          );
+          ctx.restore();
+        }
+      }
+    }
+
+    // Authentic Revolver cylinder-gap / Flintlock pan flash slightly behind the barrel!
+    if (profile.cylinderVent) {
+      ctx.save();
+      ctx.translate(weapon === 'flintlock' ? -36 : -44, weapon === 'flintlock' ? -4 : 2);
+      for (const sign of [-1, 1]) {
+        drawMuzzleSpike(
+          ctx,
+          sign * (weapon === 'flintlock' ? 1.9 : 1.52) + (rnd(seed + sign * 29) - 0.5) * 0.16,
+          (weapon === 'flintlock' ? 38 : 34) * scaleAnim,
+          8.5,
+          seed + 131 + sign,
+          profile.coreTint,
+          profile.midTint,
+          profile.outerTint,
+          fade * 0.82,
+        );
+      }
+      const gapGlow = ctx.createRadialGradient(0, 0, 1, 0, 0, 20 * scaleAnim);
+      gapGlow.addColorStop(0, `rgba(255,255,235,${0.86 * fade})`);
+      gapGlow.addColorStop(0.5, `rgba(255,174,56,${0.48 * fade})`);
+      gapGlow.addColorStop(1, 'rgba(220,72,16,0)');
+      ctx.fillStyle = gapGlow;
+      ctx.beginPath();
+      ctx.arc(0, 0, 20 * scaleAnim, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+  ctx.restore();
+
+  // 4) Blend authentic photographic ActionVFX plate as ORGANIC texture grit (never replaces weapon geometry!)
+  const realMuzzle = !plasmaVent && profile.plateAlpha > 0 ? getRealVfxPlate('muzzleFlash') : null;
   if (realMuzzle) {
-    // Draw authentic photographic ActionVFX rifle muzzle flash aligned right at barrel origin
-    const flashLen = (weapon === 'shotgun' || weapon === 'sniper' || weapon === 'sniper50' ? 230 : weapon === 'assaultRifle' ? 195 : weapon === 'silenced' ? 92 : 155)
-      * (angle === 'front' ? 0.62 : angle === 'back' ? 0.72 : 1)
-      * (0.84 + fade * 0.24);
-    const flashHeight = flashLen * (realMuzzle.height / Math.max(1, realMuzzle.width)) * (angle === 'front' ? 1.48 : 1.08);
+    const flashLen = profile.forwardLen * 1.18 * (frontMode ? 0.68 : backMode ? 0.78 : 1) * scaleAnim;
+    const flashHeight = flashLen * (realMuzzle.height / Math.max(1, realMuzzle.width)) * (frontMode ? 1.55 : 1.05);
     ctx.save();
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     if (rnd(seed + 19) > 0.5) ctx.scale(1, -1);
     ctx.globalCompositeOperation = 'screen';
-    ctx.globalAlpha = Math.min(1, fade * 1.15);
-    ctx.drawImage(realMuzzle, -flashLen * 0.165, -flashHeight * 0.52, flashLen, flashHeight);
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.globalAlpha = Math.min(0.68, fade * 0.72);
-    ctx.drawImage(realMuzzle, -flashLen * 0.165, -flashHeight * 0.52, flashLen, flashHeight);
+    ctx.globalAlpha = Math.min(0.88, fade * profile.plateAlpha * 1.15);
+    ctx.drawImage(realMuzzle, -flashLen * 0.165, -flashHeight * 0.5, flashLen, flashHeight);
     ctx.restore();
-  } else {
-    drawPresetMuzzleGeometry(ctx, geometry, fade * (preset?.intensity ?? 1), plasmaVent ? '#67e8f9' : '#ff9a2f', seed, angle, weapon);
+  } else if (plasmaVent || weapon === 'minigun') {
+    drawPresetMuzzleGeometry(ctx, preset?.geometry ?? defaultGeometry, fade * 0.65 * (preset?.intensity ?? 1), plasmaVent ? '#67e8f9' : '#ff9a2f', seed, angle, weapon);
   }
 
-  // Only apply wide stylized anamorphic laser streak & lens ghost rings for sci-fi/procedural fallback;
-  // when using the real photographic ActionVFX rifle flash, add only a tight, natural optical core glow.
-  if (realMuzzle) {
-    if (elapsed < 0.08) {
-      const coreFade = Math.max(0, 1 - elapsed / 0.08);
-      ctx.save();
-      ctx.globalCompositeOperation = 'screen';
-      const tightGlow = ctx.createRadialGradient(0, 0, 1, 0, 0, 42 * (0.7 + 0.35 * coreFade));
-      tightGlow.addColorStop(0, `rgba(255,248,225,${0.55 * coreFade})`);
-      tightGlow.addColorStop(0.35, `rgba(255,190,105,${0.22 * coreFade})`);
-      tightGlow.addColorStop(1, 'rgba(255,120,30,0)');
-      ctx.fillStyle = tightGlow;
-      ctx.beginPath();
-      ctx.arc(0, 0, 42 * (0.7 + 0.35 * coreFade), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-    ctx.restore();
-    return;
-  }
+  // 5) Incandescent blinding white-hot muzzle origin core
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const coreR = Math.max(10, profile.forwardWid * (frontMode ? 0.92 : 0.78) * scaleAnim);
+  const coreGrad = ctx.createRadialGradient(frontMode ? 0 : 4, 0, 0.5, frontMode ? 0 : 4, 0, coreR);
+  coreGrad.addColorStop(0, `rgba(255,255,255,${Math.min(1, fade * 1.3)})`);
+  coreGrad.addColorStop(0.28, profile.coreTint);
+  coreGrad.addColorStop(0.62, profile.midTint);
+  coreGrad.addColorStop(1, 'rgba(255,110,20,0)');
+  ctx.globalAlpha = Math.min(1, fade * 1.05);
+  ctx.fillStyle = coreGrad;
+  ctx.beginPath();
+  ctx.arc(frontMode ? 0 : 4, 0, coreR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 
-  // Video Copilot Optical Flares: horizontal anamorphic streak + starburst core
-  if (elapsed < 0.14) {
-    const flareFade = Math.max(0, 1 - elapsed / 0.14);
-    const streakWidth = Math.max(220, width * (weapon === 'shotgun' || weapon === 'sniper' || weapon === 'sniper50' ? 0.85 : 0.56)) * flareFade;
+  // 6) Cinema anamorphic horizontal lens streak scaled per weapon class
+  if (elapsed < Math.min(0.14, flashDuration * 0.85) && profile.anamorphicMul > 0.3) {
+    const flareFade = Math.max(0, 1 - elapsed / Math.min(0.14, flashDuration * 0.85));
+    const streakWidth = Math.max(150, width * 0.38 * profile.anamorphicMul) * (0.65 + 0.35 * flareFade);
+    const streakH = (weapon === 'sniper' || weapon === 'sniper50' || plasmaVent ? 5.2 : 3.2) * flareFade;
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
     const anamorphic = ctx.createLinearGradient(-streakWidth * 0.5, 0, streakWidth * 0.5, 0);
     anamorphic.addColorStop(0, 'rgba(0,0,0,0)');
-    anamorphic.addColorStop(0.28, plasmaVent ? `rgba(34,211,238,${0.26 * flareFade})` : `rgba(255,155,60,${0.24 * flareFade})`);
-    anamorphic.addColorStop(0.47, plasmaVent ? `rgba(207,250,254,${0.86 * flareFade})` : `rgba(255,244,205,${0.88 * flareFade})`);
-    anamorphic.addColorStop(0.5, `rgba(255,255,255,${0.98 * flareFade})`);
-    anamorphic.addColorStop(0.53, plasmaVent ? `rgba(125,211,252,${0.86 * flareFade})` : `rgba(255,230,150,${0.88 * flareFade})`);
-    anamorphic.addColorStop(0.72, plasmaVent ? `rgba(139,92,246,${0.2 * flareFade})` : `rgba(255,120,40,${0.22 * flareFade})`);
+    anamorphic.addColorStop(0.32, `rgba(${profile.streakRgb},${0.24 * flareFade})`);
+    anamorphic.addColorStop(0.47, `rgba(255,248,225,${0.8 * flareFade})`);
+    anamorphic.addColorStop(0.5, `rgba(255,255,255,${0.95 * flareFade})`);
+    anamorphic.addColorStop(0.53, `rgba(255,240,200,${0.8 * flareFade})`);
+    anamorphic.addColorStop(0.68, `rgba(${profile.streakRgb},${0.22 * flareFade})`);
     anamorphic.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = anamorphic;
-    ctx.fillRect(-streakWidth * 0.5, -3.5, streakWidth, 7);
-
-    // Wide soft bloom pass
-    ctx.globalCompositeOperation = 'lighter';
-    const starGlow = ctx.createRadialGradient(0, 0, 1, 0, 0, 74 * (0.65 + 0.55 * flareFade));
-    starGlow.addColorStop(0, `rgba(255,255,255,${0.96 * flareFade})`);
-    starGlow.addColorStop(0.18, plasmaVent ? `rgba(125,211,252,${0.65 * flareFade})` : `rgba(255,205,105,${0.68 * flareFade})`);
-    starGlow.addColorStop(0.52, plasmaVent ? `rgba(56,189,248,${0.22 * flareFade})` : `rgba(255,112,28,${0.24 * flareFade})`);
-    starGlow.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = starGlow;
-    ctx.beginPath();
-    ctx.arc(0, 0, 74 * (0.65 + 0.55 * flareFade), 0, Math.PI * 2);
-    ctx.fill();
+    ctx.fillRect(-streakWidth * 0.5, -streakH * 0.5, streakWidth, streakH);
     ctx.restore();
   }
+
   ctx.restore();
 
-  // Optical lens ghosts mirrored across optical axis
-  if (elapsed < 0.13) {
+  // Optical lens ghosts mirrored across optical axis for heavy / plasma weapons
+  if (elapsed < 0.13 && profile.anamorphicMul >= 0.92) {
     const ghostFade = Math.max(0, 1 - elapsed / 0.13);
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
@@ -3720,9 +4046,9 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
     const dy = height * 0.5 - mark.y;
     const ghosts: Array<[number, number, string]> = [
       [0.35, 16, plasmaVent ? '103,232,249' : '255,204,112'],
-      [0.72, 28, plasmaVent ? '196,181,253' : '255,148,74'],
+      [0.72, 26, plasmaVent ? '196,181,253' : '255,148,74'],
       [1.18, 12, plasmaVent ? '186,230,253' : '253,230,138'],
-      [1.48, 38, plasmaVent ? '56,189,248' : '255,115,48'],
+      [1.46, 34, plasmaVent ? '56,189,248' : '255,115,48'],
     ];
     for (const [factor, radius, rgb] of ghosts) {
       const gx = mark.x + dx * factor;
@@ -3741,32 +4067,46 @@ function drawMuzzleFlash(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: 
 }
 
 function drawMuzzleSparks(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, width: number, height: number): void {
-  const life = 0.42;
+  const life = 0.48;
   if (elapsed < 0 || elapsed >= life) return;
   const fade = 1 - elapsed / life;
-  const rawAngle = mark.firingAngle ?? 'side';
-  const forward = rawAngle === 'left' ? Math.PI : rawAngle === 'back' ? Math.PI * 0.82 : rawAngle === 'front' ? -Math.PI / 2 : 0;
+  const weapon = mark.weapon ?? 'pistol9mm';
+  const profile = getWeaponFlashProfile(weapon);
+  const rawAngle = mark.firingAngle ?? 'right';
+  const isRadial = rawAngle === 'front';
+  const forward = rawAngle === 'left'
+    ? Math.PI
+    : rawAngle === 'back'
+      ? Math.PI * 0.92
+      : rawAngle === 'topDown'
+        ? Math.PI * 0.5
+        : 0;
   const intensity = getVfxPresetForMark(mark)?.intensity ?? 1;
-  const plasmaVent = mark.weapon === 'sciFiLaser' || mark.weapon === 'sciFiPlasma';
+  const plasmaVent = weapon === 'sciFiLaser' || weapon === 'sciFiPlasma';
+  const sparkCount = Math.round(32 * profile.sparkBoost);
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
-  for (let i = 0; i < 38; i += 1) {
+  ctx.lineCap = 'round';
+  for (let i = 0; i < sparkCount; i += 1) {
     const seed = getMarkSeed(mark, 811 + i * 37);
-    const angle = forward + (rnd(seed) - 0.5) * (rawAngle === 'front' || rawAngle === 'topDown' ? Math.PI * 1.8 : 1.18);
-    const speed = (210 + rnd(seed + 2) * 610) * intensity;
-    const vx = Math.cos(angle) * speed;
-    const vy = Math.sin(angle) * speed - 34;
+    const angle = isRadial
+      ? rnd(seed) * Math.PI * 2
+      : forward + (rnd(seed) - 0.5) * (rawAngle === 'topDown' ? 1.55 : weapon === 'shotgun' ? 1.48 : 1.05);
+    const speed = (180 + rnd(seed + 2) * 660) * intensity * (0.78 + profile.sparkBoost * 0.16);
+    const drag = 1 - Math.min(0.6, elapsed * 1.15);
+    const vx = Math.cos(angle) * speed * drag;
+    const vy = Math.sin(angle) * speed * drag - 26;
     const x = mark.x + vx * elapsed;
     const y = mark.y + vy * elapsed + 0.5 * 680 * elapsed * elapsed;
-    if (x < -8 || x > width + 8 || y < -8 || y > height + 8) continue;
-    const radius = 0.55 + rnd(seed + 5) * 1.8;
-    const trailTime = Math.max(0, elapsed - (0.018 + rnd(seed + 7) * 0.02));
+    if (x < -24 || x > width + 24 || y < -24 || y > height + 24) continue;
+    const radius = 0.65 + rnd(seed + 5) * 1.85;
+    const trailTime = Math.max(0, elapsed - (0.02 + rnd(seed + 7) * 0.024));
     const trailX = mark.x + vx * trailTime;
     const trailY = mark.y + vy * trailTime + 0.5 * 680 * trailTime * trailTime;
     ctx.strokeStyle = plasmaVent
-      ? `rgba(84,${210 + Math.round(rnd(seed + 11) * 45)},255,${fade * 0.86})`
-      : `rgba(255,${142 + Math.round(rnd(seed + 11) * 104)},${42 + Math.round(rnd(seed + 13) * 35)},${fade * 0.82})`;
-    ctx.lineWidth = radius * 1.2;
+      ? `rgba(84,${210 + Math.round(rnd(seed + 11) * 45)},255,${fade * 0.88})`
+      : `rgba(255,${132 + Math.round(rnd(seed + 11) * 112)},${38 + Math.round(rnd(seed + 13) * 40)},${fade * 0.85})`;
+    ctx.lineWidth = radius * 1.3;
     ctx.beginPath();
     ctx.moveTo(trailX, trailY);
     ctx.lineTo(x, y);
@@ -3780,26 +4120,45 @@ function drawMuzzleSparks(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed:
 }
 
 function drawMuzzleSmoke(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number): void {
-  if (elapsed < 0.035 || elapsed > 1.85) return;
-  const ageFade = Math.max(0, 1 - elapsed / 1.85);
-  const rawAngle = mark.firingAngle ?? 'side';
-  const direction = rawAngle === 'left' ? -1 : rawAngle === 'back' ? -0.58 : 1;
+  if (elapsed < 0.025 || elapsed > 2.15) return;
+  const weapon = mark.weapon ?? 'pistol9mm';
+  const profile = getWeaponFlashProfile(weapon);
+  const ageFade = Math.max(0, 1 - elapsed / 2.15);
+  const rawAngle = mark.firingAngle ?? 'right';
+  const isFront = rawAngle === 'front';
+  const dirX = rawAngle === 'left' ? -1 : rawAngle === 'back' ? -0.52 : rawAngle === 'topDown' || isFront ? 0 : 1;
+  const dirY = rawAngle === 'topDown' ? 1 : 0;
   const seed = getMarkSeed(mark, 1291);
+  const count = Math.round(16 * Math.min(1.6, Math.max(0.65, profile.smokeCloudBoost)));
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
-  for (let i = 0; i < 18; i += 1) {
-    const puffAge = elapsed - i * 0.065;
-    if (puffAge < 0 || puffAge > 1.48) continue;
-    const drift = 14 + rnd(seed + i * 13) * 28;
-    const x = mark.x + direction * (5 + puffAge * drift) + Math.sin(puffAge * 5 + i) * 5;
-    const y = mark.y - puffAge * (12 + rnd(seed + i * 19) * 16) + Math.sin(puffAge * 4.2 + i * 0.7) * 7;
-    const radius = 7 + puffAge * (18 + rnd(seed + i * 23) * 13);
-    const puffFade = ageFade * Math.max(0, 1 - puffAge / 1.55) * (0.08 + rnd(seed + i * 29) * 0.075);
-    const cloud = ctx.createRadialGradient(x - radius * 0.2, y - radius * 0.15, 0, x, y, radius);
-    cloud.addColorStop(0, `rgba(195,180,157,${puffFade})`);
-    cloud.addColorStop(0.42, `rgba(133,127,119,${puffFade * 0.72})`);
-    cloud.addColorStop(0.78, `rgba(86,83,80,${puffFade * 0.28})`);
-    cloud.addColorStop(1, 'rgba(58,56,55,0)');
+  for (let i = 0; i < count; i += 1) {
+    const puffAge = elapsed - i * 0.055;
+    if (puffAge < 0 || puffAge > 1.65) continue;
+    const spreadAngle = rnd(seed + i * 31) * Math.PI * 2;
+    const forwardDrift = 18 + rnd(seed + i * 13) * 44 * profile.smokeCloudBoost;
+    const radialOffset = isFront ? (8 + puffAge * (24 + rnd(seed + i * 17) * 26)) : 0;
+    const x = mark.x
+      + dirX * (6 + puffAge * forwardDrift)
+      + Math.cos(spreadAngle) * radialOffset
+      + Math.sin(puffAge * 4.5 + i) * 7;
+    const y = mark.y
+      + dirY * puffAge * 26
+      + Math.sin(spreadAngle) * radialOffset * 0.85
+      - puffAge * (16 + rnd(seed + i * 19) * 22)
+      + Math.sin(puffAge * 3.8 + i * 0.7) * 6;
+    const radius = (8 + puffAge * (22 + rnd(seed + i * 23) * 16)) * Math.min(1.5, Math.max(0.75, profile.smokeCloudBoost * 0.85));
+    const hotLit = Math.max(0, 1 - puffAge / 0.24) * (weapon === 'silenced' ? 0.2 : 0.72);
+    const puffFade = ageFade * Math.max(0, 1 - puffAge / 1.7) * (0.095 + rnd(seed + i * 29) * 0.08) * Math.min(1.45, profile.smokeCloudBoost);
+    const cloud = ctx.createRadialGradient(x - radius * 0.18, y - radius * 0.14, 0, x, y, radius);
+    if (hotLit > 0.05) {
+      cloud.addColorStop(0, `rgba(${Math.round(210 + 45 * hotLit)},${Math.round(176 + 18 * hotLit)},${Math.round(145 - 35 * hotLit)},${puffFade * 1.15})`);
+    } else {
+      cloud.addColorStop(0, `rgba(202,196,186,${puffFade})`);
+    }
+    cloud.addColorStop(0.45, `rgba(136,132,126,${puffFade * 0.72})`);
+    cloud.addColorStop(0.8, `rgba(82,80,78,${puffFade * 0.28})`);
+    cloud.addColorStop(1, 'rgba(54,52,52,0)');
     ctx.fillStyle = cloud;
     ctx.beginPath();
     ctx.arc(x, y, radius, 0, Math.PI * 2);
@@ -3813,108 +4172,270 @@ const RIFLE_CASING_WEAPONS = new Set<WeaponId>(['ar15', 'assaultRifle', 'ak47', 
 function drawShellCasings(ctx: CanvasRenderingContext2D, mark: VfxMark, elapsed: number, height: number): void {
   const weapon = mark.weapon ?? 'pistol9mm';
   if (weapon === 'sciFiLaser' || weapon === 'sciFiPlasma' || weapon === 'flintlock') return;
-  const rawAngle = mark.firingAngle ?? 'side';
+  const rawAngle = mark.firingAngle ?? 'right';
   const angle = rawAngle === 'left' || rawAngle === 'right' ? 'side' : rawAngle === 'topDown' ? 'front' : rawAngle;
   const count = getBurstShotCount(mark.burstMode);
   const shotInterval = getBurstShotInterval(weapon);
   const shotgunHull = weapon === 'shotgun';
-  const heavy50 = weapon === 'minigun' || weapon === 'sniper50';
+  const heavy50 = weapon === 'minigun' || weapon === 'sniper50' || weapon === 'sniper';
   const rifleCase = RIFLE_CASING_WEAPONS.has(weapon);
-  const gravity = 1050;
-  const groundY = height - 3;
+  const silenced = weapon === 'silenced';
+  const gravity = 980;
+  const groundY = height - 4;
+  // Barrel-to-breech offset so brass visibly ejects BEHIND the muzzle flash in BOTH left and right positions!
+  const breechOffsetX = rawAngle === 'left' ? 42 : rawAngle === 'right' || rawAngle === 'side' ? -42 : 0;
+  const breechOffsetY = rawAngle === 'topDown' ? -30 : 4;
 
   for (let i = 0; i < count; i += 1) {
     const shotElapsed = elapsed - i * shotInterval;
     if (shotElapsed < 0) continue;
-    const seed = mark.id * 31 + i * 13;
-    const direction = i % 2 === 0 ? 1 : -1;
-    const perspectiveScale = angle === 'back' ? 0.72 : angle === 'front' ? 1.08 : 1;
-    const initialX = mark.x + (rnd(seed) - 0.5) * 8 + (angle === 'front' ? 4 : angle === 'back' ? -3 : 0);
-    const initialY = mark.y + (rnd(seed + 1) - 0.5) * 8;
-    const ejectionDirection = rawAngle === 'left' ? -1 : rawAngle === 'right' ? 1 : angle === 'back' ? -direction : direction;
-    const velocityX = ejectionDirection * (angle === 'side' ? 145 : 82 + rnd(seed + 2) * 60);
+    const seed = mark.id * 31 + i * 17;
+    const altDir = i % 2 === 0 ? 1 : -1;
+    const perspectiveScale = angle === 'back' ? 0.8 : angle === 'front' ? 1.15 : 1.06;
+    const initialX = mark.x + breechOffsetX + (rnd(seed) - 0.5) * 6 + (angle === 'front' ? 10 : angle === 'back' ? -6 : 0);
+    const initialY = mark.y + breechOffsetY + (rnd(seed + 1) - 0.5) * 5;
+
+    // Tiny crisp white-hot breech smoke puff right as the bolt kicks the casing out
+    if (shotElapsed < 0.34) {
+      const pFade = Math.max(0, 1 - shotElapsed / 0.34);
+      const px = initialX;
+      const py = initialY - shotElapsed * 28;
+      const pr = 6 + shotElapsed * 24;
+      ctx.save();
+      const puff = ctx.createRadialGradient(px, py, 0.5, px, py, pr);
+      puff.addColorStop(0, `rgba(225,220,210,${0.32 * pFade})`);
+      puff.addColorStop(0.55, `rgba(148,144,138,${0.16 * pFade})`);
+      puff.addColorStop(1, 'rgba(100,96,92,0)');
+      ctx.fillStyle = puff;
+      ctx.beginPath();
+      ctx.arc(px, py, pr, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Authentic ejection side: left-facing shooter kicks brass left/upward-back, right-facing kicks brass right/upward-back, front kicks to shooter's right
+    const ejectionDirection = rawAngle === 'left'
+      ? 1 // shooter facing left: ejection port throws slightly up & back (toward right)
+      : rawAngle === 'right' || rawAngle === 'side'
+        ? -1 // shooter facing right: ejection port throws slightly up & back (toward left)
+        : angle === 'back'
+          ? altDir
+          : 1;
+    const baseVx = (silenced ? 78 : shotgunHull ? 128 : heavy50 ? 156 : 138) + rnd(seed + 2) * 76;
+    const velocityX = ejectionDirection * (angle === 'side' ? baseVx : baseVx * 0.85);
     const velocityY = angle === 'front'
-      ? -95 - rnd(seed + 3) * 65
+      ? -195 - rnd(seed + 3) * 95
       : angle === 'back'
-        ? -205 - rnd(seed + 3) * 75
-        : -270 - rnd(seed + 3) * 140;
-    const impactTime = Math.max(0, (-velocityY + Math.sqrt(velocityY * velocityY + 2 * gravity * (groundY - initialY))) / gravity);
-    const impactVelocity = velocityY + gravity * impactTime;
-    const reboundVelocity = -impactVelocity * 0.34;
-    const reboundDuration = (-2 * reboundVelocity) / gravity;
+        ? -240 - rnd(seed + 3) * 90
+        : -(silenced ? 175 : shotgunHull ? 255 : 290) - rnd(seed + 3) * 120;
+
+    const impactTime = Math.max(0, (-velocityY + Math.sqrt(Math.max(0, velocityY * velocityY + 2 * gravity * Math.max(10, groundY - initialY)))) / gravity);
+    const impactVy = velocityY + gravity * impactTime;
+    const bounce1Vy = -impactVy * 0.38;
+    const bounce1Dur = (-2 * bounce1Vy) / gravity;
+    const bounce2Vy = bounce1Vy * 0.42;
+    const bounce2Dur = (-2 * bounce2Vy) / gravity;
 
     let x: number;
     let y: number;
     let rotation: number;
+    const spinRate = ejectionDirection * (silenced ? 13 : shotgunHull ? 16 : 21 + rnd(seed + 4) * 14);
     if (shotElapsed <= impactTime) {
       x = initialX + velocityX * shotElapsed;
       y = initialY + velocityY * shotElapsed + 0.5 * gravity * shotElapsed * shotElapsed;
-      rotation = shotElapsed * ejectionDirection * (18 + rnd(seed + 4) * 12);
+      rotation = shotElapsed * spinRate;
     } else {
-      const afterImpact = shotElapsed - impactTime;
-      const bounceTime = Math.min(afterImpact, reboundDuration);
-      x = initialX + velocityX * impactTime + velocityX * 0.62 * bounceTime;
-      if (afterImpact <= reboundDuration) {
-        y = groundY + reboundVelocity * afterImpact + 0.5 * gravity * afterImpact * afterImpact;
+      const after1 = shotElapsed - impactTime;
+      const impactX = initialX + velocityX * impactTime;
+      if (after1 <= bounce1Dur) {
+        x = impactX + velocityX * 0.62 * after1;
+        y = groundY + bounce1Vy * after1 + 0.5 * gravity * after1 * after1;
+        rotation = impactTime * spinRate + after1 * spinRate * 1.25;
       } else {
-        const fallingTime = afterImpact - reboundDuration;
-        y = groundY + 0.5 * gravity * fallingTime * fallingTime;
+        const after2 = after1 - bounce1Dur;
+        const b1EndX = impactX + velocityX * 0.62 * bounce1Dur;
+        if (after2 <= bounce2Dur) {
+          x = b1EndX + velocityX * 0.36 * after2;
+          y = groundY + bounce2Vy * after2 + 0.5 * gravity * after2 * after2;
+          rotation = impactTime * spinRate + bounce1Dur * spinRate * 1.25 + after2 * spinRate * 0.85;
+        } else {
+          const rest = after2 - bounce2Dur;
+          x = b1EndX + velocityX * 0.36 * bounce2Dur + velocityX * 0.08 * Math.min(rest, 0.35);
+          y = groundY;
+          rotation = Math.PI * 0.5 + (rnd(seed + 9) - 0.5) * 0.22;
+        }
       }
-      rotation = impactTime * ejectionDirection * 22 + afterImpact * ejectionDirection * (28 + rnd(seed + 4) * 18);
     }
 
-    if (shotElapsed > 2.4 || x < -16 || x > ctx.canvas.width + 16 || y < -16 || y > height + 12) continue;
+    if (shotElapsed > 2.6 || x < -24 || x > ctx.canvas.width + 24 || y < -24 || y > height + 16) continue;
+
+    // 3D end-over-end tumble foreshortening!
+    const tumblePhase = shotElapsed * (6.5 + rnd(seed + 6) * 4.5) + seed;
+    const foreshorten = Math.max(0.28, Math.abs(Math.cos(tumblePhase)));
+    const showingMouth = Math.sin(tumblePhase) > 0.35 && shotElapsed < impactTime + bounce1Dur;
+    const hotRimFade = Math.max(0, 1 - shotElapsed / 0.16);
+    const length = (shotgunHull ? 28 : heavy50 ? 27 : rifleCase ? 21 : 15 + rnd(seed + 5) * 2.5) * perspectiveScale;
+    const radius = (shotgunHull ? 5.2 : heavy50 ? 5.2 : rifleCase ? 3.8 : 3.4) * perspectiveScale;
+    const drawLen = length * (0.35 + 0.65 * foreshorten);
+
+    // Subtle soft ground shadow when near bottom edge
+    if (groundY - y < 48) {
+      const shFade = Math.max(0, 1 - (groundY - y) / 48) * 0.42;
+      ctx.save();
+      ctx.fillStyle = `rgba(0,0,0,${shFade})`;
+      ctx.beginPath();
+      ctx.ellipse(x, groundY + 1, drawLen * 0.48, Math.max(1.5, radius * 0.42), 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(rotation);
-    ctx.scale(perspectiveScale, perspectiveScale);
-    const length = shotgunHull ? 24 : heavy50 ? 22 : rifleCase ? 17 : 12 + rnd(seed + 5) * 2;
-    const radius = shotgunHull ? 4.1 : heavy50 ? 4.5 : rifleCase ? 3.2 : 2.7;
+    // Warm rotating specular highlight position based on spin angle
+    const glintOffset = Math.sin(tumblePhase * 1.35) * radius * 0.48;
+
     if (shotgunHull) {
-      ctx.fillStyle = '#991b3c';
+      // Ribbed crimson-red 12-gauge plastic hull + tall gleaming brass head + open crimped mouth
+      const hullGrad = ctx.createLinearGradient(-radius, 0, radius, 0);
+      hullGrad.addColorStop(0, '#5a0e22');
+      hullGrad.addColorStop(0.32, '#c81e3a');
+      hullGrad.addColorStop(0.56, '#991b2e');
+      hullGrad.addColorStop(1, '#3f0716');
+      ctx.fillStyle = hullGrad;
       ctx.beginPath();
-      ctx.roundRect(-radius, -length / 2 + 1, radius * 2, length - 2, radius * 0.65);
+      ctx.roundRect(-radius, -drawLen * 0.5, radius * 2, drawLen, radius * 0.45);
       ctx.fill();
-      ctx.fillStyle = '#d4a447';
-      ctx.fillRect(-radius - 0.6, length / 2 - 4.2, radius * 2 + 1.2, 3.2);
-      ctx.strokeStyle = 'rgba(255,232,169,0.8)';
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      ctx.moveTo(-radius + 0.8, length / 2 - 3.4);
-      ctx.lineTo(radius - 0.8, length / 2 - 3.4);
-      ctx.stroke();
+
+      // Subtle vertical plastic ribbing
+      ctx.strokeStyle = 'rgba(255,190,190,0.18)';
+      ctx.lineWidth = 0.65;
+      for (const rx of [-0.45, 0, 0.45]) {
+        ctx.beginPath();
+        ctx.moveTo(rx * radius, -drawLen * 0.42);
+        ctx.lineTo(rx * radius, drawLen * 0.24);
+        ctx.stroke();
+      }
+
+      // Gleaming brass headstamp base
+      const brassH = Math.max(4, drawLen * 0.34);
+      const brassGrad = ctx.createLinearGradient(-radius - 0.6, 0, radius + 0.6, 0);
+      brassGrad.addColorStop(0, '#6e4c14');
+      brassGrad.addColorStop(0.35, '#f6d170');
+      brassGrad.addColorStop(0.65, '#c9922d');
+      brassGrad.addColorStop(1, '#583b0e');
+      ctx.fillStyle = brassGrad;
+      ctx.fillRect(-radius - 0.5, drawLen * 0.5 - brassH, radius * 2 + 1, brassH);
+
+      // Thick extractor rim + silver primer dot
+      ctx.fillStyle = '#fde68a';
+      ctx.fillRect(-radius - 1.1, drawLen * 0.5 - 2.4, radius * 2 + 2.2, 2.4);
+
+      if (showingMouth) {
+        ctx.fillStyle = '#18060a';
+        ctx.beginPath();
+        ctx.ellipse(0, -drawLen * 0.48, radius * 0.85, Math.max(1.2, radius * 0.34), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Flying dark plastic shotgun wad right behind the barrel on shot frame!
+      if (i === 0 && shotElapsed < 0.38) {
+        const wadX = mark.x + (rawAngle === 'left' ? -1 : 1) * (40 + shotElapsed * 380);
+        const wadY = mark.y - shotElapsed * 45 + 0.5 * 520 * shotElapsed * shotElapsed;
+        ctx.restore();
+        ctx.save();
+        ctx.translate(wadX, wadY);
+        ctx.rotate(shotElapsed * 14);
+        ctx.fillStyle = `rgba(38,38,42,${Math.max(0, 1 - shotElapsed / 0.38) * 0.88})`;
+        ctx.fillRect(-4.5, -2.6, 9, 5.2);
+        ctx.restore();
+        continue;
+      }
     } else if (rifleCase) {
+      // Authentic bottlenecked tapered brass casing (5.56 / 7.62 / .50 BMG)
+      const bodyGrad = ctx.createLinearGradient(-radius, 0, radius, 0);
+      bodyGrad.addColorStop(0, heavy50 ? '#5c4110' : '#6c4912');
+      bodyGrad.addColorStop(0.28, heavy50 ? '#f3cb68' : '#f8d67a');
+      bodyGrad.addColorStop(0.55, heavy50 ? '#b9892a' : '#c6912e');
+      bodyGrad.addColorStop(1, '#4b330c');
       ctx.beginPath();
-      ctx.moveTo(-radius, length / 2);
-      ctx.lineTo(-radius * 0.83, -length * 0.02);
-      ctx.lineTo(-radius * 0.5, -length * 0.27);
-      ctx.lineTo(-radius * 0.5, -length / 2);
-      ctx.lineTo(radius * 0.5, -length / 2);
-      ctx.lineTo(radius * 0.5, -length * 0.27);
-      ctx.lineTo(radius * 0.83, -length * 0.02);
-      ctx.lineTo(radius, length / 2);
+      ctx.moveTo(-radius, drawLen * 0.5);
+      ctx.lineTo(-radius * 0.88, -drawLen * 0.04);
+      ctx.lineTo(-radius * 0.52, -drawLen * 0.28);
+      ctx.lineTo(-radius * 0.52, -drawLen * 0.5);
+      ctx.lineTo(radius * 0.52, -drawLen * 0.5);
+      ctx.lineTo(radius * 0.52, -drawLen * 0.28);
+      ctx.lineTo(radius * 0.88, -drawLen * 0.04);
+      ctx.lineTo(radius, drawLen * 0.5);
       ctx.closePath();
-      ctx.fillStyle = heavy50 ? '#92752d' : '#a66e16';
+      ctx.fillStyle = bodyGrad;
       ctx.fill();
-      ctx.strokeStyle = 'rgba(255,225,142,0.52)';
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
-      ctx.fillStyle = '#e0b957';
-      ctx.fillRect(-radius * 0.5, -length / 2, radius, length * 0.24);
-      ctx.fillStyle = '#d9a742';
-      ctx.fillRect(-radius * 1.12, length / 2 - 2.8, radius * 2.24, 2.8);
-      ctx.fillStyle = 'rgba(255,236,175,0.8)';
-      ctx.fillRect(-radius * 0.86, -length * 0.02, 0.85, length * 0.66);
+
+      // Dynamic rotating specular glint line along the brass
+      ctx.fillStyle = 'rgba(255,250,224,0.78)';
+      ctx.fillRect(glintOffset - 0.55, -drawLen * 0.24, 1.1, drawLen * 0.68);
+
+      // Extractor groove + thick gleaming rim
+      ctx.fillStyle = 'rgba(42,26,6,0.72)';
+      ctx.fillRect(-radius * 0.96, drawLen * 0.5 - 3.8, radius * 1.92, 1.3);
+      ctx.fillStyle = '#fbe18c';
+      ctx.fillRect(-radius * 1.16, drawLen * 0.5 - 2.5, radius * 2.32, 2.5);
+
+      if (showingMouth) {
+        ctx.fillStyle = '#1c1206';
+        ctx.beginPath();
+        ctx.ellipse(0, -drawLen * 0.49, radius * 0.5, Math.max(0.9, radius * 0.24), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
     } else {
-      ctx.fillStyle = '#a66e16';
+      // Straight-wall gleaming brass pistol casing (9mm / .45 ACP / .357)
+      const pGrad = ctx.createLinearGradient(-radius, 0, radius, 0);
+      pGrad.addColorStop(0, '#624110');
+      pGrad.addColorStop(0.3, '#fae08a');
+      pGrad.addColorStop(0.6, '#c78f28');
+      pGrad.addColorStop(1, '#4c320b');
+      ctx.fillStyle = pGrad;
       ctx.beginPath();
-      ctx.roundRect(-radius, -length / 2, radius * 2, length, radius * 0.68);
+      ctx.roundRect(-radius, -drawLen * 0.5, radius * 2, drawLen, radius * 0.45);
       ctx.fill();
-      ctx.fillStyle = '#f4ca70';
-      ctx.fillRect(-radius * 0.48, -length / 2 + 1, radius * 0.5, length - 2);
-      ctx.fillStyle = '#d9a742';
-      ctx.fillRect(-radius * 1.18, length / 2 - 2.5, radius * 2.36, 2.5);
+
+      // Shifting specular brass streak
+      ctx.fillStyle = 'rgba(255,252,228,0.82)';
+      ctx.fillRect(glintOffset - 0.5, -drawLen * 0.42, 1.0, drawLen * 0.72);
+
+      // Extractor groove & rim + spent silver primer glint when tumbling base-toward-camera
+      ctx.fillStyle = 'rgba(42,26,6,0.68)';
+      ctx.fillRect(-radius * 0.92, drawLen * 0.5 - 3.4, radius * 1.84, 1.1);
+      ctx.fillStyle = '#fde68a';
+      ctx.fillRect(-radius * 1.16, drawLen * 0.5 - 2.3, radius * 2.32, 2.3);
+
+      if (showingMouth) {
+        ctx.fillStyle = '#1f1407';
+        ctx.beginPath();
+        ctx.ellipse(0, -drawLen * 0.48, radius * 0.78, Math.max(1.0, radius * 0.3), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
+
+    // Warm orange muzzle-light rim reflection on the freshly ejected casing!
+    if (hotRimFade > 0.05) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = `rgba(255,196,92,${hotRimFade * 0.72})`;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, radius * 1.15, drawLen * 0.52, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Tiny sharp metallic star glint when spinning broadside to light
+    if (foreshorten > 0.88 && shotElapsed < 0.75 && Math.sin(tumblePhase * 2) > 0.4) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = 'rgba(255,252,225,0.85)';
+      ctx.beginPath();
+      ctx.arc(glintOffset, -drawLen * 0.08, Math.max(1.2, radius * 0.48), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     ctx.restore();
   }
 }
@@ -3928,14 +4449,15 @@ function drawMuzzle(
   velocity: { x: number; y: number } = { x: 0, y: 0 },
 ): void {
   const weapon = mark.weapon ?? 'pistol9mm';
+  const profile = getWeaponFlashProfile(weapon);
   const shotCount = getBurstShotCount(mark.burstMode);
   const shotInterval = getBurstShotInterval(weapon);
   const speed = Math.hypot(velocity.x, velocity.y);
   for (let shotIndex = 0; shotIndex < shotCount; shotIndex += 1) {
     const shotElapsed = elapsed - shotIndex * shotInterval;
-    if (shotElapsed < 0 || shotElapsed >= 0.42) continue;
-    if (shotElapsed < 0.17) {
-      // CC Force Motion Blur: sub-frame streak copies when panning or recoiling fast
+    if (shotElapsed < 0 || shotElapsed >= 0.48) continue;
+    if (shotElapsed < profile.duration) {
+      // Sub-frame motion streak copies when panning or recoiling fast
       if (speed > 60) {
         ctx.save();
         const samples = 3;
@@ -7305,26 +7827,32 @@ function drawMuzzleRelighting(ctx: CanvasRenderingContext2D, mark: VfxMark, elap
   const shotAge = Math.abs(elapsed - shotIndex * interval);
   const strength = Math.max(0, 1 - shotAge / 0.22);
   if (strength <= 0 || (elapsed > (shotCount - 1) * interval + 0.22)) return;
-  const plasmaVent = mark.weapon === 'sciFiLaser' || mark.weapon === 'sciFiPlasma';
+  const weapon = mark.weapon ?? 'pistol9mm';
+  const silenced = weapon === 'silenced';
+  const plasmaVent = weapon === 'sciFiLaser' || weapon === 'sciFiPlasma';
   const instantFlash = shotAge < 0.068 ? Math.max(0, 1 - shotAge / 0.068) : 0;
-  const angleByDirection: Record<FiringAngle, number> = { front: -Math.PI / 2, side: 0, left: Math.PI, right: 0, back: Math.PI / 2, topDown: Math.PI / 2 };
-  const angle = angleByDirection[mark.firingAngle ?? 'right'];
-  const lightX = mark.x + Math.cos(angle) * 110;
-  const lightY = mark.y + Math.sin(angle) * 110;
+  const firingAngle = mark.firingAngle ?? 'right';
+  const isFront = firingAngle === 'front';
+  const angleByDirection: Record<FiringAngle, number> = { front: 0, side: 0, left: Math.PI, right: 0, back: Math.PI, topDown: Math.PI / 2 };
+  const angle = angleByDirection[firingAngle];
+  const offsetDist = isFront ? 0 : firingAngle === 'back' ? 40 : 110;
+  const lightX = mark.x + Math.cos(angle) * offsetDist;
+  const lightY = mark.y + Math.sin(angle) * offsetDist;
+  const relightMul = silenced ? 0.28 : 1;
   ctx.save();
   ctx.globalCompositeOperation = 'screen';
-  ctx.globalAlpha = 0.56 * strength;
-  const glow = ctx.createRadialGradient(mark.x, mark.y, 2, lightX, lightY, 275);
+  ctx.globalAlpha = 0.56 * strength * relightMul;
+  const glow = ctx.createRadialGradient(mark.x, mark.y, 2, lightX, lightY, isFront ? 290 : 275);
   glow.addColorStop(0, plasmaVent ? 'rgba(207,250,254,0.9)' : 'rgba(255,245,198,0.9)');
   glow.addColorStop(0.32, plasmaVent ? 'rgba(56,189,248,0.44)' : 'rgba(255,166,74,0.44)');
   glow.addColorStop(1, plasmaVent ? 'rgba(14,165,233,0)' : 'rgba(255,104,34,0)');
   ctx.fillStyle = glow;
   ctx.beginPath();
-  ctx.ellipse(lightX, lightY, 275, 165, angle, 0, Math.PI * 2);
+  ctx.ellipse(lightX, lightY, isFront ? 245 : 275, isFront ? 245 : 165, angle, 0, Math.PI * 2);
   ctx.fill();
 
   // Instant 1-2 frame illumination flash (color-dodge + overlay) over clothes & nearby environment
-  if (instantFlash > 0) {
+  if (instantFlash > 0 && !silenced) {
     const envRadius = Math.max(240, Math.min(width, height) * 0.62);
     const envGlow = ctx.createRadialGradient(mark.x, mark.y, 4, mark.x, mark.y, envRadius);
     envGlow.addColorStop(0, plasmaVent ? `rgba(186,230,253,${0.48 * instantFlash})` : `rgba(255,228,175,${0.5 * instantFlash})`);

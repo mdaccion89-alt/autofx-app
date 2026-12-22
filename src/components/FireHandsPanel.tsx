@@ -35,7 +35,7 @@ export default function FireHandsPanel({
             Manos de Candela · Fuego
           </h3>
           <p className="mt-0.5 text-[10px] text-gray-400">
-            Fuego real encendido que sigue los brazos y deja rastro al mover
+            Fuego real en manos, brazos, pecho, cabeza o cuerpo siguiendo la silueta
           </p>
         </div>
         <button
@@ -162,13 +162,13 @@ export default function FireHandsPanel({
 
       <div className="mb-2.5">
         <p className="mb-1 text-[9px] font-semibold uppercase tracking-wider text-gray-400">Zona del cuerpo</p>
-        <div className="grid grid-cols-2 gap-1">
+        <div className="grid grid-cols-3 gap-1">
           {FIRE_HANDS_COVERAGES.map((cov: { id: FireHandsCoverage; label: string }) => (
             <button
               key={cov.id}
               type="button"
               onClick={() => onChange({ enabled: true, placementMode: 'body', coverage: cov.id })}
-              className={`rounded border px-1.5 py-1 text-[9px] font-semibold transition ${
+              className={`rounded border px-1 py-1.5 text-[9px] font-semibold transition ${
                 settings.coverage === cov.id
                   ? 'border-orange-300 bg-orange-500/25 text-white'
                   : 'border-night-700 bg-night-900/80 text-gray-300 hover:border-orange-400/40'
@@ -242,8 +242,8 @@ export default function FireHandsPanel({
           </span>
           <input
             type="range"
-            min="0.5"
-            max="2.0"
+            min="0.25"
+            max="3.0"
             step="0.05"
             value={settings.flameSize}
             onChange={(e) => onChange({ flameSize: Number(e.target.value) })}

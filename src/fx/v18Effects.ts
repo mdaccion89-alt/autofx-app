@@ -501,6 +501,74 @@ export function drawOpticalInvisibilityEffect(
   ctx.restore();
 }
 
+function drawRealisticFlameTongue(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  height: number,
+  phase: number,
+  alpha = 0.85,
+): void {
+  const sway = Math.sin(phase) * radius * 0.5;
+  const curl1 = Math.sin(phase * 1.9 + 0.6) * radius * 0.52;
+  const curl2 = Math.cos(phase * 2.6 + 1.2) * radius * 0.38;
+  const tipX = x + sway + curl1 * 0.6;
+  const tipY = y - height;
+
+  const trace = (ws: number, hs: number, ox: number, extra: number) => {
+    const r = radius * ws;
+    const h = height * hs;
+    ctx.beginPath();
+    ctx.moveTo(x + ox - r * 0.86, y + r * 0.16);
+    ctx.bezierCurveTo(
+      x + ox - r * 1.28, y - h * 0.24,
+      x + ox - r * 0.68 + curl1 * 0.65, y - h * 0.62,
+      x + ox + sway * hs + extra, y - h,
+    );
+    ctx.bezierCurveTo(
+      x + ox + r * 0.56 + curl2 * 0.65, y - h * 0.58,
+      x + ox + r * 1.2, y - h * 0.2,
+      x + ox + r * 0.84, y + r * 0.16,
+    );
+    ctx.quadraticCurveTo(x + ox, y + r * 0.48, x + ox - r * 0.86, y + r * 0.16);
+    ctx.closePath();
+  };
+
+  ctx.save();
+  // Saturated outer fire body (source-over keeps crimson-orange contrast on bright video!)
+  ctx.globalCompositeOperation = 'source-over';
+  const outerG = ctx.createLinearGradient(x, y + radius * 0.2, tipX, tipY);
+  outerG.addColorStop(0, `rgba(249, 115, 22, ${(alpha * 0.9).toFixed(3)})`);
+  outerG.addColorStop(0.46, `rgba(220, 38, 38, ${(alpha * 0.82).toFixed(3)})`);
+  outerG.addColorStop(0.84, `rgba(127, 29, 29, ${(alpha * 0.36).toFixed(3)})`);
+  outerG.addColorStop(1, 'rgba(69, 10, 10, 0)');
+  ctx.fillStyle = outerG;
+  trace(1.04, 1.0, 0, curl1 * 0.32);
+  ctx.fill();
+
+  // Golden mid sheet
+  ctx.globalCompositeOperation = 'screen';
+  const midG = ctx.createLinearGradient(x, y, tipX - curl2 * 0.3, y - height * 0.72);
+  midG.addColorStop(0, `rgba(254, 240, 138, ${(alpha * 0.95).toFixed(3)})`);
+  midG.addColorStop(0.36, `rgba(251, 146, 60, ${(alpha * 0.86).toFixed(3)})`);
+  midG.addColorStop(1, 'rgba(234, 88, 12, 0)');
+  ctx.fillStyle = midG;
+  trace(0.66, 0.74, curl2 * 0.12, -curl2 * 0.4);
+  ctx.fill();
+
+  // Incandescent base core
+  ctx.globalCompositeOperation = 'lighter';
+  const coreG = ctx.createLinearGradient(x, y, x + sway * 0.25, y - height * 0.42);
+  coreG.addColorStop(0, `rgba(255, 255, 248, ${(alpha * 0.82).toFixed(3)})`);
+  coreG.addColorStop(0.45, `rgba(253, 224, 71, ${(alpha * 0.54).toFixed(3)})`);
+  coreG.addColorStop(1, 'rgba(249, 115, 22, 0)');
+  ctx.fillStyle = coreG;
+  trace(0.36, 0.4, 0, curl1 * 0.12);
+  ctx.fill();
+  ctx.restore();
+}
+
 function drawFlameSegment(
   ctx: CanvasRenderingContext2D,
   ax: number,
@@ -512,68 +580,59 @@ function drawFlameSegment(
   scale: number,
 ): void {
   const steps = 6;
+  // Subtle dark rising smoke plumes behind flame tips for realism
+  ctx.save();
+  for (let s = 0; s < 3; s += 1) {
+    const t = (s + 0.5) / 3;
+    const sx = ax + (bx - ax) * t + Math.sin(elapsed * 4.5 + seed + s * 2.1) * 14 * scale;
+    const sy = ay + (by - ay) * t - (38 + rnd(seed + s * 13) * 32) * scale;
+    const sr = (22 + rnd(seed + s * 7) * 14) * scale;
+    const sg = ctx.createRadialGradient(sx, sy, 2, sx, sy, sr);
+    sg.addColorStop(0, 'rgba(28, 20, 18, 0.26)');
+    sg.addColorStop(1, 'rgba(18, 12, 10, 0)');
+    ctx.fillStyle = sg;
+    ctx.beginPath();
+    ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
   for (let i = 0; i <= steps; i += 1) {
     const t = i / steps;
     const px = ax + (bx - ax) * t;
     const py = ay + (by - ay) * t;
-    const flick = 0.72 + 0.28 * Math.sin(elapsed * 22 + seed + i * 2.1);
-    const r = (20 + rnd(seed + i * 5) * 14) * scale * flick;
-    const rise = (16 + rnd(seed + i * 9) * 24) * scale * flick;
-
-    // 4-pass Exponential Glow rising flame
-    ctx.save();
-    ctx.globalCompositeOperation = 'screen';
-    const outer = ctx.createRadialGradient(px, py - rise * 0.45, 2, px, py - rise * 0.45, r * 2.1);
-    outer.addColorStop(0, 'rgba(239, 68, 68, 0.52)');
-    outer.addColorStop(0.55, 'rgba(234, 88, 12, 0.22)');
-    outer.addColorStop(1, 'rgba(234, 88, 12, 0)');
-    ctx.fillStyle = outer;
-    ctx.beginPath();
-    ctx.arc(px, py - rise * 0.45, r * 2.1, 0, Math.PI * 2);
-    ctx.fill();
-
-    const mid = ctx.createRadialGradient(px, py - rise * 0.35, 1, px, py - rise * 0.35, r * 1.15);
-    mid.addColorStop(0, 'rgba(251, 146, 60, 0.75)');
-    mid.addColorStop(0.6, 'rgba(249, 115, 22, 0.28)');
-    mid.addColorStop(1, 'rgba(249, 115, 22, 0)');
-    ctx.fillStyle = mid;
-    ctx.beginPath();
-    ctx.ellipse(px, py - rise * 0.35, r * 0.85, r * 1.35, Math.sin(elapsed * 14 + i) * 0.16, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.globalCompositeOperation = 'lighter';
-    const hot = ctx.createRadialGradient(px, py - rise * 0.22, 0.5, px, py - rise * 0.22, r * 0.62);
-    hot.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
-    hot.addColorStop(0.45, 'rgba(253, 224, 71, 0.68)');
-    hot.addColorStop(1, 'rgba(251, 146, 60, 0)');
-    ctx.fillStyle = hot;
-    ctx.beginPath();
-    ctx.ellipse(px, py - rise * 0.22, r * 0.48, r * 0.82, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+    const phase = elapsed * (12.5 + rnd(seed + i * 3) * 3.5) + seed + i * 2.1;
+    const flick = 0.8 + 0.26 * Math.sin(phase * 1.15);
+    const r = (14 + rnd(seed + i * 5) * 9) * scale * flick;
+    const h = (38 + rnd(seed + i * 9) * 34) * scale * flick;
+    drawRealisticFlameTongue(ctx, px, py, r, h, phase, 0.84);
   }
 
-  // Rising floating embers
+  // Rising curved glowing embers
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
-  for (let e = 0; e < 7; e += 1) {
-    const cycle = (elapsed * (0.9 + rnd(seed + e * 3) * 0.8) + rnd(seed + e * 7)) % 1;
+  ctx.lineCap = 'round';
+  for (let e = 0; e < 8; e += 1) {
+    const cycle = (elapsed * (0.95 + rnd(seed + e * 3) * 0.85) + rnd(seed + e * 7)) % 1;
     const t = rnd(seed + e * 11);
-    const sx = ax + (bx - ax) * t + Math.sin(elapsed * 7 + e * 2.4) * 16 * cycle;
-    const sy = ay + (by - ay) * t - cycle * 95 * scale;
-    ctx.fillStyle = e % 2 === 0 ? '#fef08a' : '#fb923c';
-    ctx.globalAlpha = (1 - cycle) * 0.88;
+    const drift = Math.sin(elapsed * 8 + e * 2.4) * 18 * cycle;
+    const sx = ax + (bx - ax) * t + drift;
+    const sy = ay + (by - ay) * t - cycle * 115 * scale;
+    ctx.strokeStyle = e % 2 === 0 ? '#fef08a' : '#fb923c';
+    ctx.globalAlpha = (1 - cycle) * 0.9;
+    ctx.lineWidth = Math.max(1.2, (2.4 - cycle * 1.2) * scale);
     ctx.beginPath();
-    ctx.arc(sx, sy, Math.max(1.2, (2.6 - cycle * 1.4) * scale), 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(sx - drift * 0.14, sy + 7 * scale);
+    ctx.lineTo(sx, sy);
+    ctx.stroke();
   }
   ctx.restore();
 }
 
 /**
- * Wraps both full arms (shoulder -> elbow -> wrist -> hand) in living ascending fire
- * with 4-pass Exponential Glow, heat haze displacement behind the flames, embers,
- * and flickering color-dodge lighting onto the body.
+ * Wraps both full arms (shoulder -> elbow -> wrist -> hand) and chest seam in living ascending fire
+ * with realistic multi-layered cubic-Bezier flames, dark rising smoke, heat haze, embers,
+ * and flickering warm lighting onto the body.
  */
 export function drawArmFireWrapEffect(
   ctx: CanvasRenderingContext2D,
@@ -583,14 +642,14 @@ export function drawArmFireWrapEffect(
   height: number,
   poseLandmarks?: ArmPosePoint[][],
 ): void {
-  const scale = Math.max(0.55, Math.min(2.2, mark.scale ?? 1));
+  const scale = Math.max(0.45, Math.min(2.6, mark.scale ?? 1));
   const pose = poseLandmarks?.[0];
   const segments: Array<[ArmPosePoint, ArmPosePoint]> = [];
 
   if (pose && pose.length >= 21) {
     const toPx = (idx: number): ArmPosePoint | null => {
       const p = pose[idx];
-      if (!p) return null;
+      if (!p || (typeof p.visibility === 'number' && p.visibility < 0.25)) return null;
       return { x: p.x * width, y: p.y * height, visibility: p.visibility };
     };
     const leftChains: Array<[number, number]> = [[11, 13], [13, 15], [15, 19]];
@@ -599,6 +658,15 @@ export function drawArmFireWrapEffect(
       const a = toPx(s);
       const b = toPx(e);
       if (a && b) segments.push([a, b]);
+    }
+    const ls = toPx(11);
+    const rs = toPx(12);
+    if (ls && rs) {
+      // Shoulder/clavicle mantle connects arms cleanly across upper chest
+      segments.push([
+        { x: ls.x * 0.8 + rs.x * 0.2, y: ls.y * 0.8 + rs.y * 0.2 },
+        { x: rs.x * 0.8 + ls.x * 0.2, y: rs.y * 0.8 + ls.y * 0.2 },
+      ]);
     }
   }
 
@@ -621,19 +689,19 @@ export function drawArmFireWrapEffect(
     drawFlameSegment(ctx, a.x, a.y, b.x, b.y, elapsed, mark.id * 37 + idx * 19, scale);
   });
 
-  // Flickering color-dodge bounce light on torso
+  // Flickering warm bounce light on torso
   const midX = segments.reduce((sum, [a, b]) => sum + a.x + b.x, 0) / (segments.length * 2);
   const midY = segments.reduce((sum, [a, b]) => sum + a.y + b.y, 0) / (segments.length * 2);
-  const flicker = 0.72 + 0.28 * Math.sin(elapsed * 29 + mark.id);
+  const flicker = 0.78 + 0.22 * Math.sin(elapsed * 26 + mark.id);
   ctx.save();
-  ctx.globalCompositeOperation = 'color-dodge';
-  const glow = ctx.createRadialGradient(midX, midY, 10, midX, midY, 210 * scale);
-  glow.addColorStop(0, `rgba(255, 165, 62, ${0.34 * flicker})`);
+  ctx.globalCompositeOperation = 'screen';
+  const glow = ctx.createRadialGradient(midX, midY, 10, midX, midY, 220 * scale);
+  glow.addColorStop(0, `rgba(255, 165, 62, ${0.32 * flicker})`);
   glow.addColorStop(0.55, `rgba(234, 88, 12, ${0.14 * flicker})`);
   glow.addColorStop(1, 'rgba(234, 88, 12, 0)');
   ctx.fillStyle = glow;
   ctx.beginPath();
-  ctx.arc(midX, midY, 210 * scale, 0, Math.PI * 2);
+  ctx.arc(midX, midY, 220 * scale, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 }

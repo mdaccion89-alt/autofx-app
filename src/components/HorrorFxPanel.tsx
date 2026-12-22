@@ -160,6 +160,21 @@ export default function HorrorFxPanel({
             className="w-full accent-red-500"
           />
         </label>
+        <label className="block">
+          <span className="flex justify-between text-[9px] text-red-100">
+            <span>Tamaño / Escala</span>
+            <span className="font-mono text-red-200">{Math.round(settings.scale * 100)}%</span>
+          </span>
+          <input
+            type="range"
+            min="0.4"
+            max="2.2"
+            step="0.05"
+            value={settings.scale}
+            onChange={(e) => onChange({ scale: Number(e.target.value) })}
+            className="w-full accent-red-500"
+          />
+        </label>
         <label className="flex items-center justify-between rounded border border-night-700 bg-night-900/80 px-2 py-1 text-[9px] text-gray-300">
           <span>Color del aura</span>
           <input

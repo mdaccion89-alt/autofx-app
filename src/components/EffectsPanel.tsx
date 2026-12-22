@@ -2114,55 +2114,91 @@ export default function EffectsPanel({
               </div>
             )}
             {activeVfx === 'muzzle' && (
-              <div className="mb-3 space-y-3">
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-amber-300/25 bg-amber-300/5 px-3 py-2.5 text-xs text-amber-50">
+              <div className="mb-3 space-y-3 rounded-lg border border-amber-400/30 bg-gradient-to-br from-amber-950/35 via-orange-950/20 to-night-950 p-3">
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-amber-300/25 bg-amber-300/5 px-3 py-2 text-xs text-amber-50">
                   <input type="checkbox" checked={muzzleRelightingEnabled} onChange={(event) => onMuzzleRelightingChange(event.target.checked)} className="mt-0.5 h-3.5 w-3.5 accent-amber-300" />
-                  <span><span className="block font-medium">💡 Reflejo de Fogonazo en Cara y Ropa</span><span className="mt-0.5 block text-[10px] text-amber-100/60">Iluminación cálida direccional durante el fogonazo.</span></span>
+                  <span><span className="block font-medium">💡 Reflejo de Fogonazo en Cara y Ropa</span><span className="mt-0.5 block text-[10px] text-amber-100/60">Iluminación cálida direccional y casquillos 3D sincronizados.</span></span>
                 </label>
-                <label className="block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
-                  <span className="flex items-center gap-2">
-                    <span
-                      className="h-2 w-2 rounded-full"
-                      style={{ backgroundColor: WEAPONS.find((weapon) => weapon.id === activeWeapon)?.color }}
-                    />
-                    Arma
+
+                <div>
+                  <span className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-widest text-amber-200">
+                    <span>Posición del disparo (ambos lados)</span>
+                    <span className="font-mono text-[9px] text-amber-100/75">{FIRING_ANGLES.find((a) => a.id === activeFiringAngle)?.label.split(' (')[0]}</span>
                   </span>
-                  <select
-                    value={activeWeapon}
-                    onChange={(event) => onWeaponChange(event.target.value as WeaponId)}
-                    className="mt-1.5 w-full rounded-md border border-night-600 bg-night-800 px-3 py-2 text-sm font-medium normal-case tracking-normal text-white outline-none focus:border-neon-blue"
-                  >
-                    {WEAPONS.map((weapon) => (
-                      <option key={weapon.id} value={weapon.id}>
-                        {weapon.label}
-                      </option>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {([
+                      ['left', '← Izquierda'],
+                      ['right', '→ Derecha'],
+                    ] as Array<[FiringAngle, string]>).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={activeFiringAngle === id}
+                        onClick={() => onFiringAngleChange(id)}
+                        className={`rounded-md border px-2 py-1.5 text-[11px] font-bold transition ${activeFiringAngle === id ? 'border-amber-300 bg-amber-400/30 text-white ring-1 ring-amber-300/50' : 'border-night-600 bg-night-900/80 text-gray-300 hover:border-amber-300/50 hover:text-white'}`}
+                      >
+                        {label}
+                      </button>
                     ))}
-                  </select>
-                </label>
-                <label className="block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
-                  Ráfaga
+                  </div>
+                  <div className="mt-1.5 grid grid-cols-3 gap-1">
+                    {([
+                      ['front', '◎ Frente'],
+                      ['back', '◐ Espalda'],
+                      ['topDown', '↓ Arriba'],
+                    ] as Array<[FiringAngle, string]>).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={activeFiringAngle === id}
+                        onClick={() => onFiringAngleChange(id)}
+                        className={`rounded border px-1.5 py-1 text-[9px] font-semibold transition ${activeFiringAngle === id ? 'border-amber-300 bg-amber-400/25 text-white' : 'border-night-700 bg-night-900/70 text-gray-400 hover:border-amber-300/40 hover:text-white'}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-widest text-amber-200">
+                    <span className="flex items-center gap-1.5">
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: WEAPONS.find((weapon) => weapon.id === activeWeapon)?.color }}
+                      />
+                      Tipo de fogonazo · {WEAPONS.length}
+                    </span>
+                  </span>
+                  <div className="grid grid-cols-2 gap-1">
+                    {WEAPONS.map((weapon) => {
+                      const active = activeWeapon === weapon.id;
+                      return (
+                        <button
+                          key={weapon.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => onWeaponChange(weapon.id)}
+                          className={`flex items-center gap-1.5 rounded border px-2 py-1.5 text-left text-[10px] font-semibold transition ${active ? 'border-amber-300 bg-amber-400/25 text-white' : 'border-night-700 bg-night-900/80 text-gray-300 hover:border-amber-300/45 hover:text-white'}`}
+                        >
+                          <span className="h-2 w-2 flex-shrink-0 rounded-full" style={{ backgroundColor: weapon.color }} />
+                          <span className="truncate">{weapon.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <label className="block text-[10px] font-semibold uppercase tracking-widest text-gray-400">
+                  Ráfaga y casquillos
                   <select
                     value={activeBurstMode}
                     onChange={(event) => onBurstModeChange(event.target.value as WeaponBurstMode)}
-                    className="mt-1.5 w-full rounded-md border border-night-600 bg-night-800 px-3 py-2 text-sm font-medium normal-case tracking-normal text-white outline-none focus:border-neon-blue"
+                    className="mt-1 w-full rounded-md border border-night-600 bg-night-800 px-3 py-1.5 text-xs font-medium normal-case tracking-normal text-white outline-none focus:border-amber-300"
                   >
-                    <option value="single">Disparo único</option>
-                    <option value="medium">Ráfaga media · 3 disparos</option>
-                    <option value="long">Ráfaga larga · 6 disparos</option>
-                  </select>
-                </label>
-                <label className="block text-[11px] font-semibold uppercase tracking-widest text-gray-400">
-                  Ángulo de disparo
-                  <select
-                    value={activeFiringAngle}
-                    onChange={(event) => onFiringAngleChange(event.target.value as FiringAngle)}
-                    className="mt-1.5 w-full rounded-md border border-night-600 bg-night-800 px-3 py-2 text-sm font-medium normal-case tracking-normal text-white outline-none focus:border-neon-blue"
-                  >
-                    {FIRING_ANGLES.map((angle) => (
-                      <option key={angle.id} value={angle.id}>
-                        {angle.label}
-                      </option>
-                    ))}
+                    <option value="single">Disparo único (1 casquillo)</option>
+                    <option value="medium">Ráfaga media · 3 disparos (3 casquillos)</option>
+                    <option value="long">Ráfaga larga · 6 disparos (6 casquillos)</option>
                   </select>
                 </label>
               </div>

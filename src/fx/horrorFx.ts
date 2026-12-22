@@ -14,6 +14,7 @@ export interface HorrorFxSettings {
   color: string;
   intensity: number;
   speed: number;
+  scale: number;
   /** Dark spreading veins strictly clipped inside the inset face oval */
   faceVeins: boolean;
   /** Continuous glossy crimson tears running from tracked inner eye corners */
@@ -38,6 +39,7 @@ export const DEFAULT_HORROR_FX: HorrorFxSettings = {
   color: '#b91c1c',
   intensity: 0.9,
   speed: 1.0,
+  scale: 1.0,
   faceVeins: true,
   bloodTears: true,
   mouthVoid: true,
@@ -108,6 +110,7 @@ export function normalizeHorrorFx(input?: Partial<HorrorFxSettings> | null): Hor
     color: isHex(input?.color) ? input.color : DEFAULT_HORROR_FX.color,
     intensity: clamp(input?.intensity, 0.2, 1, DEFAULT_HORROR_FX.intensity),
     speed: clamp(input?.speed, 0.3, 2.5, DEFAULT_HORROR_FX.speed),
+    scale: clamp(input?.scale, 0.4, 2.2, DEFAULT_HORROR_FX.scale),
     faceVeins: input?.faceVeins ?? DEFAULT_HORROR_FX.faceVeins,
     bloodTears: input?.bloodTears ?? DEFAULT_HORROR_FX.bloodTears,
     mouthVoid: input?.mouthVoid ?? DEFAULT_HORROR_FX.mouthVoid,
@@ -249,6 +252,7 @@ export function drawHorrorFxOverlay(
   const rgb = hexToRgb(settings.color);
   const spd = settings.speed;
   const inten = settings.intensity;
+  const fxScale = settings.scale;
 
   // Measure approximate tracked subject box from pose or mask for aura & tendrils
   const pose = poseLandmarks?.[0];
@@ -302,7 +306,7 @@ export function drawHorrorFxOverlay(
       const t = (time * 0.22 * spd + seededRand(i * 19.1)) % 1;
       const fx = cx + (seededRand(i * 7.3) - 0.5) * bw * 2.4 + Math.sin(time * 1.4 * spd + i) * 32;
       const fy = (cy + bh * 0.52) - t * bh * 0.78;
-      const rad = Math.max(36, bw * (0.42 + seededRand(i * 13.7) * 0.45));
+      const rad = Math.max(24, bw * (0.42 + seededRand(i * 13.7) * 0.45) * fxScale);
       const g = ctx.createRadialGradient(fx, fy, 8, fx, fy, rad);
       const al = Math.sin(t * Math.PI) * 0.5 * inten;
       g.addColorStop(0, `rgba(4, 3, 8, ${al.toFixed(3)})`);
@@ -356,7 +360,7 @@ export function drawHorrorFxOverlay(
     ctx.save();
     for (const anc of anchors) {
       for (let tIdx = 0; tIdx < 4; tIdx += 1) {
-        const len = bw * (0.62 + seededRand(tIdx * 11.3) * 0.68);
+        const len = bw * (0.62 + seededRand(tIdx * 11.3) * 0.68) * fxScale;
         const baseAng = anc.side < 0 ? Math.PI - 0.5 + tIdx * 0.42 : -0.5 + tIdx * 0.42;
         ctx.beginPath();
         ctx.moveTo(anc.x, anc.y);
@@ -369,10 +373,10 @@ export function drawHorrorFxOverlay(
         }
         ctx.lineCap = 'round';
         ctx.strokeStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${(0.22 * inten).toFixed(3)})`;
-        ctx.lineWidth = Math.max(8, bw * 0.09);
+        ctx.lineWidth = Math.max(6, bw * 0.09 * fxScale);
         ctx.stroke();
         ctx.strokeStyle = `rgba(6, 3, 10, ${(0.82 * inten).toFixed(3)})`;
-        ctx.lineWidth = Math.max(4, bw * 0.045);
+        ctx.lineWidth = Math.max(3, bw * 0.045 * fxScale);
         ctx.stroke();
       }
     }
@@ -468,7 +472,7 @@ export function drawHorrorFxOverlay(
         for (let i = 0; i < origins.length; i += 1) {
           const o = origins[i]!;
           if (!o.p) continue;
-          drawBranchingVein(ctx, o.p.x, o.p.y, o.ang, faceW * 0.22 * pulse, Math.max(1.1, faceW * 0.014), 0.72 * inten, i * 31.7, 3);
+          drawBranchingVein(ctx, o.p.x, o.p.y, o.ang, faceW * 0.22 * pulse * fxScale, Math.max(0.9, faceW * 0.014 * fxScale), 0.72 * inten, i * 31.7, 3);
         }
       }
 

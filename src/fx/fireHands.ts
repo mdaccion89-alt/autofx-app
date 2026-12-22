@@ -1,6 +1,6 @@
 import type { ArmPosePoint, FaceLandmarkPoint } from './vfx';
 
-export type FireHandsCoverage = 'hands' | 'forearms' | 'fullArms' | 'head' | 'body';
+export type FireHandsCoverage = 'hands' | 'forearms' | 'fullArms' | 'chest' | 'head' | 'body';
 export type FireHandsTarget = 'both' | 'left' | 'right';
 export type FireHandsStyle = 'classic' | 'hellfire' | 'blueGas' | 'spectralGreen' | 'purpleVoid' | 'golden';
 export type FireHandsPlacementMode = 'body' | 'pins';
@@ -105,6 +105,7 @@ export const FIRE_HANDS_COVERAGES: ReadonlyArray<{ id: FireHandsCoverage; label:
   { id: 'hands', label: 'Manos' },
   { id: 'forearms', label: 'Antebrazos' },
   { id: 'fullArms', label: 'Brazos' },
+  { id: 'chest', label: 'Pecho / Torso' },
   { id: 'head', label: 'Rostro / Cabeza' },
   { id: 'body', label: 'Cuerpo + Brazos' },
 ];
@@ -119,6 +120,7 @@ export function normalizeFireHands(input?: Partial<FireHandsSettings> | null): F
   const coverage: FireHandsCoverage = input?.coverage === 'hands'
     || input?.coverage === 'forearms'
     || input?.coverage === 'fullArms'
+    || input?.coverage === 'chest'
     || input?.coverage === 'head'
     || input?.coverage === 'body'
     ? input.coverage
@@ -157,7 +159,7 @@ export function normalizeFireHands(input?: Partial<FireHandsSettings> | null): F
     coverage,
     target,
     intensity: clamp(input?.intensity, 0.2, 1, DEFAULT_FIRE_HANDS.intensity),
-    flameSize: clamp(input?.flameSize, 0.5, 2.0, DEFAULT_FIRE_HANDS.flameSize),
+    flameSize: clamp(input?.flameSize, 0.25, 3.0, DEFAULT_FIRE_HANDS.flameSize),
     trailStrength: clamp(input?.trailStrength, 0, 1.5, DEFAULT_FIRE_HANDS.trailStrength),
     embers: input?.embers ?? DEFAULT_FIRE_HANDS.embers,
     glow: input?.glow ?? DEFAULT_FIRE_HANDS.glow,
@@ -696,8 +698,8 @@ function extractArmChain(
 }
 
 /**
- * Draws a tight glowing fire-wrap tube directly along an arm bone segment (elbow->wrist or shoulder->elbow)
- * so the flame hugs tilted, horizontal, or vertical arms seamlessly without drifting out of place.
+ * Renders an irregular, organic ember/flame contact bed along a limb segment instead of a flat straight neon tube.
+ * Creates shifting hot pockets that hug rotated, horizontal, or vertical arms naturally.
  */
 function drawArmFireSheath(
   ctx: CanvasRenderingContext2D,
@@ -714,45 +716,55 @@ function drawArmFireSheath(
   const dy = b.y - a.y;
   const len = Math.hypot(dx, dy);
   if (len < 6) return;
-  const angle = Math.atan2(dy, dx);
+  const nx = -dy / len;
+  const ny = dx / len;
+  const pockets = Math.max(4, Math.min(10, Math.round(len / Math.max(12, thickness * 0.95))));
 
   ctx.save();
-  ctx.translate(a.x, a.y);
-  ctx.rotate(angle);
+  // Rich warm-crimson contact base (source-over keeps real fire depth over daylight)
+  ctx.globalCompositeOperation = 'source-over';
+  for (let i = 0; i <= pockets; i += 1) {
+    const t = i / pockets;
+    const wave = Math.sin(time * 16 + i * 2.3 + a.x * 0.05);
+    const jOff = Math.cos(time * 12 + i * 3.1) * thickness * 0.22;
+    const px = a.x + dx * t + nx * jOff;
+    const py = a.y + dy * t + ny * jOff;
+    const rad = thickness * (0.95 + 0.32 * wave);
+    const g = ctx.createRadialGradient(px, py, rad * 0.08, px, py, rad);
+    g.addColorStop(0, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(alpha * 0.56).toFixed(3)})`);
+    g.addColorStop(0.55, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, ${(alpha * 0.36).toFixed(3)})`);
+    g.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(px, py, rad, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
-  const flicker = 0.9 + 0.1 * Math.sin(time * 24 + a.x * 0.08);
-  const halfOuter = thickness * 1.15 * flicker;
-  const halfMid = thickness * 0.72 * flicker;
-  const halfCore = thickness * 0.36;
-
-  // Outer blazing envelope hugging the arm
-  ctx.lineCap = 'round';
-  ctx.strokeStyle = `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, ${(alpha * 0.42).toFixed(3)})`;
-  ctx.lineWidth = halfOuter * 2;
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(len, 0);
-  ctx.stroke();
-
-  // Mid orange flame body
-  ctx.strokeStyle = `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(alpha * 0.56).toFixed(3)})`;
-  ctx.lineWidth = halfMid * 2;
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(len, 0);
-  ctx.stroke();
-
-  // Tight white-hot core clinging to the skin/sleeve
-  ctx.strokeStyle = `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(alpha * 0.38).toFixed(3)})`;
-  ctx.lineWidth = halfCore * 2;
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(len, 0);
-  ctx.stroke();
-
+  // Tight incandescent orange/white ember pockets clinging to the sleeve/skin contour
+  ctx.globalCompositeOperation = 'screen';
+  for (let i = 0; i <= pockets; i += 1) {
+    const t = i / pockets;
+    const ph = time * 21 + i * 2.7 + a.y * 0.04;
+    const px = a.x + dx * t + nx * Math.sin(ph) * thickness * 0.16;
+    const py = a.y + dy * t + ny * Math.sin(ph) * thickness * 0.16;
+    const rad = thickness * (0.48 + 0.2 * Math.sin(ph * 1.4));
+    const g = ctx.createRadialGradient(px, py, 0.5, px, py, rad);
+    g.addColorStop(0, `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(alpha * 0.52).toFixed(3)})`);
+    g.addColorStop(0.42, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(alpha * 0.38).toFixed(3)})`);
+    g.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(px, py, rad, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.restore();
 }
 
+/**
+ * Draws a photorealistic multi-layered turbulent licking flame using asymmetric cubic S-curves,
+ * blackbody color depth (saturated crimson-orange outer body in source-over/screen so daylight never
+ * washes it out, curling golden inner sheet, tight white-hot core at base, and detached rising wisp).
+ */
 function drawVolumetricFlameTongue(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -764,23 +776,87 @@ function drawVolumetricFlameTongue(
   midRgb: [number, number, number],
   outerRgb: [number, number, number],
   alpha: number,
+  phase = 0,
 ): void {
-  const tipX = x + sway;
+  const curl1 = Math.sin(phase * 1.9) * radius * 0.55;
+  const curl2 = Math.cos(phase * 2.7 + 1.1) * radius * 0.42;
+  const tipX = x + sway + curl1 * 0.65;
   const tipY = y - height;
-  const grad = ctx.createLinearGradient(x, y + radius * 0.2, tipX, tipY);
-  grad.addColorStop(0, `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(alpha * 0.92).toFixed(3)})`);
-  grad.addColorStop(0.28, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(alpha * 0.85).toFixed(3)})`);
-  grad.addColorStop(0.72, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, ${(alpha * 0.56).toFixed(3)})`);
-  grad.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
+  const baseDrop = radius * 0.36;
 
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.moveTo(x - radius, y);
-  ctx.quadraticCurveTo(x - radius * 1.15, y - height * 0.42, tipX, tipY);
-  ctx.quadraticCurveTo(x + radius * 1.15, y - height * 0.42, x + radius, y);
-  ctx.quadraticCurveTo(x, y + radius * 0.45, x - radius, y);
-  ctx.closePath();
+  const traceFlame = (wScale: number, hScale: number, ox: number, extraCurl: number) => {
+    const r = radius * wScale;
+    const h = height * hScale;
+    const tx = x + ox + sway * hScale + extraCurl;
+    const ty = y - h;
+    ctx.beginPath();
+    ctx.moveTo(x + ox - r * 0.88, y + baseDrop * 0.35);
+    ctx.bezierCurveTo(
+      x + ox - r * 1.28, y - h * 0.24,
+      x + ox - r * 0.72 + curl1 * 0.7, y - h * 0.62,
+      tx, ty,
+    );
+    ctx.bezierCurveTo(
+      x + ox + r * 0.58 + curl2 * 0.7, y - h * 0.58,
+      x + ox + r * 1.22, y - h * 0.2,
+      x + ox + r * 0.86, y + baseDrop * 0.35,
+    );
+    ctx.quadraticCurveTo(x + ox, y + baseDrop * 1.05, x + ox - r * 0.88, y + baseDrop * 0.35);
+    ctx.closePath();
+  };
+
+  ctx.save();
+  // Layer 1: Deep saturated fiery outer body (source-over preserves rich orange-crimson texture!)
+  ctx.globalCompositeOperation = 'source-over';
+  const outerGrad = ctx.createLinearGradient(x, y + baseDrop, tipX, tipY);
+  outerGrad.addColorStop(0, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(alpha * 0.88).toFixed(3)})`);
+  outerGrad.addColorStop(0.42, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, ${(alpha * 0.82).toFixed(3)})`);
+  outerGrad.addColorStop(0.78, `rgba(${Math.round(outerRgb[0] * 0.65)}, ${Math.round(outerRgb[1] * 0.28)}, ${Math.round(outerRgb[2] * 0.16)}, ${(alpha * 0.45).toFixed(3)})`);
+  outerGrad.addColorStop(1, `rgba(${Math.round(outerRgb[0] * 0.4)}, 10, 6, 0)`);
+  ctx.fillStyle = outerGrad;
+  traceFlame(1.04, 1.0, 0, curl1 * 0.35);
   ctx.fill();
+
+  // Layer 2: Vivid golden-orange turbulent inner flame sheet
+  ctx.globalCompositeOperation = 'screen';
+  const innerGrad = ctx.createLinearGradient(x, y + baseDrop * 0.4, tipX - curl2 * 0.3, y - height * 0.74);
+  innerGrad.addColorStop(0, `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(alpha * 0.94).toFixed(3)})`);
+  innerGrad.addColorStop(0.32, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(alpha * 0.88).toFixed(3)})`);
+  innerGrad.addColorStop(0.75, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, ${(alpha * 0.42).toFixed(3)})`);
+  innerGrad.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
+  ctx.fillStyle = innerGrad;
+  traceFlame(0.66, 0.74, curl2 * 0.14, -curl2 * 0.45);
+  ctx.fill();
+
+  // Layer 3: Tight incandescent white-hot heart strictly at the contact base
+  ctx.globalCompositeOperation = 'lighter';
+  const coreGrad = ctx.createLinearGradient(x, y + baseDrop * 0.1, x + sway * 0.28, y - height * 0.4);
+  coreGrad.addColorStop(0, `rgba(255, 255, 248, ${(alpha * 0.78).toFixed(3)})`);
+  coreGrad.addColorStop(0.35, `rgba(${coreRgb[0]}, ${coreRgb[1]}, ${coreRgb[2]}, ${(alpha * 0.56).toFixed(3)})`);
+  coreGrad.addColorStop(1, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, 0)`);
+  ctx.fillStyle = coreGrad;
+  traceFlame(0.36, 0.4, 0, curl1 * 0.12);
+  ctx.fill();
+
+  // Detached curling flame lick floating briefly above taller peaks
+  const wispPulse = Math.sin(phase * 3.1 + 0.7);
+  if (wispPulse > 0.18) {
+    const wFrac = (wispPulse - 0.18) / 0.82;
+    const wx = tipX + Math.sin(phase * 4.2) * radius * 0.42;
+    const wy = tipY - height * (0.08 + wFrac * 0.26);
+    const wr = Math.max(2.2, radius * 0.26 * (1 - wFrac * 0.55));
+    const wa = alpha * (1 - wFrac) * 0.72;
+    ctx.globalCompositeOperation = 'screen';
+    const wg = ctx.createRadialGradient(wx, wy, 0.4, wx, wy, wr * 1.4);
+    wg.addColorStop(0, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${wa.toFixed(3)})`);
+    wg.addColorStop(0.6, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, ${(wa * 0.45).toFixed(3)})`);
+    wg.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
+    ctx.fillStyle = wg;
+    ctx.beginPath();
+    ctx.ellipse(wx, wy, wr * 0.72, wr * 1.45, Math.sin(phase * 2.1) * 0.45, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
 // MediaPipe 478 Face Oval contour indices
@@ -1124,9 +1200,10 @@ export function drawFireHandsOverlay(
   const outerRgb = hexToRgb(settings.outerColor);
 
   const maskSnap = buildMaskSnapshot(subjectMaskCanvas, state);
-  const includeArms = bodyActive && settings.coverage !== 'head';
+  const includeArms = bodyActive && settings.coverage !== 'head' && settings.coverage !== 'chest';
   const includeFullArms = bodyActive && (settings.coverage === 'fullArms' || settings.coverage === 'body');
   const includeForearms = settings.coverage === 'forearms' || includeFullArms;
+  const includeTorso = bodyActive && (settings.coverage === 'chest' || settings.coverage === 'body');
 
   const activeArms: ArmChain[] = [];
   if (includeArms) {
@@ -1160,25 +1237,62 @@ export function drawFireHandsOverlay(
     }
   }
 
-  // Torso frame segments when coverage is 'body'
+  // Full anatomical torso/chest surface grid (clavicle -> pectorals -> sternum -> ribcage -> waist)
+  // Snapped to the real person segmentation mask so flames NEVER float in empty background air!
   const torsoSegments: Array<{ a: Point2D; b: Point2D; radius: number }> = [];
-  if (bodyActive && settings.coverage === 'body' && poseLandmarks.length > 0) {
-    const pose = poseLandmarks[0]!;
-    const lSh = pose[11];
-    const rSh = pose[12];
-    const lHip = pose[23];
-    const rHip = pose[24];
-    if (lSh && rSh) {
-      const a = applyLiftToPoint({ x: lSh.x * w, y: lSh.y * h }, liftTransform);
-      const b = applyLiftToPoint({ x: rSh.x * w, y: rSh.y * h }, liftTransform);
-      const torsoScale = Math.max(16, Math.hypot(b.x - a.x, b.y - a.y) * 0.16 * settings.flameSize);
-      torsoSegments.push({ a, b, radius: torsoScale });
-      if (lHip && rHip) {
-        const lh = applyLiftToPoint({ x: lHip.x * w, y: lHip.y * h }, liftTransform);
-        const rh = applyLiftToPoint({ x: rHip.x * w, y: rHip.y * h }, liftTransform);
-        torsoSegments.push({ a, b: lh, radius: torsoScale * 0.9 });
-        torsoSegments.push({ a: b, b: rh, radius: torsoScale * 0.9 });
-        torsoSegments.push({ a: lh, b: rh, radius: torsoScale * 0.85 });
+  const torsoSurfacePoints: Array<{ x: number; y: number; radius: number; row: number; col: number }> = [];
+  if (includeTorso && poseLandmarks.length > 0) {
+    for (let p = 0; p < poseLandmarks.length; p += 1) {
+      const pose = poseLandmarks[p];
+      if (!pose || pose.length < 13) continue;
+      const rawLS = readLandmark(pose, 11, w, h, 0.25, liftTransform);
+      const rawRS = readLandmark(pose, 12, w, h, 0.25, liftTransform);
+      if (!rawLS || !rawRS) continue;
+      const ls = smoothJoint(state, `torso-${p}-ls`, rawLS, time, 0.72) ?? rawLS;
+      const rs = smoothJoint(state, `torso-${p}-rs`, rawRS, time, 0.72) ?? rawRS;
+      const shW = Math.max(24, Math.hypot(rs.x - ls.x, rs.y - ls.y));
+      const downVec = { x: -(rs.y - ls.y) / shW, y: (rs.x - ls.x) / shW };
+      // Ensure downVec points downward in canvas space
+      if (downVec.y < 0) { downVec.x = -downVec.x; downVec.y = -downVec.y; }
+      const estTorsoH = shW * (settings.coverage === 'chest' ? 0.92 : 1.38);
+
+      const rawLH = readLandmark(pose, 23, w, h, 0.2, liftTransform);
+      const rawRH = readLandmark(pose, 24, w, h, 0.2, liftTransform);
+      const lh = rawLH
+        ? (smoothJoint(state, `torso-${p}-lh`, rawLH, time, 0.7) ?? rawLH)
+        : { x: ls.x + downVec.x * estTorsoH, y: ls.y + downVec.y * estTorsoH };
+      const rh = rawRH
+        ? (smoothJoint(state, `torso-${p}-rh`, rawRH, time, 0.7) ?? rawRH)
+        : { x: rs.x + downVec.x * estTorsoH, y: rs.y + downVec.y * estTorsoH };
+
+      // For 'chest' mode, focus densely on upper 68% of torso (clavicle -> chest -> solar plexus)
+      const maxV = settings.coverage === 'chest' ? 0.68 : 0.98;
+      const chestRadius = Math.max(18, shW * 0.145 * settings.flameSize);
+      torsoSegments.push({ a: ls, b: rs, radius: chestRadius * 0.92 });
+      const midRowL = { x: ls.x + (lh.x - ls.x) * (maxV * 0.55), y: ls.y + (lh.y - ls.y) * (maxV * 0.55) };
+      const midRowR = { x: rs.x + (rh.x - rs.x) * (maxV * 0.55), y: rs.y + (rh.y - rs.y) * (maxV * 0.55) };
+      torsoSegments.push({ a: midRowL, b: midRowR, radius: chestRadius * 1.05 });
+
+      const rows = settings.coverage === 'chest' ? 4 : 5;
+      const cols = 5;
+      for (let rIdx = 0; rIdx < rows; rIdx += 1) {
+        const v = (rIdx / Math.max(1, rows - 1)) * maxV;
+        const rowL = { x: ls.x + (lh.x - ls.x) * v, y: ls.y + (lh.y - ls.y) * v };
+        const rowR = { x: rs.x + (rh.x - rs.x) * v, y: rs.y + (rh.y - rs.y) * v };
+        for (let cIdx = 0; cIdx < cols; cIdx += 1) {
+          const u = 0.08 + (cIdx / Math.max(1, cols - 1)) * 0.84;
+          const basePt = { x: rowL.x + (rowR.x - rowL.x) * u, y: rowL.y + (rowR.y - rowL.y) * u };
+          const snapped = snapPointToMask(basePt, maskSnap, w, h, shW * 0.18);
+          if (!snapped) continue;
+          const centerBoost = 1 + (1 - Math.abs(u - 0.5) * 2) * 0.25;
+          torsoSurfacePoints.push({
+            x: snapped.x,
+            y: snapped.y,
+            radius: chestRadius * centerBoost * (0.85 + 0.15 * Math.sin(rIdx + cIdx * 1.7)),
+            row: rIdx,
+            col: cIdx,
+          });
+        }
       }
     }
   }
@@ -1247,7 +1361,7 @@ export function drawFireHandsOverlay(
     return { id: pin.id, ...resolved };
   });
 
-  if (activeArms.length === 0 && headAnchors.length === 0 && torsoSegments.length === 0 && resolvedPins.length === 0) {
+  if (activeArms.length === 0 && headAnchors.length === 0 && torsoSegments.length === 0 && torsoSurfacePoints.length === 0 && resolvedPins.length === 0) {
     return false;
   }
 
@@ -1428,19 +1542,18 @@ export function drawFireHandsOverlay(
     if (i % 3 === 0 && nextRand(state) < 0.24) emitSmoke(ha.x, ha.y, vel.vx, vel.vy, ha.radius * 0.85);
   }
 
-  // Emit particles for body/torso fire
-  for (let sIdx = 0; sIdx < torsoSegments.length; sIdx += 1) {
-    const seg = torsoSegments[sIdx]!;
-    const steps = 4;
-    for (let s = 0; s <= steps; s += 1) {
-      const t = s / steps;
-      const px = seg.a.x + (seg.b.x - seg.a.x) * t;
-      const py = seg.a.y + (seg.b.y - seg.a.y) * t;
-      const vel = updateVel(`torso-${sIdx}-${s}`, { x: px, y: py });
-      if (nextRand(state) < 0.48) {
-        emitFlame(px, py, vel.vx, vel.vy, seg.radius * 0.88, 0.15, 0.32);
-      }
-      if (s % 2 === 0 && nextRand(state) < 0.22) emitEmber(px, py, vel.vx, vel.vy, seg.radius * 0.75);
+  // Emit particles across the FULL anatomical chest/torso surface grid
+  for (let tIdx = 0; tIdx < torsoSurfacePoints.length; tIdx += 1) {
+    const tp = torsoSurfacePoints[tIdx]!;
+    const vel = updateVel(`torso-pt-${tp.row}-${tp.col}`, { x: tp.x, y: tp.y });
+    if (nextRand(state) < 0.56) {
+      emitFlame(tp.x, tp.y, vel.vx, vel.vy, tp.radius * 0.92, 0.16, 0.36);
+    }
+    if ((tp.row + tp.col) % 2 === 0 && nextRand(state) < 0.32) {
+      emitEmber(tp.x, tp.y, vel.vx, vel.vy, tp.radius * 0.85);
+    }
+    if (tp.row === 0 && nextRand(state) < 0.24) {
+      emitSmoke(tp.x, tp.y - tp.radius * 0.6, vel.vx, vel.vy, tp.radius * 0.95);
     }
   }
 
@@ -1528,11 +1641,16 @@ export function drawFireHandsOverlay(
 
   ctx.save();
 
-  // Gather extra firelight sources from head crown & pinned flames
+  // Gather extra firelight sources from head crown, burning chest/torso & pinned flames
   const extraLights: Array<{ x: number; y: number; power: number }> = [];
   if (headAnchors.length > 0) {
     const midHead = headAnchors[0]!;
     extraLights.push({ x: midHead.x, y: midHead.y, power: 1.05 * settings.flameSize });
+  }
+  if (torsoSurfacePoints.length > 0) {
+    const sumX = torsoSurfacePoints.reduce((acc, p) => acc + p.x, 0);
+    const sumY = torsoSurfacePoints.reduce((acc, p) => acc + p.y, 0);
+    extraLights.push({ x: sumX / torsoSurfacePoints.length, y: sumY / torsoSurfacePoints.length, power: 1.15 * settings.flameSize });
   }
   for (const pin of resolvedPins) {
     extraLights.push({ x: pin.x, y: pin.y, power: 0.95 * settings.flameSize });
@@ -1576,6 +1694,21 @@ export function drawFireHandsOverlay(
         ctx.fill();
       }
     }
+    if (torsoSurfacePoints.length > 0) {
+      const avgX = torsoSurfacePoints.reduce((acc, p) => acc + p.x, 0) / torsoSurfacePoints.length;
+      const avgY = torsoSurfacePoints.reduce((acc, p) => acc + p.y, 0) / torsoSurfacePoints.length;
+      const avgR = torsoSurfacePoints.reduce((acc, p) => acc + p.radius, 0) / torsoSurfacePoints.length;
+      const flicker = 0.86 + 0.14 * Math.sin(time * 16.5 + avgX * 0.04);
+      const glowR = avgR * 5.2 * flicker;
+      const g = ctx.createRadialGradient(avgX, avgY, avgR * 0.25, avgX, avgY, glowR);
+      g.addColorStop(0, `rgba(${midRgb[0]}, ${midRgb[1]}, ${midRgb[2]}, ${(0.34 * settings.intensity * flicker).toFixed(3)})`);
+      g.addColorStop(0.55, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, ${(0.15 * settings.intensity * flicker).toFixed(3)})`);
+      g.addColorStop(1, `rgba(${outerRgb[0]}, ${outerRgb[1]}, ${outerRgb[2]}, 0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(avgX, avgY, glowR, 0, Math.PI * 2);
+      ctx.fill();
+    }
     for (const pin of resolvedPins) {
       const r = pin.radius * pin.motionScale * settings.flameSize;
       const flicker = 0.88 + 0.12 * Math.sin(time * 20 + pin.id);
@@ -1610,9 +1743,9 @@ export function drawFireHandsOverlay(
     ctx.restore();
   }
 
-  // Pass 3: Tight bone-aligned fire sheath hugging the exact arm angle + oriented flame tongues
+  // Pass 3: Photorealistic multi-layered fire hugging arms, chest/torso, head crown & pins
+  // (Each flame handles its own source-over / screen / lighter blackbody stack — NO flat lighter washout!)
   ctx.save();
-  ctx.globalCompositeOperation = 'lighter';
   for (const arm of activeArms) {
     const r = arm.armThickness * settings.flameSize;
     const palm = arm.palm ?? arm.wrist;
@@ -1620,13 +1753,13 @@ export function drawFireHandsOverlay(
     const vx = palmVel?.vx ?? 0;
 
     if (arm.elbow && arm.wrist && includeForearms) {
-      drawArmFireSheath(ctx, arm.elbow, arm.wrist, r * 0.92, coreRgb, midRgb, outerRgb, 0.78 * settings.intensity, time);
+      drawArmFireSheath(ctx, arm.elbow, arm.wrist, r * 0.94, coreRgb, midRgb, outerRgb, 0.78 * settings.intensity, time);
     }
     if (arm.shoulder && arm.elbow && includeFullArms) {
-      drawArmFireSheath(ctx, arm.shoulder, arm.elbow, r * 0.98, coreRgb, midRgb, outerRgb, 0.72 * settings.intensity, time + 1.2);
+      drawArmFireSheath(ctx, arm.shoulder, arm.elbow, r * 1.0, coreRgb, midRgb, outerRgb, 0.74 * settings.intensity, time + 1.2);
     }
     if (arm.wrist && arm.palm) {
-      drawArmFireSheath(ctx, arm.wrist, arm.palm, r * 1.05, coreRgb, midRgb, outerRgb, 0.85 * settings.intensity, time + 2.4);
+      drawArmFireSheath(ctx, arm.wrist, arm.palm, r * 1.08, coreRgb, midRgb, outerRgb, 0.85 * settings.intensity, time + 2.4);
     }
 
     const drawSegmentTongues = (a: Point2D, b: Point2D, count: number, sizeMul: number) => {
@@ -1634,47 +1767,49 @@ export function drawFireHandsOverlay(
         const t = i / Math.max(1, count);
         const px = a.x + (b.x - a.x) * t;
         const py = a.y + (b.y - a.y) * t;
-        const ph = time * 15 + i * 2.17 + (arm.key.includes('right') ? 3.1 : 0);
-        const sway = Math.sin(ph) * r * 0.48 - Math.max(-r * 1.3, Math.min(r * 1.3, vx * 0.04));
-        const tongueH = r * sizeMul * (1.95 + 0.68 * Math.sin(ph * 1.35 + i));
+        const ph = time * 13.5 + i * 2.17 + (arm.key.includes('right') ? 3.1 : 0);
+        const sway = Math.sin(ph) * r * 0.45 - Math.max(-r * 1.45, Math.min(r * 1.45, vx * 0.045));
+        const tongueH = r * sizeMul * (2.15 + 0.72 * Math.sin(ph * 1.35 + i));
         drawVolumetricFlameTongue(
           ctx,
           px,
           py,
-          r * sizeMul * 0.64,
+          r * sizeMul * 0.72,
           tongueH,
           sway,
           coreRgb,
           midRgb,
           outerRgb,
-          0.62 * settings.intensity,
+          0.76 * settings.intensity,
+          ph,
         );
       }
     };
 
     if (arm.elbow && arm.wrist && includeForearms) {
-      drawSegmentTongues(arm.elbow, arm.wrist, 6, 0.86);
+      drawSegmentTongues(arm.elbow, arm.wrist, 6, 0.9);
     }
     if (arm.shoulder && arm.elbow && includeFullArms) {
-      drawSegmentTongues(arm.shoulder, arm.elbow, 5, 0.8);
+      drawSegmentTongues(arm.shoulder, arm.elbow, 5, 0.84);
     }
     if (palm) {
       for (let f = 0; f < 3; f += 1) {
-        const ph = time * 19 + f * 2.4;
+        const ph = time * 16.5 + f * 2.4;
         const ox = (f - 1) * r * 0.36;
-        const sway = Math.sin(ph) * r * 0.58 - Math.max(-r * 1.6, Math.min(r * 1.6, vx * 0.05));
-        const tongueH = r * (2.35 + 0.82 * Math.sin(ph * 1.5));
+        const sway = Math.sin(ph) * r * 0.56 - Math.max(-r * 1.7, Math.min(r * 1.7, vx * 0.055));
+        const tongueH = r * (2.55 + 0.86 * Math.sin(ph * 1.5));
         drawVolumetricFlameTongue(
           ctx,
           palm.x + ox,
           palm.y,
-          r * 0.82,
+          r * 0.88,
           tongueH,
           sway,
           coreRgb,
           midRgb,
           outerRgb,
-          0.74 * settings.intensity,
+          0.84 * settings.intensity,
+          ph,
         );
       }
     }
@@ -1684,28 +1819,39 @@ export function drawFireHandsOverlay(
   for (let i = 0; i < headAnchors.length; i += 1) {
     const ha = headAnchors[i]!;
     const r = ha.radius;
-    const ph = time * 17 + i * 1.85;
+    const ph = time * 15 + i * 1.85;
     const sway = Math.sin(ph) * r * 0.55;
-    const tongueH = r * (2.4 + 0.85 * Math.sin(ph * 1.3));
-    drawVolumetricFlameTongue(ctx, ha.x, ha.y, r * 0.72, tongueH, sway, coreRgb, midRgb, outerRgb, 0.72 * settings.intensity);
+    const tongueH = r * (2.5 + 0.85 * Math.sin(ph * 1.3));
+    drawVolumetricFlameTongue(ctx, ha.x, ha.y, r * 0.78, tongueH, sway, coreRgb, midRgb, outerRgb, 0.82 * settings.intensity, ph);
   }
 
-  // Body/torso fire sheath & tongues
+  // Anatomical chest/torso ember contact bed + full surface licking flames (NO hollow wireframe!)
   for (let sIdx = 0; sIdx < torsoSegments.length; sIdx += 1) {
     const seg = torsoSegments[sIdx]!;
-    drawArmFireSheath(ctx, seg.a, seg.b, seg.radius * 0.88, coreRgb, midRgb, outerRgb, 0.58 * settings.intensity, time + sIdx * 0.9);
-    for (let i = 0; i <= 4; i += 1) {
-      const t = i / 4;
-      const px = seg.a.x + (seg.b.x - seg.a.x) * t;
-      const py = seg.a.y + (seg.b.y - seg.a.y) * t;
-      const ph = time * 16 + i * 2.1 + sIdx;
-      const sway = Math.sin(ph) * seg.radius * 0.48;
-      const tongueH = seg.radius * (1.9 + 0.7 * Math.sin(ph * 1.4));
-      drawVolumetricFlameTongue(ctx, px, py, seg.radius * 0.65, tongueH, sway, coreRgb, midRgb, outerRgb, 0.56 * settings.intensity);
-    }
+    drawArmFireSheath(ctx, seg.a, seg.b, seg.radius * 1.05, coreRgb, midRgb, outerRgb, 0.62 * settings.intensity, time + sIdx * 0.9);
+  }
+  for (let tIdx = 0; tIdx < torsoSurfacePoints.length; tIdx += 1) {
+    const tp = torsoSurfacePoints[tIdx]!;
+    const ph = time * (12.5 + (tIdx % 3) * 1.8) + tp.row * 1.9 + tp.col * 2.6;
+    const jitterX = Math.sin(ph * 0.7) * tp.radius * 0.25;
+    const sway = Math.sin(ph) * tp.radius * 0.48;
+    const tongueH = tp.radius * (2.25 + 0.82 * Math.sin(ph * 1.32));
+    drawVolumetricFlameTongue(
+      ctx,
+      tp.x + jitterX,
+      tp.y,
+      tp.radius * 0.82,
+      tongueH,
+      sway,
+      coreRgb,
+      midRgb,
+      outerRgb,
+      (0.72 + (tp.row === 0 ? 0.1 : 0)) * settings.intensity,
+      ph,
+    );
   }
 
-  // User-pinned flames (glued to clicked face/body location)
+  // User-pinned flames (glued to clicked face/chest/arm location)
   for (const pin of resolvedPins) {
     const r = pin.radius * pin.motionScale * settings.flameSize;
     const vel = state.velocities.get(`pin-${pin.id}`);
@@ -1724,20 +1870,20 @@ export function drawFireHandsOverlay(
         ctx,
         { x: centerX - tangentX * halfSpan, y: centerY - tangentY * halfSpan },
         { x: centerX + tangentX * halfSpan, y: centerY + tangentY * halfSpan },
-        r * 0.48,
+        r * 0.56,
         coreRgb,
         midRgb,
         outerRgb,
-        0.78 * settings.intensity,
+        0.82 * settings.intensity,
         time + pin.id * 0.013,
       );
     }
     for (let f = 0; f < 3; f += 1) {
-      const ph = time * 18 + f * 2.2 + pin.id * 0.13;
+      const ph = time * 16 + f * 2.2 + pin.id * 0.13;
       const ox = (f - 1) * r * 0.34;
       const sway = Math.sin(ph) * r * 0.52 - Math.max(-r * 1.4, Math.min(r * 1.4, vx * 0.04));
-      const tongueH = r * (2.3 + 0.85 * Math.sin(ph * 1.45));
-      drawVolumetricFlameTongue(ctx, pin.x + ox, pin.y, r * 0.82, tongueH, sway, coreRgb, midRgb, outerRgb, 0.78 * settings.intensity);
+      const tongueH = r * (2.45 + 0.88 * Math.sin(ph * 1.45));
+      drawVolumetricFlameTongue(ctx, pin.x + ox, pin.y, r * 0.86, tongueH, sway, coreRgb, midRgb, outerRgb, 0.86 * settings.intensity, ph);
     }
   }
   ctx.restore();

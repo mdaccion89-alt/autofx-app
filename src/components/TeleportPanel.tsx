@@ -181,6 +181,21 @@ export default function TeleportPanel({
           />
         </label>
         <label className="block">
+          <span className="flex justify-between text-[9px] text-purple-100">
+            <span>Tamaño del efecto</span>
+            <span className="font-mono text-purple-200">{Math.round(settings.scale * 100)}%</span>
+          </span>
+          <input
+            type="range"
+            min="0.3"
+            max="2.5"
+            step="0.05"
+            value={settings.scale}
+            onChange={(e) => onChange({ scale: Number(e.target.value) })}
+            className="w-full accent-purple-400"
+          />
+        </label>
+        <label className="block">
           <span className="flex justify-between text-[9px] text-gray-300">
             <span>Relleno del fondo</span>
             <span className="font-mono text-purple-200">{Math.round(settings.fillStrength * 100)}%</span>

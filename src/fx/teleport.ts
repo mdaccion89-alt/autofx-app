@@ -17,6 +17,7 @@ export interface TeleportSettings {
   secondaryColor: string;
   intensity: number;
   speed: number;
+  scale: number;
   /** Manual teleport progress 0 (visible) -> 1 (completely teleported) */
   phase: number;
   /** Epoch timestamp (liveFxTime) when the user clicked the one-shot trigger */
@@ -36,6 +37,7 @@ export const DEFAULT_TELEPORT: TeleportSettings = {
   secondaryColor: '#38bdf8',
   intensity: 0.95,
   speed: 1.0,
+  scale: 1.0,
   phase: 0.55,
   triggerAt: null,
   particles: true,
@@ -86,6 +88,7 @@ export function normalizeTeleport(input?: Partial<TeleportSettings> | null): Tel
     secondaryColor: isHex(input?.secondaryColor) ? input.secondaryColor : DEFAULT_TELEPORT.secondaryColor,
     intensity: clamp(input?.intensity, 0.2, 1, DEFAULT_TELEPORT.intensity),
     speed: clamp(input?.speed, 0.3, 2.5, DEFAULT_TELEPORT.speed),
+    scale: clamp(input?.scale, 0.3, 2.5, DEFAULT_TELEPORT.scale),
     phase: clamp(input?.phase, 0, 1, DEFAULT_TELEPORT.phase),
     triggerAt: typeof input?.triggerAt === 'number' && Number.isFinite(input.triggerAt) ? input.triggerAt : null,
     particles: input?.particles ?? DEFAULT_TELEPORT.particles,
@@ -480,6 +483,7 @@ export function drawTeleportOverlay(
   const burst = Math.sin(phase * Math.PI); // peaks at mid-teleport (0.5)
   const mainRgb = hexToRgb(settings.color);
   const secRgb = hexToRgb(settings.secondaryColor);
+  const fxScale = settings.scale;
   const hasRealMask = Boolean(subjectMaskCanvas && subjectMaskCanvas.width > 0 && subjectMaskCanvas.height > 0);
 
   // Capture source frame & extract silhouette ONLY if we have a real mask
@@ -633,7 +637,7 @@ export function drawTeleportOverlay(
       const dist = (0.08 + seededRand(i * 7.7) * 0.42) * Math.max(box.w, box.h * 0.65) * (0.4 + phase * 0.85);
       const px = center.x + Math.cos(a) * dist + Math.sin(time * 2.5 + i) * 14;
       const py = center.y + Math.sin(a) * dist * 1.1 - phase * 42;
-      const rad = Math.max(18, box.w * (0.18 + seededRand(i * 23.3) * 0.22) * (0.55 + smokePower * 0.8));
+      const rad = Math.max(16, box.w * (0.18 + seededRand(i * 23.3) * 0.22) * (0.55 + smokePower * 0.8) * fxScale);
       const g = ctx.createRadialGradient(px, py, rad * 0.1, px, py, rad);
       const al = Math.min(0.85, smokePower * settings.intensity * 0.72);
       g.addColorStop(0, `rgba(${secRgb[0]}, ${secRgb[1]}, ${secRgb[2]}, ${al.toFixed(3)})`);
@@ -647,7 +651,7 @@ export function drawTeleportOverlay(
     // Electric purple snap flash at peak
     if (burst > 0.35) {
       ctx.globalCompositeOperation = 'lighter';
-      const fr = box.w * (0.55 + burst * 0.65);
+      const fr = box.w * (0.55 + burst * 0.65) * fxScale;
       const fg = ctx.createRadialGradient(center.x, center.y, 4, center.x, center.y, fr);
       fg.addColorStop(0, `rgba(255, 255, 255, ${(burst * 0.6 * settings.intensity).toFixed(3)})`);
       fg.addColorStop(0.4, `rgba(${mainRgb[0]}, ${mainRgb[1]}, ${mainRgb[2]}, ${(burst * 0.55 * settings.intensity).toFixed(3)})`);
@@ -658,7 +662,7 @@ export function drawTeleportOverlay(
       ctx.fill();
     }
   } else if (settings.style === 'portal') {
-    const baseR = Math.max(42, Math.min(box.w * 0.72, box.h * 0.42)) * (0.35 + Math.max(0.4, burst) * 0.9);
+    const baseR = Math.max(28, Math.min(box.w * 0.72, box.h * 0.42)) * (0.35 + Math.max(0.4, burst) * 0.9) * fxScale;
     ctx.translate(center.x, center.y);
     ctx.globalCompositeOperation = 'lighter';
     // Dark warp void inside portal

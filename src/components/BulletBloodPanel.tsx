@@ -170,8 +170,8 @@ export default function BulletBloodPanel({
           </span>
           <input
             type="range"
-            min="0.4"
-            max="2.2"
+            min="0.2"
+            max="3.0"
             step="0.05"
             value={settings.scale}
             onChange={(e) => onChange({ scale: Number(e.target.value) })}
