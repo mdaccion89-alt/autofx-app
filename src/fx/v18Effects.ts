@@ -597,15 +597,82 @@ function drawFlameSegment(
   }
   ctx.restore();
 
-  for (let i = 0; i <= steps; i += 1) {
-    const t = i / steps;
-    const px = ax + (bx - ax) * t;
-    const py = ay + (by - ay) * t;
-    const phase = elapsed * (12.5 + rnd(seed + i * 3) * 3.5) + seed + i * 2.1;
-    const flick = 0.8 + 0.26 * Math.sin(phase * 1.15);
-    const r = (14 + rnd(seed + i * 5) * 9) * scale * flick;
-    const h = (38 + rnd(seed + i * 9) * 34) * scale * flick;
-    drawRealisticFlameTongue(ctx, px, py, r, h, phase, 0.84);
+  const fireSheet = getRealVfxPlate('fireSheetWide');
+  const firePlume = getRealVfxPlate('firePlumeTall');
+
+  if (fireSheet && firePlume) {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len = Math.hypot(dx, dy);
+    if (len >= 8) {
+      let rawAng = Math.atan2(dy, dx);
+      if (rawAng > Math.PI * 0.5) rawAng -= Math.PI;
+      else if (rawAng < -Math.PI * 0.5) rawAng += Math.PI;
+      const cx = (ax + bx) * 0.5;
+      const cy = (ay + by) * 0.5;
+      const drawW = Math.max(72 * scale, len * 1.28);
+      const drawH = Math.max(82 * scale, drawW * 0.62);
+      const leanA = Math.sin(elapsed * 8.4 + seed) * 0.24;
+      const leanB = Math.cos(elapsed * 10.1 + seed * 1.3) * 0.26;
+      const pulseA = 0.64 + 0.3 * Math.sin(elapsed * 12.2 + seed);
+      const pulseB = 0.52 + 0.32 * Math.cos(elapsed * 14.3 + seed * 1.2);
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(rawAng * 0.44);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+
+      ctx.save();
+      ctx.transform(1, 0, leanA, 1, 0, 0);
+      if (rnd(seed + 1) > 0.5) ctx.scale(-1, 1);
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = Math.min(1, pulseA);
+      ctx.drawImage(fireSheet, -drawW * 0.5, -drawH * 0.72, drawW, drawH);
+      ctx.restore();
+
+      ctx.save();
+      ctx.transform(1, 0, leanB, 1, Math.sin(elapsed * 5.2 + seed) * 4, 0);
+      if (rnd(seed + 1) <= 0.5) ctx.scale(-1, 1);
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = Math.min(0.92, pulseB * 0.85);
+      ctx.drawImage(fireSheet, -drawW * 0.45, -drawH * 0.68, drawW * 0.9, drawH * 0.94);
+      ctx.restore();
+      ctx.restore();
+    }
+
+    const aspect = firePlume.width / Math.max(1, firePlume.height);
+    for (let i = 0; i < 4; i += 1) {
+      const t = (i + 0.5) / 4;
+      const px = ax + (bx - ax) * t;
+      const py = ay + (by - ay) * t;
+      const ph = elapsed * (11.2 + rnd(seed + i * 3) * 3.2) + seed + i * 2.1;
+      const drawH = (74 + rnd(seed + i * 9) * 38) * scale * (0.84 + 0.22 * Math.sin(ph));
+      const drawW = Math.max(46 * scale, drawH * aspect * 0.76);
+      const lean = Math.sin(ph * 0.85) * 0.26;
+      ctx.save();
+      ctx.translate(px, py + 8 * scale);
+      ctx.transform(1, 0, lean, 1, 0, 0);
+      if (i % 2 === 1) ctx.scale(-1, 1);
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = 0.88;
+      ctx.drawImage(firePlume, -drawW * 0.5, -drawH * 0.94, drawW, drawH);
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 0.36;
+      ctx.drawImage(firePlume, -drawW * 0.38, -drawH * 0.76, drawW * 0.76, drawH * 0.82);
+      ctx.restore();
+    }
+  } else {
+    for (let i = 0; i <= steps; i += 1) {
+      const t = i / steps;
+      const px = ax + (bx - ax) * t;
+      const py = ay + (by - ay) * t;
+      const phase = elapsed * (12.5 + rnd(seed + i * 3) * 3.5) + seed + i * 2.1;
+      const flick = 0.8 + 0.26 * Math.sin(phase * 1.15);
+      const r = (14 + rnd(seed + i * 5) * 9) * scale * flick;
+      const h = (38 + rnd(seed + i * 9) * 34) * scale * flick;
+      drawRealisticFlameTongue(ctx, px, py, r, h, phase, 0.84);
+    }
   }
 
   // Rising curved glowing embers

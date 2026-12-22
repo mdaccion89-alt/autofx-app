@@ -1,3 +1,4 @@
+import { getTintedFirePlate } from './realVfxAssets';
 import type { ArmPosePoint, FaceLandmarkPoint } from './vfx';
 
 export type FireHandsCoverage = 'hands' | 'forearms' | 'fullArms' | 'chest' | 'head' | 'body';
@@ -856,6 +857,125 @@ function drawVolumetricFlameTongue(
     ctx.ellipse(wx, wy, wr * 0.72, wr * 1.45, Math.sin(phase * 2.1) * 0.45, 0, Math.PI * 2);
     ctx.fill();
   }
+  ctx.restore();
+}
+
+/**
+ * Composites the real photographic vertical roaring flame plume (`firePlumeTall`,
+ * base anchored at [0.50, 0.94]) with animated shear/lean, squash-stretch,
+ * alternating flip, soft dark soot contrast haze behind tips, and a fast-flickering
+ * internal core layer so it reads like live burning cinema footage on any background.
+ */
+function drawRealFirePlume(
+  ctx: CanvasRenderingContext2D,
+  plate: HTMLCanvasElement,
+  x: number,
+  y: number,
+  widthPx: number,
+  heightPx: number,
+  lean: number,
+  alpha: number,
+  phase: number,
+  flip = false,
+): void {
+  if (alpha <= 0.01 || widthPx < 4 || heightPx < 6) return;
+  const aspect = plate.width / Math.max(1, plate.height);
+  const breathW = 1 + 0.14 * Math.sin(phase * 1.45);
+  const breathH = 1 + 0.16 * Math.cos(phase * 1.85 + 0.8);
+  const drawH = Math.max(14, heightPx * breathH);
+  const drawW = Math.max(12, Math.max(widthPx * breathW, drawH * aspect * 0.72));
+  const clampedLean = Math.max(-0.55, Math.min(0.55, lean));
+  const anchorY = 0.94;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.transform(1, 0, clampedLean, 1, 0, 0);
+  if (flip) ctx.scale(-1, 1);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  // Primary authentic photographic flame sheet (screen keeps every fine wisp & spark)
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = Math.min(1, alpha * 0.95);
+  ctx.drawImage(plate, -drawW * 0.5, -drawH * anchorY, drawW, drawH);
+
+  // Fast-flickering counter-flipped inner turbulence pass for alive rolling motion
+  const innerFlicker = 0.34 + 0.22 * Math.sin(phase * 2.9 + 1.3);
+  const innerW = drawW * (0.76 + 0.1 * Math.cos(phase * 2.3));
+  const innerH = drawH * (0.82 + 0.12 * Math.sin(phase * 3.1));
+  ctx.save();
+  ctx.scale(-1, 1);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = Math.min(0.75, alpha * innerFlicker);
+  ctx.drawImage(plate, -innerW * 0.5, -innerH * anchorY, innerW, innerH);
+  ctx.restore();
+
+  ctx.restore();
+}
+
+/**
+ * Wraps an arm segment (`elbow -> wrist`, `shoulder -> elbow`) or horizontal chest row
+ * in the real photographic gasoline fire sheet (`fireSheetWide`, baseline y=0.72).
+ * Applies gentle buoyancy rotation bias so flames lick upward naturally even when limbs
+ * point diagonally or straight sideways.
+ */
+function drawRealFireSheetAlongSegment(
+  ctx: CanvasRenderingContext2D,
+  plate: HTMLCanvasElement,
+  a: Point2D,
+  b: Point2D,
+  flameHeightPx: number,
+  alpha: number,
+  time: number,
+  seed: number,
+  upwardBias = 0.68,
+): void {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 8 || alpha <= 0.01) return;
+
+  // Ensure angle reads left-to-right so flames always rise upward toward -Y
+  let rawAng = Math.atan2(dy, dx);
+  if (rawAng > Math.PI * 0.5) rawAng -= Math.PI;
+  else if (rawAng < -Math.PI * 0.5) rawAng += Math.PI;
+  const blendedAng = rawAng * (1 - upwardBias);
+
+  const cx = (a.x + b.x) * 0.5;
+  const cy = (a.y + b.y) * 0.5;
+  const drawW = Math.max(flameHeightPx * 1.15, len * 1.24);
+  const drawH = Math.max(flameHeightPx * 1.85, drawW * 0.72 * 0.75);
+  const leanA = Math.sin(time * 8.5 + seed) * 0.22;
+  const leanB = Math.cos(time * 10.2 + seed * 1.4) * 0.26;
+  const pulseA = 0.58 + 0.34 * Math.sin(time * 12.1 + seed * 0.7);
+  const pulseB = 0.52 + 0.36 * Math.cos(time * 13.7 + seed * 1.1);
+  const baseLine = 0.72;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(blendedAng);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  // Layer A: Main wide real fire sheet
+  ctx.save();
+  ctx.transform(1, 0, leanA, 1, 0, 0);
+  if (Math.sin(seed) < 0) ctx.scale(-1, 1);
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = Math.min(1, alpha * pulseA);
+  ctx.drawImage(plate, -drawW * 0.5, -drawH * baseLine, drawW, drawH);
+  ctx.restore();
+
+  // Layer B: Counter-flipped surging cross-fade sheet for continuous organic motion
+  ctx.save();
+  const hScaleB = 0.88 + 0.24 * Math.sin(time * 14.5 + seed * 2.1);
+  ctx.transform(1, 0, leanB, 1, Math.sin(time * 5.2 + seed) * 4, 0);
+  if (Math.sin(seed) >= 0) ctx.scale(-1, 1);
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = Math.min(0.92, alpha * pulseB * 0.85);
+  ctx.drawImage(plate, -drawW * 0.46, -drawH * hScaleB * baseLine, drawW * 0.92, drawH * hScaleB);
+  ctx.restore();
+
   ctx.restore();
 }
 
@@ -1743,112 +1863,158 @@ export function drawFireHandsOverlay(
     ctx.restore();
   }
 
-  // Pass 3: Photorealistic multi-layered fire hugging arms, chest/torso, head crown & pins
-  // (Each flame handles its own source-over / screen / lighter blackbody stack — NO flat lighter washout!)
+  // Pass 3: Photorealistic roaring fire plates hugging arms, chest/torso, head crown & pins
+  // (Falls back seamlessly to procedural multi-layer Bézier tongues while plates decode)
+  const firePlumePlate = getTintedFirePlate('firePlumeTall', settings.style, settings.coreColor, settings.midColor, settings.outerColor);
+  const fireSheetPlate = getTintedFirePlate('fireSheetWide', settings.style, settings.coreColor, settings.midColor, settings.outerColor);
+
   ctx.save();
   for (const arm of activeArms) {
     const r = arm.armThickness * settings.flameSize;
     const palm = arm.palm ?? arm.wrist;
     const palmVel = state.velocities.get(`${arm.key}-palm`);
     const vx = palmVel?.vx ?? 0;
+    const velLean = -Math.max(-0.42, Math.min(0.42, vx * 0.0018));
 
     if (arm.elbow && arm.wrist && includeForearms) {
-      drawArmFireSheath(ctx, arm.elbow, arm.wrist, r * 0.94, coreRgb, midRgb, outerRgb, 0.78 * settings.intensity, time);
+      drawArmFireSheath(ctx, arm.elbow, arm.wrist, r * 0.88, coreRgb, midRgb, outerRgb, 0.56 * settings.intensity, time);
     }
     if (arm.shoulder && arm.elbow && includeFullArms) {
-      drawArmFireSheath(ctx, arm.shoulder, arm.elbow, r * 1.0, coreRgb, midRgb, outerRgb, 0.74 * settings.intensity, time + 1.2);
+      drawArmFireSheath(ctx, arm.shoulder, arm.elbow, r * 0.92, coreRgb, midRgb, outerRgb, 0.52 * settings.intensity, time + 1.2);
     }
     if (arm.wrist && arm.palm) {
-      drawArmFireSheath(ctx, arm.wrist, arm.palm, r * 1.08, coreRgb, midRgb, outerRgb, 0.85 * settings.intensity, time + 2.4);
+      drawArmFireSheath(ctx, arm.wrist, arm.palm, r * 1.0, coreRgb, midRgb, outerRgb, 0.62 * settings.intensity, time + 2.4);
     }
 
-    const drawSegmentTongues = (a: Point2D, b: Point2D, count: number, sizeMul: number) => {
-      for (let i = 0; i <= count; i += 1) {
-        const t = i / Math.max(1, count);
-        const px = a.x + (b.x - a.x) * t;
-        const py = a.y + (b.y - a.y) * t;
-        const ph = time * 13.5 + i * 2.17 + (arm.key.includes('right') ? 3.1 : 0);
-        const sway = Math.sin(ph) * r * 0.45 - Math.max(-r * 1.45, Math.min(r * 1.45, vx * 0.045));
-        const tongueH = r * sizeMul * (2.15 + 0.72 * Math.sin(ph * 1.35 + i));
-        drawVolumetricFlameTongue(
-          ctx,
-          px,
-          py,
-          r * sizeMul * 0.72,
-          tongueH,
-          sway,
-          coreRgb,
-          midRgb,
-          outerRgb,
-          0.76 * settings.intensity,
-          ph,
-        );
+    if (fireSheetPlate && firePlumePlate) {
+      const rightSeed = arm.key.includes('right') ? 4.3 : 1.1;
+      if (arm.elbow && arm.wrist && includeForearms) {
+        drawRealFireSheetAlongSegment(ctx, fireSheetPlate, arm.elbow, arm.wrist, r * 2.1, 0.92 * settings.intensity, time, rightSeed, 0.55);
+        for (let i = 0; i < 4; i += 1) {
+          const t = (i + 0.5) / 4;
+          const px = arm.elbow.x + (arm.wrist.x - arm.elbow.x) * t;
+          const py = arm.elbow.y + (arm.wrist.y - arm.elbow.y) * t;
+          const ph = time * 11.5 + i * 2.1 + rightSeed;
+          const lean = Math.sin(ph * 0.9) * 0.24 + velLean;
+          drawRealFirePlume(ctx, firePlumePlate, px, py + r * 0.25, r * 2.6, r * (3.6 + 0.9 * Math.sin(ph)), lean, 0.82 * settings.intensity, ph, (i % 2) === 1);
+        }
       }
-    };
-
-    if (arm.elbow && arm.wrist && includeForearms) {
-      drawSegmentTongues(arm.elbow, arm.wrist, 6, 0.9);
-    }
-    if (arm.shoulder && arm.elbow && includeFullArms) {
-      drawSegmentTongues(arm.shoulder, arm.elbow, 5, 0.84);
-    }
-    if (palm) {
-      for (let f = 0; f < 3; f += 1) {
-        const ph = time * 16.5 + f * 2.4;
-        const ox = (f - 1) * r * 0.36;
-        const sway = Math.sin(ph) * r * 0.56 - Math.max(-r * 1.7, Math.min(r * 1.7, vx * 0.055));
-        const tongueH = r * (2.55 + 0.86 * Math.sin(ph * 1.5));
-        drawVolumetricFlameTongue(
-          ctx,
-          palm.x + ox,
-          palm.y,
-          r * 0.88,
-          tongueH,
-          sway,
-          coreRgb,
-          midRgb,
-          outerRgb,
-          0.84 * settings.intensity,
-          ph,
-        );
+      if (arm.shoulder && arm.elbow && includeFullArms) {
+        drawRealFireSheetAlongSegment(ctx, fireSheetPlate, arm.shoulder, arm.elbow, r * 2.0, 0.86 * settings.intensity, time, rightSeed + 2.7, 0.58);
+        for (let i = 0; i < 3; i += 1) {
+          const t = (i + 0.5) / 3;
+          const px = arm.shoulder.x + (arm.elbow.x - arm.shoulder.x) * t;
+          const py = arm.shoulder.y + (arm.elbow.y - arm.shoulder.y) * t;
+          const ph = time * 10.5 + i * 2.5 + rightSeed + 1.8;
+          const lean = Math.sin(ph * 0.85) * 0.22 + velLean * 0.6;
+          drawRealFirePlume(ctx, firePlumePlate, px, py + r * 0.22, r * 2.5, r * (3.5 + 0.85 * Math.cos(ph)), lean, 0.78 * settings.intensity, ph, (i % 2) === 0);
+        }
+      }
+      if (palm) {
+        for (let f = 0; f < 3; f += 1) {
+          const ph = time * 13.5 + f * 2.3 + rightSeed;
+          const ox = (f - 1) * r * 0.48;
+          const lean = Math.sin(ph) * 0.26 + velLean;
+          drawRealFirePlume(
+            ctx,
+            firePlumePlate,
+            palm.x + ox,
+            palm.y + r * 0.35,
+            r * (f === 1 ? 3.1 : 2.3),
+            r * (f === 1 ? 4.8 : 3.9) * (0.86 + 0.2 * Math.sin(ph * 1.2)),
+            lean,
+            0.94 * settings.intensity,
+            ph,
+            f === 2,
+          );
+        }
+      }
+    } else {
+      const drawSegmentTongues = (a: Point2D, b: Point2D, count: number, sizeMul: number) => {
+        for (let i = 0; i <= count; i += 1) {
+          const t = i / Math.max(1, count);
+          const px = a.x + (b.x - a.x) * t;
+          const py = a.y + (b.y - a.y) * t;
+          const ph = time * 13.5 + i * 2.17 + (arm.key.includes('right') ? 3.1 : 0);
+          const sway = Math.sin(ph) * r * 0.45 - Math.max(-r * 1.45, Math.min(r * 1.45, vx * 0.045));
+          const tongueH = r * sizeMul * (2.15 + 0.72 * Math.sin(ph * 1.35 + i));
+          drawVolumetricFlameTongue(ctx, px, py, r * sizeMul * 0.72, tongueH, sway, coreRgb, midRgb, outerRgb, 0.76 * settings.intensity, ph);
+        }
+      };
+      if (arm.elbow && arm.wrist && includeForearms) drawSegmentTongues(arm.elbow, arm.wrist, 6, 0.9);
+      if (arm.shoulder && arm.elbow && includeFullArms) drawSegmentTongues(arm.shoulder, arm.elbow, 5, 0.84);
+      if (palm) {
+        for (let f = 0; f < 3; f += 1) {
+          const ph = time * 16.5 + f * 2.4;
+          const ox = (f - 1) * r * 0.36;
+          const sway = Math.sin(ph) * r * 0.56 - Math.max(-r * 1.7, Math.min(r * 1.7, vx * 0.055));
+          const tongueH = r * (2.55 + 0.86 * Math.sin(ph * 1.5));
+          drawVolumetricFlameTongue(ctx, palm.x + ox, palm.y, r * 0.88, tongueH, sway, coreRgb, midRgb, outerRgb, 0.84 * settings.intensity, ph);
+        }
       }
     }
   }
 
-  // Head crown flame tongues
+  // Head crown real photographic fire plumes
   for (let i = 0; i < headAnchors.length; i += 1) {
     const ha = headAnchors[i]!;
     const r = ha.radius;
-    const ph = time * 15 + i * 1.85;
-    const sway = Math.sin(ph) * r * 0.55;
-    const tongueH = r * (2.5 + 0.85 * Math.sin(ph * 1.3));
-    drawVolumetricFlameTongue(ctx, ha.x, ha.y, r * 0.78, tongueH, sway, coreRgb, midRgb, outerRgb, 0.82 * settings.intensity, ph);
+    const ph = time * 12.5 + i * 1.85;
+    if (firePlumePlate) {
+      if (i % 2 === 0 || headAnchors.length <= 6) {
+        drawRealFirePlume(
+          ctx,
+          firePlumePlate,
+          ha.x,
+          ha.y + r * 0.35,
+          r * 2.6,
+          r * (3.9 + 0.95 * Math.sin(ph)),
+          Math.sin(ph * 0.95) * 0.24,
+          0.9 * settings.intensity,
+          ph,
+          (i % 4) >= 2,
+        );
+      }
+    } else {
+      const sway = Math.sin(ph) * r * 0.55;
+      const tongueH = r * (2.5 + 0.85 * Math.sin(ph * 1.3));
+      drawVolumetricFlameTongue(ctx, ha.x, ha.y, r * 0.78, tongueH, sway, coreRgb, midRgb, outerRgb, 0.82 * settings.intensity, ph);
+    }
   }
 
-  // Anatomical chest/torso ember contact bed + full surface licking flames (NO hollow wireframe!)
+  // Anatomical chest/torso ember bed + wide roaring real fire sheets + licking plumes
   for (let sIdx = 0; sIdx < torsoSegments.length; sIdx += 1) {
     const seg = torsoSegments[sIdx]!;
-    drawArmFireSheath(ctx, seg.a, seg.b, seg.radius * 1.05, coreRgb, midRgb, outerRgb, 0.62 * settings.intensity, time + sIdx * 0.9);
+    drawArmFireSheath(ctx, seg.a, seg.b, seg.radius * 0.92, coreRgb, midRgb, outerRgb, 0.48 * settings.intensity, time + sIdx * 0.9);
+    if (fireSheetPlate) {
+      drawRealFireSheetAlongSegment(ctx, fireSheetPlate, seg.a, seg.b, seg.radius * 2.2, 0.95 * settings.intensity, time, sIdx * 3.1 + 0.5, 0.76);
+    }
   }
   for (let tIdx = 0; tIdx < torsoSurfacePoints.length; tIdx += 1) {
     const tp = torsoSurfacePoints[tIdx]!;
-    const ph = time * (12.5 + (tIdx % 3) * 1.8) + tp.row * 1.9 + tp.col * 2.6;
-    const jitterX = Math.sin(ph * 0.7) * tp.radius * 0.25;
-    const sway = Math.sin(ph) * tp.radius * 0.48;
-    const tongueH = tp.radius * (2.25 + 0.82 * Math.sin(ph * 1.32));
-    drawVolumetricFlameTongue(
-      ctx,
-      tp.x + jitterX,
-      tp.y,
-      tp.radius * 0.82,
-      tongueH,
-      sway,
-      coreRgb,
-      midRgb,
-      outerRgb,
-      (0.72 + (tp.row === 0 ? 0.1 : 0)) * settings.intensity,
-      ph,
-    );
+    const ph = time * (11.5 + (tIdx % 3) * 1.6) + tp.row * 1.9 + tp.col * 2.6;
+    if (firePlumePlate) {
+      // Stagger real plumes evenly across the chest/waist so texture stays rich and unmudded
+      if ((tp.row + tp.col) % 2 === 0 || tp.row === 0) {
+        drawRealFirePlume(
+          ctx,
+          firePlumePlate,
+          tp.x + Math.sin(ph * 0.65) * tp.radius * 0.22,
+          tp.y + tp.radius * 0.42,
+          tp.radius * 2.8,
+          tp.radius * (3.7 + 0.95 * Math.sin(ph * 1.15)),
+          Math.sin(ph * 0.85) * 0.22,
+          (tp.row === 0 ? 0.86 : 0.72) * settings.intensity,
+          ph,
+          (tIdx % 2) === 1,
+        );
+      }
+    } else {
+      const jitterX = Math.sin(ph * 0.7) * tp.radius * 0.25;
+      const sway = Math.sin(ph) * tp.radius * 0.48;
+      const tongueH = tp.radius * (2.25 + 0.82 * Math.sin(ph * 1.32));
+      drawVolumetricFlameTongue(ctx, tp.x + jitterX, tp.y, tp.radius * 0.82, tongueH, sway, coreRgb, midRgb, outerRgb, (0.72 + (tp.row === 0 ? 0.1 : 0)) * settings.intensity, ph);
+    }
   }
 
   // User-pinned flames (glued to clicked face/chest/arm location)
@@ -1856,6 +2022,7 @@ export function drawFireHandsOverlay(
     const r = pin.radius * pin.motionScale * settings.flameSize;
     const vel = state.velocities.get(`pin-${pin.id}`);
     const vx = vel?.vx ?? 0;
+    const velLean = -Math.max(-0.38, Math.min(0.38, vx * 0.0016));
     if (pin.boneStart && pin.boneEnd) {
       const dx = pin.boneEnd.x - pin.boneStart.x;
       const dy = pin.boneEnd.y - pin.boneStart.y;
@@ -1866,24 +2033,38 @@ export function drawFireHandsOverlay(
       const halfSpan = Math.min(length * 0.2, r * 2.25);
       const tangentX = dx / length;
       const tangentY = dy / length;
-      drawArmFireSheath(
-        ctx,
-        { x: centerX - tangentX * halfSpan, y: centerY - tangentY * halfSpan },
-        { x: centerX + tangentX * halfSpan, y: centerY + tangentY * halfSpan },
-        r * 0.56,
-        coreRgb,
-        midRgb,
-        outerRgb,
-        0.82 * settings.intensity,
-        time + pin.id * 0.013,
-      );
+      const segA = { x: centerX - tangentX * halfSpan, y: centerY - tangentY * halfSpan };
+      const segB = { x: centerX + tangentX * halfSpan, y: centerY + tangentY * halfSpan };
+      drawArmFireSheath(ctx, segA, segB, r * 0.54, coreRgb, midRgb, outerRgb, 0.62 * settings.intensity, time + pin.id * 0.013);
+      if (fireSheetPlate) {
+        drawRealFireSheetAlongSegment(ctx, fireSheetPlate, segA, segB, r * 1.9, 0.9 * settings.intensity, time, pin.id * 0.17, 0.62);
+      }
     }
-    for (let f = 0; f < 3; f += 1) {
-      const ph = time * 16 + f * 2.2 + pin.id * 0.13;
-      const ox = (f - 1) * r * 0.34;
-      const sway = Math.sin(ph) * r * 0.52 - Math.max(-r * 1.4, Math.min(r * 1.4, vx * 0.04));
-      const tongueH = r * (2.45 + 0.88 * Math.sin(ph * 1.45));
-      drawVolumetricFlameTongue(ctx, pin.x + ox, pin.y, r * 0.86, tongueH, sway, coreRgb, midRgb, outerRgb, 0.86 * settings.intensity, ph);
+    if (firePlumePlate) {
+      for (let f = 0; f < 2; f += 1) {
+        const ph = time * 12.8 + f * 2.6 + pin.id * 0.13;
+        const ox = (f - 0.5) * r * 0.55;
+        drawRealFirePlume(
+          ctx,
+          firePlumePlate,
+          pin.x + ox,
+          pin.y + r * 0.4,
+          r * (f === 0 ? 3.2 : 2.5),
+          r * (f === 0 ? 4.4 : 3.5) * (0.88 + 0.18 * Math.sin(ph)),
+          Math.sin(ph) * 0.24 + velLean,
+          0.95 * settings.intensity,
+          ph,
+          f === 1,
+        );
+      }
+    } else {
+      for (let f = 0; f < 3; f += 1) {
+        const ph = time * 16 + f * 2.2 + pin.id * 0.13;
+        const ox = (f - 1) * r * 0.34;
+        const sway = Math.sin(ph) * r * 0.52 - Math.max(-r * 1.4, Math.min(r * 1.4, vx * 0.04));
+        const tongueH = r * (2.45 + 0.88 * Math.sin(ph * 1.45));
+        drawVolumetricFlameTongue(ctx, pin.x + ox, pin.y, r * 0.86, tongueH, sway, coreRgb, midRgb, outerRgb, 0.86 * settings.intensity, ph);
+      }
     }
   }
   ctx.restore();
