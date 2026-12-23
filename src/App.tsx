@@ -10,6 +10,13 @@ import UploadZone from './components/UploadZone';
 import ViewerToolsBar from './components/ViewerToolsBar';
 import FilmoraProPanel from './components/FilmoraProPanel';
 import AutoWeaponPanel from './components/AutoWeaponPanel';
+import BodyTrackerPanel from './components/BodyTrackerPanel';
+import {
+  BodyTracker,
+  DEFAULT_BODY_TRACKER_SETTINGS,
+  type BodyTrackerSettings,
+  type BodyTrackerStatus,
+} from './fx/BodyTracker';
 import {
   createFilmoraBuffers,
   DEFAULT_FILMORA_STATE,
@@ -253,7 +260,7 @@ type ExportResolution = '720p' | '1080p' | '4k';
 type ProjectAspectRatio = '16:9' | '9:16' | '1:1' | '4:5';
 type ProjectMediaKind = 'video' | 'audio' | 'image';
 type AutoEditStyle = 'action' | 'zombie' | 'scifi';
-type WorkspaceTab = 'media' | 'weapons' | 'filmora' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma' | 'tools';
+type WorkspaceTab = 'media' | 'weapons' | 'bodytrack' | 'filmora' | 'audio' | 'titles' | 'filters' | 'vfx' | 'chroma' | 'tools';
 type AutoVfxStage = 'idle' | 'models' | 'tracking' | 'occlusion' | 'baking' | 'complete' | 'error';
 
 interface AutoVfxErrorState {
@@ -1587,6 +1594,58 @@ export default function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [handleAutoWeaponFireNow]);
+  const [bodyTrackerSettings, setBodyTrackerSettings] = useState<BodyTrackerSettings>(DEFAULT_BODY_TRACKER_SETTINGS);
+  const bodyTrackerSettingsRef = useRef<BodyTrackerSettings>(bodyTrackerSettings);
+  bodyTrackerSettingsRef.current = bodyTrackerSettings;
+  const bodyTrackerRef = useRef<BodyTracker | null>(null);
+  const [bodyTrackerStatus, setBodyTrackerStatus] = useState<BodyTrackerStatus>('idle');
+  const [bodyTrackerError, setBodyTrackerError] = useState<string | null>(null);
+  const [bodyTrackerDelegate, setBodyTrackerDelegate] = useState<'GPU' | 'CPU' | null>(null);
+  useEffect(() => () => {
+    try {
+      bodyTrackerRef.current?.dispose();
+    } catch {
+      // ignore cleanup errors
+    }
+    bodyTrackerRef.current = null;
+  }, []);
+  const handleBodyTrackerChange = useCallback((patch: Partial<BodyTrackerSettings>) => {
+    setBodyTrackerSettings((prev) => {
+      const next = { ...prev, ...patch };
+      if (!prev.enabled && next.enabled) {
+        try {
+          bodyTrackerRef.current ??= new BodyTracker();
+          setBodyTrackerStatus('loading');
+          setBodyTrackerError(null);
+          void bodyTrackerRef.current.initialize().then((ok) => {
+            const tracker = bodyTrackerRef.current;
+            if (!tracker) return;
+            setBodyTrackerStatus(ok ? 'ready' : 'error');
+            setBodyTrackerError(tracker.getError());
+            setBodyTrackerDelegate(tracker.getDelegate());
+            renderDirtyRef.current = true;
+          }).catch((err) => {
+            setBodyTrackerStatus('error');
+            setBodyTrackerError(err instanceof Error ? err.message : 'Error al iniciar BodyTracker');
+          });
+        } catch (err) {
+          setBodyTrackerStatus('error');
+          setBodyTrackerError(err instanceof Error ? err.message : 'Error al iniciar BodyTracker');
+        }
+      }
+      return next;
+    });
+    renderDirtyRef.current = true;
+  }, []);
+  const handleBodyTrackerOverlayFile = useCallback((file: File | null) => {
+    try {
+      bodyTrackerRef.current ??= new BodyTracker();
+      bodyTrackerRef.current.setCustomOverlayFile(file);
+      renderDirtyRef.current = true;
+    } catch (err) {
+      setBodyTrackerError(err instanceof Error ? err.message : 'No se pudo cargar el overlay.');
+    }
+  }, []);
   const [filmoraState, setFilmoraState] = useState<FilmoraCinemaState>(DEFAULT_FILMORA_STATE);
   const filmoraStateRef = useRef<FilmoraCinemaState>(filmoraState);
   filmoraStateRef.current = filmoraState;
@@ -2280,6 +2339,7 @@ export default function App() {
         || isTimedEffectActiveAtTime(horrorFxRef.current, frameTime)
         || isBulletBloodActiveAtTime(bulletBloodRef.current, frameTime)
         || isAutoWeaponActiveAtTime(autoWeaponRef.current, frameTime)
+        || bodyTrackerSettingsRef.current.enabled
         || isFilmoraStateActive(filmoraStateRef.current, frameTime) && (
           filmoraStateRef.current.fxId !== 'none'
           || filmoraStateRef.current.kenBurns !== 'none'
@@ -2438,6 +2498,7 @@ export default function App() {
       const aiSkip = turbo.getAiSkip(isPlayingNow, isExportingRef.current);
       const canUseRamPreviewCache = !isExportingRef.current
         && !autoWeaponActiveAtTime
+        && !bodyTrackerSettingsRef.current.enabled
         && !chromaEyedropperActiveRef.current
         && !objectRemovalDraftRef.current
         && !mochaDrawModeRef.current
@@ -3568,6 +3629,27 @@ export default function App() {
           teleportBuffersRef.current,
           liftTransform,
         );
+      }
+
+      // Isolated optional BodyTracker module (MediaPipe Pose Lite + Face Web/GPU)
+      if (bodyTrackerSettingsRef.current.enabled && bodyTrackerRef.current) {
+        try {
+          const btCfg = bodyTrackerSettingsRef.current;
+          const btAnchor = bodyTrackerRef.current.detectZone(video, w, h, btCfg, liveFxTime);
+          if (btAnchor) {
+            bodyTrackerRef.current.renderOverlay(ctx, w, h, btAnchor, btCfg, liveFxTime);
+            const activeMarkId = selectedVfxMarkIdRef.current;
+            if (btCfg.syncSelectedMark && activeMarkId !== null) {
+              const targetMark = marksRef.current.find((m) => m.id === activeMarkId);
+              if (targetMark) {
+                targetMark.x = btAnchor.x * w;
+                targetMark.y = btAnchor.y * h;
+              }
+            }
+          }
+        } catch {
+          // Isolated try/catch guarantees BodyTracker never disrupts playback or export
+        }
       }
 
       // Apply Filmora & Cinema Pro Suite (1,200+ live LUTs, optical VFX, transitions, masks, split-screen, color grading & transforms)
@@ -9174,7 +9256,7 @@ export default function App() {
             <>
               <nav className="flex h-11 flex-shrink-0 items-stretch gap-0.5 overflow-x-auto border-b border-night-700 px-1.5" aria-label="Paneles principales">
                 {([
-                  ['media', 'Medios'], ['weapons', 'Armas IA'], ['filmora', 'Cine Pro'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'LUTs'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'], ['tools', 'Herram.'],
+                  ['media', 'Medios'], ['weapons', 'Armas IA'], ['bodytrack', 'Auto-Track'], ['filmora', 'Cine Pro'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'LUTs'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'], ['tools', 'Herram.'],
                 ] as Array<[WorkspaceTab, string]>).map(([tab, label]) => (
                   <button
                     key={tab}
@@ -9313,6 +9395,19 @@ export default function App() {
             />
           </div>
         )}
+        {workspaceTab === 'bodytrack' && (
+          <div className="h-full min-h-0 overflow-y-auto bg-night-900/80 p-3">
+            <BodyTrackerPanel
+              settings={bodyTrackerSettings}
+              status={bodyTrackerStatus}
+              error={bodyTrackerError}
+              delegate={bodyTrackerDelegate}
+              hasVideo={hasVideo && !!duration}
+              onChange={handleBodyTrackerChange}
+              onSelectCustomOverlay={handleBodyTrackerOverlayFile}
+            />
+          </div>
+        )}
         {workspaceTab === 'filmora' && (
           <FilmoraProPanel
             state={filmoraState}
@@ -9322,7 +9417,7 @@ export default function App() {
             onReset={handleFilmoraReset}
           />
         )}
-        {workspaceTab !== 'media' && workspaceTab !== 'weapons' && workspaceTab !== 'filmora' && (
+        {workspaceTab !== 'media' && workspaceTab !== 'weapons' && workspaceTab !== 'bodytrack' && workspaceTab !== 'filmora' && (
         <EffectsPanel
           language={language}
           activeTab={(workspaceTab === 'filters' ? 'auto' : workspaceTab) as EffectsPanelTab}
