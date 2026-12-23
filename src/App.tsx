@@ -1267,6 +1267,8 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const [inPoint, setInPoint] = useState<number | null>(null);
+  const [outPoint, setOutPoint] = useState<number | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [activeFilter, setActiveFilter] = useState<FilterId>('none');
@@ -3717,7 +3719,7 @@ export default function App() {
           w,
           h,
           liveFxTime,
-          autoWeaponRef.current,
+          isExportingRef.current ? { ...autoWeaponRef.current, showLockReticle: false } : autoWeaponRef.current,
           autoWeaponRuntimeRef.current,
           isPlayingNow,
           isExportingRef.current,
@@ -9649,8 +9651,9 @@ export default function App() {
           }
         });
       }
-      // Yield once so React and the clean canvas frame flush without any preview overlays
+      // Yield two animation ticks so React and the clean canvas frame flush with zero preview reticles/overlays
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
       soundedMarkIdsRef.current.clear();
       lastSoundTimeRef.current = null;
@@ -10330,37 +10333,37 @@ export default function App() {
 
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <section className={`flex w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 transition-all md:h-full md:border-b-0 md:border-r ${isMediaBinCollapsed ? 'h-10 md:w-11' : 'h-56 md:w-[20.5rem] lg:w-[22.5rem] xl:w-[24.5rem]'}`} aria-label="Pestañas de espacio de trabajo">
+        <section className={`flex w-full flex-shrink-0 flex-col border-b border-night-700 bg-night-900/70 transition-all md:h-full md:border-b-0 md:border-r ${isMediaBinCollapsed ? 'h-10 md:w-11' : 'h-56 md:w-[20rem] lg:w-[21.5rem] xl:w-[23rem]'}`} aria-label="Pestañas de espacio de trabajo">
           {isMediaBinCollapsed ? (
             <button type="button" onClick={() => setIsMediaBinCollapsed(false)} aria-expanded={false} aria-label="Expandir panel del espacio de trabajo" title="Expandir panel" className="flex h-full w-full items-center justify-center text-gray-400 transition hover:bg-night-800 hover:text-white">
               <ChevronRight className="h-4 w-4" />
             </button>
           ) : (
             <>
-              <nav className="flex h-11 flex-shrink-0 items-stretch gap-0.5 overflow-x-auto border-b border-night-700 px-1.5" aria-label="Paneles principales">
+              <nav className="flex h-10 flex-shrink-0 items-stretch gap-0.5 overflow-x-auto border-b border-night-700 px-1" aria-label="Paneles principales">
                 {([
-                  ['media', 'Medios'], ['weapons', 'Armas IA'], ['bodytrack', 'Auto-Track'], ['filmora', 'Cine Pro'], ['audio', 'Audio'], ['titles', 'Títulos'], ['filters', 'LUTs'], ['vfx', 'VFX Cine'], ['chroma', 'Chroma'], ['tools', 'Herram.'],
+                  ['media', 'Medios'], ['audio', 'Audio'], ['titles', 'Títulos'], ['vfx', 'Efectos'], ['weapons', 'Armas IA'], ['bodytrack', 'Track IA'], ['filmora', 'Cine Pro'], ['filters', 'LUTs'], ['chroma', 'Chroma'], ['tools', 'Herram.'],
                 ] as Array<[WorkspaceTab, string]>).map(([tab, label]) => (
                   <button
                     key={tab}
                     type="button"
                     onClick={() => changeWorkspaceTab(tab)}
                     aria-pressed={workspaceTab === tab}
-                    className={`min-w-fit flex-1 whitespace-nowrap border-b-2 px-2 text-[10px] font-semibold transition ${
+                    className={`min-w-fit flex-1 whitespace-nowrap border-b-2 px-1.5 text-[10px] font-semibold transition ${
                       workspaceTab === tab
                         ? tab === 'weapons'
                           ? 'border-amber-400 bg-amber-500/20 text-amber-100'
                           : 'border-neon-cyan bg-neon-cyan/10 text-cyan-100'
                         : tab === 'weapons'
                           ? 'border-transparent text-amber-300/90 hover:bg-amber-500/10 hover:text-amber-100'
-                          : 'border-transparent text-gray-500 hover:bg-night-800 hover:text-gray-200'
+                          : 'border-transparent text-gray-400 hover:bg-night-800 hover:text-gray-200'
                     }`}
                   >
                     {label}
                   </button>
                 ))}
-                <button type="button" onClick={() => setIsMediaBinCollapsed(true)} aria-expanded={true} aria-label="Contraer panel del espacio de trabajo" title="Contraer panel" className="ml-1 flex w-7 flex-shrink-0 items-center justify-center text-gray-500 transition hover:bg-night-800 hover:text-white">
-                  <ChevronLeft className="h-4 w-4" />
+                <button type="button" onClick={() => setIsMediaBinCollapsed(true)} aria-expanded={true} aria-label="Contraer panel del espacio de trabajo" title="Contraer panel" className="ml-0.5 flex w-6 flex-shrink-0 items-center justify-center text-gray-500 transition hover:bg-night-800 hover:text-white">
+                  <ChevronLeft className="h-3.5 w-3.5" />
                 </button>
               </nav>
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -11275,6 +11278,29 @@ export default function App() {
             onTurboModeChange={handleTurboModeChange}
             onClearTurboCache={handleClearTurboCache}
             onTogglePlay={togglePlay}
+            onPrevFrame={() => stepFrame(-1)}
+            onNextFrame={() => stepFrame(1)}
+            onStop={() => {
+              stopTimelinePlayback();
+              seek(inPoint ?? 0);
+            }}
+            onSnapshot={() => {
+              try {
+                const canvas = canvasRef.current;
+                if (!canvas) return;
+                const link = document.createElement('a');
+                link.download = `autofx-captura-${Math.round(currentTime * 100)}ms.png`;
+                link.href = canvas.toDataURL('image/png');
+                link.click();
+              } catch {
+                // Ignore tainted canvas errors
+              }
+            }}
+            onToggleFullscreen={toggleFullscreen}
+            inPoint={inPoint}
+            outPoint={outPoint}
+            onSetInPoint={() => setInPoint((prev) => (prev !== null && Math.abs(prev - currentTime) < 0.08 ? null : currentTime))}
+            onSetOutPoint={() => setOutPoint((prev) => (prev !== null && Math.abs(prev - currentTime) < 0.08 ? null : currentTime))}
             onSeek={seek}
             onVideoVolumeChange={changeVideoVolume}
             onToggleVideoMute={toggleVideoMute}
@@ -11353,6 +11379,7 @@ export default function App() {
             onTrimAudioClip={trimAudioClip}
             videoVolume={videoVolume}
             onVideoVolumeChange={changeVideoVolume}
+            onToggleVideoMute={toggleVideoMute}
             masterAudioLevel={masterAudioLevel}
             onMediaDrop={handleTimelineMediaDrop}
         />

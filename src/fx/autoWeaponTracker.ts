@@ -18,6 +18,7 @@ export type ShellCasingType =
   | 'shotgunGreen'
   | 'shotgunBlack';
 export type ShellEjectSide = 'auto' | 'right' | 'left';
+export type MuzzleFlashStyle = 'cinema' | 'intense' | 'dragon' | 'starburst' | 'dualVent' | 'plasma';
 
 export interface AutoWeaponClipRange {
   id: number;
@@ -37,6 +38,10 @@ export interface AutoWeaponSettings {
   fireRateRpm: number;
   /** Muzzle flash visual scale (0.35..4.5). */
   muzzleScale: number;
+  /** Muzzle flash visual preset style. */
+  muzzleFlashStyle?: MuzzleFlashStyle;
+  /** Extra muzzle flash fire/brightness/spark power multiplier (0.5..2.5). */
+  muzzlePower?: number;
   /** Enable real physics tumbling brass/shotgun shell casings. */
   shellCasings: boolean;
   /** Caliber / hull type for ejected shell casings. */
@@ -91,6 +96,15 @@ const VALID_SHELL_TYPES: readonly ShellCasingType[] = [
   'shotgunBlack',
 ];
 
+const VALID_MUZZLE_STYLES: readonly MuzzleFlashStyle[] = [
+  'cinema',
+  'intense',
+  'dragon',
+  'starburst',
+  'dualVent',
+  'plasma',
+];
+
 export const DEFAULT_AUTO_WEAPON: AutoWeaponSettings = {
   enabled: false,
   startTime: 0,
@@ -98,7 +112,9 @@ export const DEFAULT_AUTO_WEAPON: AutoWeaponSettings = {
   weaponSelection: 'auto',
   fireMode: 'auto',
   fireRateRpm: 360,
-  muzzleScale: 1.15,
+  muzzleScale: 1.25,
+  muzzleFlashStyle: 'intense',
+  muzzlePower: 1.35,
   shellCasings: true,
   shellCasingType: 'auto',
   shellCasingScale: 1.25,
@@ -107,12 +123,12 @@ export const DEFAULT_AUTO_WEAPON: AutoWeaponSettings = {
   shellCountPerShot: 1,
   shellBounce: true,
   relighting: true,
-  relightingIntensity: 1.25,
+  relightingIntensity: 1.3,
   smoke: true,
   tracers: true,
   soundEnabled: true,
   recoilKick: true,
-  showLockReticle: true,
+  showLockReticle: false,
   handPreference: 'auto',
   detectionSensitivity: 0.65,
   offsetX: 0,
@@ -134,6 +150,9 @@ export function normalizeAutoWeapon(partial?: Partial<AutoWeaponSettings> | null
   const shellCasingType: ShellCasingType = partial.shellCasingType && VALID_SHELL_TYPES.includes(partial.shellCasingType)
     ? partial.shellCasingType
     : 'auto';
+  const muzzleFlashStyle: MuzzleFlashStyle = partial.muzzleFlashStyle && VALID_MUZZLE_STYLES.includes(partial.muzzleFlashStyle)
+    ? partial.muzzleFlashStyle
+    : 'intense';
   const shellEjectSide: ShellEjectSide =
     partial.shellEjectSide === 'left' || partial.shellEjectSide === 'right' || partial.shellEjectSide === 'auto'
       ? partial.shellEjectSide
@@ -143,14 +162,17 @@ export function normalizeAutoWeapon(partial?: Partial<AutoWeaponSettings> | null
     ...partial,
     ...(normalizedClips ? { clips: normalizedClips } : {}),
     fireRateRpm: Math.max(60, Math.min(900, Number(partial.fireRateRpm ?? DEFAULT_AUTO_WEAPON.fireRateRpm) || 360)),
-    muzzleScale: Math.max(0.35, Math.min(4.5, Number(partial.muzzleScale ?? DEFAULT_AUTO_WEAPON.muzzleScale) || 1.15)),
+    muzzleScale: Math.max(0.35, Math.min(4.5, Number(partial.muzzleScale ?? DEFAULT_AUTO_WEAPON.muzzleScale) || 1.25)),
+    muzzleFlashStyle,
+    muzzlePower: Math.max(0.5, Math.min(2.5, Number(partial.muzzlePower ?? DEFAULT_AUTO_WEAPON.muzzlePower) || 1.35)),
+    showLockReticle: typeof partial.showLockReticle === 'boolean' ? partial.showLockReticle : false,
     shellCasingType,
     shellCasingScale: Math.max(0.5, Math.min(2.8, Number(partial.shellCasingScale ?? DEFAULT_AUTO_WEAPON.shellCasingScale) || 1.25)),
     shellEjectSide,
     shellEjectForce: Math.max(0.5, Math.min(2.0, Number(partial.shellEjectForce ?? DEFAULT_AUTO_WEAPON.shellEjectForce) || 1.0)),
     shellCountPerShot: Math.max(1, Math.min(4, Math.round(Number(partial.shellCountPerShot ?? 1) || 1))),
     shellBounce: typeof partial.shellBounce === 'boolean' ? partial.shellBounce : true,
-    relightingIntensity: Math.max(0, Math.min(2.0, Number(partial.relightingIntensity ?? DEFAULT_AUTO_WEAPON.relightingIntensity ?? 1.25))),
+    relightingIntensity: Math.max(0, Math.min(2.0, Number(partial.relightingIntensity ?? DEFAULT_AUTO_WEAPON.relightingIntensity ?? 1.3))),
     detectionSensitivity: Math.max(0.2, Math.min(1, Number(partial.detectionSensitivity ?? DEFAULT_AUTO_WEAPON.detectionSensitivity) || 0.65)),
     offsetX: Math.max(-0.5, Math.min(0.5, Number(partial.offsetX ?? 0) || 0)),
     offsetY: Math.max(-0.5, Math.min(0.5, Number(partial.offsetY ?? 0) || 0)),
@@ -687,6 +709,15 @@ export function updateAutoWeaponTrack(
         )
       : null;
 
+    const isLongGun =
+      settings.weaponSelection === 'shotgun' ||
+      settings.weaponSelection === 'sniper' ||
+      settings.weaponSelection === 'sniper50' ||
+      settings.weaponSelection === 'ak47' ||
+      settings.weaponSelection === 'ar15' ||
+      settings.weaponSelection === 'assaultRifle';
+    const twoHandBonus = chosen.gripMode === 'twoHanded' ? (isLongGun ? 0.055 : 0.032) : 0;
+
     if (scanned) {
       // Blend scanned vector with forearm vector so stray dark edges can't yank the aim angle
       const armAng = Math.atan2(dirY, dirX);
@@ -697,21 +728,22 @@ export function updateAutoWeaponTrack(
       dirY = Math.sin(clampedAng);
 
       // Stabilize barrel length relative to previous frame when locked
-      const rawLen = scanned.barrelLenNorm;
+      const rawLen = scanned.barrelLenNorm + twoHandBonus;
       barrelLenNorm = prev && Math.abs(time - prev.lastSeenTime) < 0.45
         ? prev.barrelLengthNorm * 0.65 + rawLen * 0.35
         : rawLen;
-      const tipDist = Math.min(0.24, barrelLenNorm + 0.01);
+      const tipDist = Math.min(0.28, barrelLenNorm + 0.012);
       tipNormX = Math.max(0.02, Math.min(0.98, chosen.gripX + dirX * tipDist));
       tipNormY = Math.max(0.02, Math.min(0.98, chosen.gripY + dirY * tipDist));
       confidence = Math.min(1, chosen.poseConfidence * 0.45 + scanned.barrelConf * 0.62);
     } else {
-      const defaultReach =
+      const defaultReach = (
         settings.weaponSelection === 'shotgun' || settings.weaponSelection === 'sniper' || settings.weaponSelection === 'sniper50'
-          ? 0.16
+          ? 0.17
           : settings.weaponSelection === 'ak47' || settings.weaponSelection === 'ar15' || settings.weaponSelection === 'assaultRifle'
-            ? 0.13
-            : 0.088;
+            ? 0.14
+            : 0.09
+      ) + twoHandBonus;
       barrelLenNorm = prev && Math.abs(time - prev.lastSeenTime) < 0.45
         ? prev.barrelLengthNorm * 0.8 + defaultReach * 0.2
         : defaultReach;
@@ -1437,103 +1469,162 @@ export function drawAutoWeaponOverlay(
     // 2c. Crisp multi-layer directional cinema muzzle flash anchored inside barrel crown
     const plateId = selectRealMuzzlePlateId(shot.weapon, front);
     const plate = getRealVfxPlate(plateId);
-    const sizeBase = Math.min(w, h) * 0.24 * settings.muzzleScale * profile.scale * (0.94 + Math.cos(elapsed * 26) * 0.06);
+    const flashStyle: MuzzleFlashStyle = settings.muzzleFlashStyle ?? 'intense';
+    const power = Math.max(0.5, Math.min(2.5, settings.muzzlePower ?? 1.35));
+    const isPlasma = flashStyle === 'plasma';
+    const midColor = isPlasma ? '#67e8f9' : profile.mid;
+    const spillRgb = isPlasma ? '34, 211, 238' : profile.spill;
+    const styleScale =
+      flashStyle === 'dragon' ? 1.28
+        : flashStyle === 'intense' ? 1.15
+          : flashStyle === 'starburst' ? 1.1
+            : flashStyle === 'dualVent' ? 1.08
+              : flashStyle === 'plasma' ? 1.12
+                : 1.0;
+    const sizeBase =
+      Math.min(w, h) *
+      0.26 *
+      settings.muzzleScale *
+      profile.scale *
+      styleScale *
+      (0.88 + power * 0.16) *
+      (0.94 + Math.cos(elapsed * 26) * 0.06);
 
     ctx.save();
     ctx.translate(fx, fy);
     if (!front) ctx.rotate(ang);
 
-    if (plate) {
+    // Expanding supersonic shockwave heat ring on peak frames
+    if (elapsed < 0.11 && power >= 0.8) {
+      const shockT = elapsed / 0.11;
+      const shockR = sizeBase * (0.28 + shockT * 0.82);
       ctx.globalCompositeOperation = 'screen';
-      const drawW = front ? sizeBase * 1.1 : sizeBase * 1.48;
-      const drawH = front ? sizeBase * 1.1 : sizeBase * 0.88;
-      ctx.globalAlpha = Math.min(1, snapFade * 1.25);
-      ctx.drawImage(plate, front ? -drawW * 0.5 : -drawW * 0.1, -drawH * 0.5, drawW, drawH);
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = Math.min(1, snapFade * 0.85);
-      ctx.drawImage(plate, front ? -drawW * 0.34 : -drawW * 0.06, -drawH * 0.28, drawW * 0.65, drawH * 0.56);
+      ctx.strokeStyle = `rgba(${spillRgb}, ${((1 - shockT) * 0.34 * Math.min(1.4, power)).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.5, (1 - shockT) * 9 * Math.min(1.6, settings.muzzleScale));
+      ctx.beginPath();
+      ctx.ellipse(front ? 0 : sizeBase * 0.12, 0, shockR * (front ? 1 : 0.42), shockR, 0, 0, Math.PI * 2);
+      ctx.stroke();
     }
 
-    // Directional supersonic plasma flame cone + compensator side-vents (always crisp, zero flat circle look!)
+    if (plate && !isPlasma) {
+      ctx.globalCompositeOperation = 'screen';
+      const drawW = front ? sizeBase * 1.18 : sizeBase * 1.62;
+      const drawH = front ? sizeBase * 1.18 : sizeBase * 0.96;
+      ctx.globalAlpha = Math.min(1, snapFade * (1.1 + power * 0.25));
+      ctx.drawImage(plate, front ? -drawW * 0.5 : -drawW * 0.1, -drawH * 0.5, drawW, drawH);
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = Math.min(1, snapFade * (0.72 + power * 0.22));
+      ctx.drawImage(plate, front ? -drawW * 0.36 : -drawW * 0.06, -drawH * 0.32, drawW * 0.72, drawH * 0.64);
+    }
+
+    // Directional supersonic plasma flame cone + style-specific tongues & compensator side-vents
     ctx.globalCompositeOperation = 'lighter';
-    ctx.globalAlpha = Math.min(1, snapFade * 1.1);
-    if (front) {
-      const spikes = 7;
+    ctx.globalAlpha = Math.min(1, snapFade * (0.95 + power * 0.22));
+    if (front || flashStyle === 'starburst') {
+      const spikes = flashStyle === 'starburst' ? 10 : 8;
       for (let i = 0; i < spikes; i += 1) {
         const a = (i / spikes) * Math.PI * 2 + (shot.seed % 10) * 0.22;
-        const l = sizeBase * (0.38 + rnd(shot.seed + i * 13) * 0.32);
+        const l = sizeBase * (0.44 + rnd(shot.seed + i * 13) * 0.42) * (front ? 1 : (Math.cos(a) > 0.25 ? 1.38 : 0.78));
         const cone = ctx.createLinearGradient(0, 0, Math.cos(a) * l, Math.sin(a) * l);
         cone.addColorStop(0, '#ffffff');
-        cone.addColorStop(0.35, profile.mid);
-        cone.addColorStop(1, `rgba(${profile.spill}, 0)`);
+        cone.addColorStop(0.32, midColor);
+        cone.addColorStop(1, `rgba(${spillRgb}, 0)`);
         ctx.fillStyle = cone;
         ctx.beginPath();
         ctx.moveTo(0, 0);
-        ctx.lineTo(Math.cos(a - 0.18) * l * 0.42, Math.sin(a - 0.18) * l * 0.42);
+        ctx.lineTo(Math.cos(a - 0.16) * l * 0.42, Math.sin(a - 0.16) * l * 0.42);
         ctx.lineTo(Math.cos(a) * l, Math.sin(a) * l);
-        ctx.lineTo(Math.cos(a + 0.18) * l * 0.42, Math.sin(a + 0.18) * l * 0.42);
+        ctx.lineTo(Math.cos(a + 0.16) * l * 0.42, Math.sin(a + 0.16) * l * 0.42);
         ctx.closePath();
         ctx.fill();
       }
     } else {
-      const jetLen = sizeBase * 0.82 * profile.lengthMult;
-      const jetSpread = sizeBase * 0.19;
+      const dragonBoost = flashStyle === 'dragon' ? 1.48 : flashStyle === 'intense' ? 1.18 : 1.0;
+      const jetLen = sizeBase * 0.9 * profile.lengthMult * dragonBoost;
+      const jetSpread = sizeBase * (flashStyle === 'dragon' ? 0.28 : flashStyle === 'intense' ? 0.24 : 0.19);
       const mainJet = ctx.createLinearGradient(0, 0, jetLen, 0);
       mainJet.addColorStop(0, '#ffffff');
-      mainJet.addColorStop(0.28, profile.mid);
-      mainJet.addColorStop(0.68, `rgba(${profile.spill}, 0.72)`);
-      mainJet.addColorStop(1, `rgba(${profile.spill}, 0)`);
+      mainJet.addColorStop(0.24, midColor);
+      mainJet.addColorStop(0.65, `rgba(${spillRgb}, 0.82)`);
+      mainJet.addColorStop(1, `rgba(${spillRgb}, 0)`);
       ctx.fillStyle = mainJet;
       ctx.beginPath();
-      ctx.moveTo(-sizeBase * 0.04, -sizeBase * 0.035);
-      ctx.quadraticCurveTo(jetLen * 0.35, -jetSpread, jetLen, 0);
-      ctx.quadraticCurveTo(jetLen * 0.35, jetSpread, -sizeBase * 0.04, sizeBase * 0.035);
+      ctx.moveTo(-sizeBase * 0.04, -sizeBase * 0.04);
+      ctx.quadraticCurveTo(jetLen * 0.36, -jetSpread, jetLen, 0);
+      ctx.quadraticCurveTo(jetLen * 0.36, jetSpread, -sizeBase * 0.04, sizeBase * 0.04);
       ctx.closePath();
       ctx.fill();
 
-      // Side compensator vents for rifles/snipers/minigun
-      if (profile.sideVents) {
+      // Secondary fiery tongues for intense / dragon / plasma
+      if (flashStyle === 'intense' || flashStyle === 'dragon' || flashStyle === 'plasma') {
+        const tongueCount = flashStyle === 'dragon' ? 5 : 3;
+        for (let t = 0; t < tongueCount; t += 1) {
+          const offsetAng = (t - (tongueCount - 1) / 2) * (flashStyle === 'dragon' ? 0.23 : 0.19);
+          const tLen = jetLen * (0.52 + rnd(shot.seed + t * 23) * 0.34);
+          ctx.save();
+          ctx.rotate(offsetAng);
+          const tg = ctx.createLinearGradient(0, 0, tLen, 0);
+          tg.addColorStop(0, '#ffffff');
+          tg.addColorStop(0.35, midColor);
+          tg.addColorStop(1, `rgba(${spillRgb}, 0)`);
+          ctx.fillStyle = tg;
+          ctx.beginPath();
+          ctx.moveTo(0, -sizeBase * 0.02);
+          ctx.quadraticCurveTo(tLen * 0.4, -sizeBase * 0.09, tLen, 0);
+          ctx.quadraticCurveTo(tLen * 0.4, sizeBase * 0.09, 0, sizeBase * 0.02);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      // Side compensator vents for rifles/snipers/minigun or when dualVent/intense selected
+      if (profile.sideVents || flashStyle === 'dualVent' || flashStyle === 'intense' || flashStyle === 'dragon') {
+        const ventMult = flashStyle === 'dualVent' ? 1.55 : flashStyle === 'dragon' ? 1.3 : 1.05;
         for (const side of [-1, 1]) {
-          const ventLen = sizeBase * 0.44;
-          const ventGrad = ctx.createLinearGradient(0, 0, ventLen * 0.25, side * ventLen);
+          const ventLen = sizeBase * 0.5 * ventMult;
+          const ventGrad = ctx.createLinearGradient(0, 0, ventLen * 0.28, side * ventLen);
           ventGrad.addColorStop(0, '#ffffff');
-          ventGrad.addColorStop(0.35, profile.mid);
-          ventGrad.addColorStop(1, `rgba(${profile.spill}, 0)`);
+          ventGrad.addColorStop(0.35, midColor);
+          ventGrad.addColorStop(1, `rgba(${spillRgb}, 0)`);
           ctx.fillStyle = ventGrad;
           ctx.beginPath();
           ctx.moveTo(sizeBase * 0.02, 0);
-          ctx.lineTo(sizeBase * 0.12, side * ventLen * 0.55);
-          ctx.lineTo(sizeBase * 0.07, side * ventLen);
-          ctx.lineTo(-sizeBase * 0.04, side * ventLen * 0.45);
+          ctx.lineTo(sizeBase * 0.14, side * ventLen * 0.55);
+          ctx.lineTo(sizeBase * 0.08, side * ventLen);
+          ctx.lineTo(-sizeBase * 0.05, side * ventLen * 0.45);
           ctx.closePath();
           ctx.fill();
         }
       }
-
-      // Incandescent white-hot core right at barrel crown
-      const coreR = sizeBase * 0.14;
-      const coreG = ctx.createRadialGradient(coreR * 0.3, 0, 0, coreR * 0.3, 0, coreR * 1.4);
-      coreG.addColorStop(0, '#ffffff');
-      coreG.addColorStop(0.45, profile.mid);
-      coreG.addColorStop(1, `rgba(${profile.spill}, 0)`);
-      ctx.fillStyle = coreG;
-      ctx.beginPath();
-      ctx.arc(coreR * 0.3, 0, coreR * 1.4, 0, Math.PI * 2);
-      ctx.fill();
     }
 
-    // 2d. Hot shooting gunpowder sparks
+    // Incandescent white-hot core right at barrel crown
+    const coreR = sizeBase * (0.16 + (power - 0.5) * 0.05);
+    const coreG = ctx.createRadialGradient(front ? 0 : coreR * 0.28, 0, 0, front ? 0 : coreR * 0.28, 0, coreR * 1.55);
+    coreG.addColorStop(0, '#ffffff');
+    coreG.addColorStop(0.42, midColor);
+    coreG.addColorStop(1, `rgba(${spillRgb}, 0)`);
+    ctx.fillStyle = coreG;
+    ctx.beginPath();
+    ctx.arc(front ? 0 : coreR * 0.28, 0, coreR * 1.55, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2d. Hot shooting gunpowder sparks (more sparks with higher muzzlePower)
     ctx.globalCompositeOperation = 'lighter';
     ctx.lineCap = 'round';
-    for (let i = 0; i < 14; i += 1) {
-      const spAngle = front ? rnd(shot.seed + i * 7) * Math.PI * 2 : (rnd(shot.seed + i * 11) - 0.5) * 0.76;
-      const speed = (170 + rnd(shot.seed + i * 13) * 440) * Math.min(2.4, settings.muzzleScale);
+    const sparkCount = Math.min(26, Math.round(14 * (0.75 + power * 0.45)));
+    for (let i = 0; i < sparkCount; i += 1) {
+      const spAngle = front ? rnd(shot.seed + i * 7) * Math.PI * 2 : (rnd(shot.seed + i * 11) - 0.5) * 0.92;
+      const speed = (180 + rnd(shot.seed + i * 13) * 480) * Math.min(2.5, settings.muzzleScale);
       const sx1 = Math.cos(spAngle) * speed * elapsed;
       const sy1 = Math.sin(spAngle) * speed * elapsed;
-      const sx0 = sx1 - Math.cos(spAngle) * 16;
-      const sy0 = sy1 - Math.sin(spAngle) * 16;
-      ctx.strokeStyle = `rgba(255, ${185 + Math.round(rnd(shot.seed + i) * 65)}, 95, ${(fade * 0.92).toFixed(3)})`;
-      ctx.lineWidth = 1.6;
+      const sx0 = sx1 - Math.cos(spAngle) * (14 + rnd(shot.seed + i * 17) * 12);
+      const sy0 = sy1 - Math.sin(spAngle) * (14 + rnd(shot.seed + i * 17) * 12);
+      ctx.strokeStyle = isPlasma
+        ? `rgba(103, 232, 249, ${(fade * 0.95).toFixed(3)})`
+        : `rgba(255, ${185 + Math.round(rnd(shot.seed + i) * 65)}, 95, ${(fade * 0.94).toFixed(3)})`;
+      ctx.lineWidth = 1.6 + (power > 1.5 ? 0.5 : 0);
       ctx.beginPath();
       ctx.moveTo(sx0, sy0);
       ctx.lineTo(sx1, sy1);

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Film, Sparkles, Video, Trash2, Scissors, Copy, ClipboardPaste, CopyPlus, Music2, Volume2, X, Plus, Gauge, Keyboard } from 'lucide-react';
+import { Film, Sparkles, Video, Trash2, Scissors, Copy, ClipboardPaste, CopyPlus, Music2, Volume2, VolumeX, X, Plus, Gauge, Keyboard, Lock, Unlock, Eye, EyeOff, Type } from 'lucide-react';
 import { FILTERS, OVERLAYS, type FilterId, type OverlayId } from '../fx/definitions';
 import { getVfxMarkDuration, vfxColor, vfxLabel, type VfxMark } from '../fx/vfx';
 
@@ -97,6 +97,9 @@ interface TimelineProps {
   onVideoVolumeChange: (volume: number) => void;
   masterAudioLevel: number;
   onMediaDrop: (event: React.DragEvent<HTMLElement>, target: 'video' | 'music') => void;
+  onToggleVideoMute?: () => void;
+  onToggleAudioMute?: () => void;
+  isAudioMuted?: boolean;
 }
 
 type TimelineDragKind = 'video' | 'audio' | 'vfx' | 'title' | 'studio';
@@ -126,12 +129,18 @@ export default function Timeline(props: TimelineProps) {
     language, editDuration, editCurrentTime, onSplit, onCut, onCopy, onPaste, onDuplicate, canPaste = false, onSelectSegment, onTrimSegment,
     onMoveSegment, onSegmentSpeedChange, onSegmentReverseChange, onOpenShortcuts, onMoveVfxMark, onTrimVfxMark, onMoveTitleMark, onTrimTitleMark, onSeek, onSeekEditTime, audioTrack, onAudioSelect, onAudioRemove, onAudioVolumeChange,
     onAudioOffsetChange, onSelectAudioClip, onMoveAudioClip, onTrimAudioClip,
-    videoVolume, onVideoVolumeChange, masterAudioLevel, onMediaDrop,
+    videoVolume, onVideoVolumeChange, masterAudioLevel, onMediaDrop, onToggleVideoMute, onToggleAudioMute, isAudioMuted,
   } = props;
   const effectSelected = hasSelectedEffect ?? hasSelectedItem;
   const hasAnyEffects = vfxMarks.length > 0 || studioEffects.length > 0;
   const [dropTarget, setDropTarget] = useState<'video' | 'music' | null>(null);
   const [isSpeedPopoverOpen, setIsSpeedPopoverOpen] = useState(false);
+  const [lockedTracks, setLockedTracks] = useState<Record<string, boolean>>({});
+  const [hiddenTracks, setHiddenTracks] = useState<Record<string, boolean>>({});
+  const [localAudioMuted, setLocalAudioMuted] = useState(false);
+  const toggleTrackLock = (track: string) => setLockedTracks((prev) => ({ ...prev, [track]: !prev[track] }));
+  const toggleTrackHidden = (track: string) => setHiddenTracks((prev) => ({ ...prev, [track]: !prev[track] }));
+  const effectiveAudioMuted = isAudioMuted ?? localAudioMuted;
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; kind: TimelineDragKind; id: number | string } | null>(null);
   useEffect(() => {
     if (!contextMenu) return undefined;
@@ -207,7 +216,7 @@ export default function Timeline(props: TimelineProps) {
 
   const beginDrag = (event: React.PointerEvent<HTMLElement>, kind: TimelineDragKind, id: number | string, start: number) => {
     const interactive = (event.target as HTMLElement).closest(kind === 'vfx' ? 'input, label' : 'button, input, label');
-    if (!manualMode || event.button !== 0 || interactive) return;
+    if (!manualMode || event.button !== 0 || interactive || lockedTracks[kind]) return;
     if ((kind === 'studio') !== (typeof id === 'string')) return;
     const lane = kind === 'audio' ? audioLaneRef.current : kind === 'vfx' ? vfxLaneRef.current : kind === 'studio' ? studioLaneRef.current : kind === 'title' ? titleLaneRef.current : videoLaneRef.current;
     const span = kind === 'audio' ? editDuration : duration;
@@ -246,7 +255,7 @@ export default function Timeline(props: TimelineProps) {
   };
 
   const beginEdge = (event: React.PointerEvent<HTMLButtonElement>, kind: TimelineDragKind, id: number | string, edge: EdgeDrag['edge']) => {
-    if (!manualMode) return;
+    if (!manualMode || lockedTracks[kind]) return;
     if ((kind === 'studio') !== (typeof id === 'string')) return;
     event.preventDefault();
     event.stopPropagation();
@@ -343,94 +352,197 @@ export default function Timeline(props: TimelineProps) {
         <div className="flex min-w-36 items-center gap-2 text-[10px] text-gray-400"><Volume2 className="h-3 w-3"/>MASTER<div role="meter" aria-label={language === 'es' ? 'Nivel de audio master' : 'Master audio level'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(masterAudioLevel)} className="h-2 flex-1 overflow-hidden rounded-full bg-night-700"><div className={`h-full rounded-full transition-[width] duration-75 ${masterAudioLevel > 82 ? 'bg-red-400' : masterAudioLevel > 62 ? 'bg-amber-300' : 'bg-emerald-400'}`} style={{ width: `${Math.max(0, Math.min(100, masterAudioLevel))}%` }}/></div><span className="w-8 text-right font-mono text-gray-300">{Math.round(masterAudioLevel)}%</span></div>
       </div>
 
-      <div ref={rulerLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative mb-1 h-6 touch-none select-none rounded-md border border-night-700 bg-night-950/80" aria-label={language === 'es' ? 'Regla de tiempo; haz clic o arrastra para buscar' : 'Timeline ruler; click or drag to scrub'}>
-        {rulerTicks.map((tick, index) => <div key={index} className="pointer-events-none absolute inset-y-0" style={{ left: `${tick.left}%` }}><span className="absolute bottom-0 h-2 w-px bg-night-500"/><span className={`absolute top-0.5 text-[9px] font-mono text-gray-500 ${index === 0 ? 'translate-x-1' : index === rulerTicks.length - 1 ? '-translate-x-full -ml-1' : '-translate-x-1/2'}`}>{formatTimelineTime(tick.time)}</span></div>)}
-        {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]" style={{ left: `${progress}%` }}><span className="absolute -left-[4px] top-0 h-2 w-2 rotate-45 rounded-[1px] bg-red-500"/></div>}
+      <div className="mb-1 flex items-center gap-1.5">
+        <div className="flex w-[4.75rem] flex-shrink-0 items-center justify-center rounded border border-night-700/80 bg-night-950/70 py-1 text-[9px] font-semibold uppercase tracking-wider text-gray-500">
+          {language === 'es' ? 'Pistas' : 'Tracks'}
+        </div>
+        <div ref={rulerLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-6 flex-1 touch-none select-none rounded-md border border-night-700 bg-night-950/80" aria-label={language === 'es' ? 'Regla de tiempo; haz clic o arrastra para buscar' : 'Timeline ruler; click or drag to scrub'}>
+          {rulerTicks.map((tick, index) => <div key={index} className="pointer-events-none absolute inset-y-0" style={{ left: `${tick.left}%` }}><span className="absolute bottom-0 h-2 w-px bg-night-500"/><span className={`absolute top-0.5 font-mono text-[9px] text-gray-500 ${index === 0 ? 'translate-x-1' : index === rulerTicks.length - 1 ? '-ml-1 -translate-x-full' : '-translate-x-1/2'}`}>{formatTimelineTime(tick.time)}</span></div>)}
+          {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]" style={{ left: `${progress}%` }}><span className="absolute -left-[4px] top-0 h-2 w-2 rotate-45 rounded-[1px] bg-red-500"/></div>}
+        </div>
       </div>
 
-      <div className="space-y-1">
-        <div ref={videoLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} onDragOver={(event) => event.preventDefault()} onDragEnter={(event) => { event.preventDefault(); setDropTarget('video'); }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null); }} onDrop={(event) => onDrop(event, 'video')} className={`relative h-8 touch-none overflow-hidden rounded-md border bg-night-800 transition-colors ${dropTarget === 'video' ? 'border-neon-cyan bg-neon-cyan/10' : 'border-night-600'}`}>
-          {hasVideo ? segments.map((segment, index) => {
-            const left = duration > 0 ? segment.start / duration * 100 : 0;
-            const width = duration > 0 ? (segment.end - segment.start) / duration * 100 : 0;
-            const selected = segment.id === selectedSegmentId && selectedAudioClipId === null;
-            return <div key={segment.id} onClick={() => onSelectSegment(segment.id)} onPointerDown={(event) => beginDrag(event, 'video', segment.id, segment.start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-0 touch-none overflow-hidden border-r border-night-950 bg-gradient-to-r from-night-700 via-night-600 to-night-700 ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'ring-2 ring-inset ring-neon-cyan' : 'hover:brightness-125'}`} style={{ left: `${left}%`, width: `${width}%`, minWidth: 12 }} title={`Clip ${index + 1}: ${segment.start.toFixed(2)}s–${segment.end.toFixed(2)}s`}>
-              <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center gap-2 overflow-hidden text-[11px] font-medium text-gray-200">{index === 0 && <Film className="h-3.5 w-3.5 flex-shrink-0 text-neon-cyan"/>}<span className="truncate">Clip {index + 1}</span>{(segment.speed ?? 1) !== 1 && <span className="flex-shrink-0 rounded bg-cyan-950/80 px-1 font-mono text-[9px] text-cyan-200">{(segment.speed ?? 1).toFixed(1)}×</span>}{segment.reverse && <span className="flex-shrink-0 rounded bg-amber-950/80 px-1 text-[9px] text-amber-200">REV</span>}</span>
-              <button type="button" aria-label={language === 'es' ? 'Recortar inicio del clip' : 'Trim clip start'} onPointerDown={(event) => beginEdge(event, 'video', segment.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-neon-cyan/80 hover:bg-white"/>
-              <button type="button" aria-label={language === 'es' ? 'Recortar final del clip' : 'Trim clip end'} onPointerDown={(event) => beginEdge(event, 'video', segment.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-neon-cyan/80 hover:bg-white"/>
-            </div>;
-          }) : <div className="flex h-full items-center justify-center text-xs text-gray-600">{language === 'es' ? 'Suelta un video aquí o impórtalo desde Medios del Proyecto' : 'Drop a video here or import it from Project Media'}</div>}
-          {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]" style={{ left: `${progress}%` }}/>}
-        </div>
-
-        <div ref={effectLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-6 touch-none overflow-hidden rounded-md border border-night-600 bg-night-850">{hasVideo ? <div className="pointer-events-none flex h-full items-center gap-2 px-3"><Sparkles className="h-3 w-3 flex-shrink-0 text-neon-pink"/><span className="truncate text-[11px] text-gray-300">{language === 'es' ? 'Efecto' : 'Effect'}: {effectLabel(activeFilter)}{(activeFilter !== 'none' || activeOverlay !== 'none') && ' + '}{activeOverlay !== 'none' && effectLabel(activeOverlay)}</span></div> : <div className="pointer-events-none flex h-full items-center justify-center text-[11px] text-gray-600">{language === 'es' ? 'Sin efectos' : 'No effects'}</div>}{hasVideo && <div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-red-500" style={{ left: `${progress}%` }}/>}</div>
-
-        <div ref={vfxLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-7 touch-none overflow-hidden rounded-md border border-night-600 bg-night-850" aria-label={language === 'es' ? 'Pista de efectos VFX; arrastra los bordes para alargar o recortar' : 'VFX effects track; drag the edges to stretch or trim'}>
-          <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-medium text-gray-500">VFX</span>
-          {duration > 0 && vfxMarks.filter((mark) => mark.vfx !== 'title').map((mark) => {
-            const markDuration = Math.max(0.2, Math.min(duration - mark.time, getVfxMarkDuration(mark)));
-            const left = Math.min(100, mark.time / duration * 100);
-            const clipWidth = Math.max(markDuration / duration * 100, 2.2);
-            return <div key={mark.id} role="group" aria-label={`${vfxLabel(mark.vfx)} · ${markDuration.toFixed(1)}s`} title={`${vfxLabel(mark.vfx)} · ${mark.time.toFixed(2)}s–${(mark.time + markDuration).toFixed(2)}s`} onClick={() => onSelectVfxMark(mark.id)} onContextMenu={(event) => openItemContextMenu(event, 'vfx', mark.id)} onPointerDown={(event) => beginDrag(event, 'vfx', mark.id, mark.time)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-1 touch-none overflow-hidden rounded-sm border border-white/15 text-[9px] leading-6 text-white/90 ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${mark.id === selectedVfxMarkId ? 'ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, width: `${Math.min(100 - left, clipWidth)}%`, minWidth: 18, backgroundColor: vfxColor(mark.vfx) }}>
-              <span className="pointer-events-none absolute inset-y-0 left-2 right-2 truncate drop-shadow">{vfxLabel(mark.vfx)}</span>
-              {mark.id === selectedVfxMarkId && mark.keyframes?.filter((frame) => frame.time >= mark.time && frame.time <= mark.time + markDuration).map((frame, index) => <span key={`${mark.id}-key-${index}`} aria-hidden="true" className="pointer-events-none absolute top-1/2 z-[5] h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rotate-45 border border-white bg-white shadow-[0_0_4px_rgba(255,255,255,0.9)]" style={{ left: `${Math.max(0, Math.min(100, (frame.time - mark.time) / markDuration * 100))}%` }} />)}
-              <button type="button" aria-label={language === 'es' ? `Alargar o recortar inicio de ${vfxLabel(mark.vfx)}` : `Stretch or trim start of ${vfxLabel(mark.vfx)}`} onPointerDown={(event) => beginEdge(event, 'vfx', mark.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-white/70 hover:bg-white" />
-              <button type="button" aria-label={language === 'es' ? `Alargar o recortar final de ${vfxLabel(mark.vfx)}` : `Stretch or trim end of ${vfxLabel(mark.vfx)}`} onPointerDown={(event) => beginEdge(event, 'vfx', mark.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-white/70 hover:bg-white" />
-            </div>;
-          })}
-          {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500" style={{ left: `${progress}%` }}/>}
-        </div>
-
-        {studioEffects.length > 0 && <div ref={studioLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative touch-none overflow-hidden rounded-md border border-amber-500/35 bg-night-850" style={{ height: `${Math.max(30, studioLaneEnds.length * 18 + 8)}px` }} aria-label={language === 'es' ? 'Pista de efectos corporales y armas; arrastra para mover y recorta los bordes' : 'Body and weapon effects track; drag to move and trim edges'}>
-          <span className="pointer-events-none absolute left-2 top-1/2 z-10 -translate-y-1/2 rounded bg-night-950/85 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-200/90">{language === 'es' ? 'EFECTOS / ARMAS' : 'FX / WEAPONS'}</span>
-          {duration > 0 && studioEffects.map((effect) => {
-            const start = Math.max(0, Math.min(Math.max(0, duration - 0.2), effect.start));
-            const end = Math.max(start + 0.2, Math.min(duration, effect.end));
-            const left = start / duration * 100;
-            const clipWidth = Math.max((end - start) / duration * 100, 2.6);
-            const selected = effect.id === selectedStudioEffectId;
-            const lane = studioLaneById.get(effect.id) ?? 0;
-            const top = 4 + lane * 18;
-            return <div key={effect.id} role="group" aria-label={`${effect.label} · ${(end - start).toFixed(1)}s`} title={`${effect.label} · ${start.toFixed(2)}s–${end.toFixed(2)}s`} onClick={() => onSelectStudioEffect(effect.id)} onContextMenu={(event) => openItemContextMenu(event, 'studio', effect.id)} onPointerDown={(event) => beginDrag(event, 'studio', effect.id, start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute h-4 touch-none overflow-hidden rounded-sm border border-white/25 text-[9px] font-medium leading-[14px] text-white ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'z-20 ring-2 ring-inset ring-white shadow-[0_0_8px_rgba(251,191,36,0.55)]' : 'z-[5]'}`} style={{ left: `${left}%`, top: `${top}px`, width: `${Math.min(100 - left, clipWidth)}%`, minWidth: 22, backgroundColor: effect.color }}>
-              <span className="pointer-events-none absolute inset-y-0 left-2.5 right-2.5 truncate drop-shadow">{effect.label}</span>
-              <button type="button" aria-label={language === 'es' ? `Recortar inicio de ${effect.label}` : `Trim start of ${effect.label}`} onPointerDown={(event) => beginEdge(event, 'studio', effect.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-white/75 hover:bg-white" />
-              <button type="button" aria-label={language === 'es' ? `Recortar final de ${effect.label}` : `Trim end of ${effect.label}`} onPointerDown={(event) => beginEdge(event, 'studio', effect.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-white/75 hover:bg-white" />
-            </div>;
-          })}
-          {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-30 w-px bg-red-500" style={{ left: `${progress}%` }} />}
-        </div>}
-
-        <div ref={titleLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-7 touch-none overflow-hidden rounded-md border border-fuchsia-500/30 bg-night-850" aria-label={language === 'es' ? 'Pista de títulos y texto' : 'Titles and text track'}>
-          <span className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded bg-night-900/80 px-1.5 py-0.5 text-[10px] font-semibold text-fuchsia-200">{language === 'es' ? 'TÍTULOS' : 'TITLES'}</span>
-          {duration > 0 && titleMarks.map((mark) => {
-            const titleDuration = mark.title?.duration ?? 4.5;
-            const left = Math.min(100, mark.time / duration * 100);
-            const clipWidth = Math.min(100 - left, titleDuration / duration * 100);
-            const titleName = mark.title?.preset === 'viralSubtitle' ? 'Subtítulos Dinámicos'
-              : mark.title?.preset === 'cinematic' ? 'Título Cinemático'
-                : mark.title?.preset === 'credits' ? 'Créditos Finales' : 'Lower Third';
-            return <div key={mark.id} role="button" tabIndex={0} title={`${titleName} · ${mark.time.toFixed(2)}s–${(mark.time + titleDuration).toFixed(2)}s`} onClick={() => onSelectVfxMark(mark.id)} onContextMenu={(event) => openItemContextMenu(event, 'title', mark.id)} onPointerDown={(event) => beginDrag(event, 'title', mark.id, mark.time)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-1 touch-none overflow-hidden rounded border border-fuchsia-200/40 bg-gradient-to-r from-fuchsia-700/80 to-violet-600/70 text-[10px] font-medium leading-7 text-fuchsia-50 ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${mark.id === selectedVfxMarkId ? 'ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, width: `${clipWidth}%`, minWidth: 22 }}>
-              <span className="pointer-events-none absolute inset-y-0 left-3 right-3 truncate">{titleName}</span>
-              {mark.id === selectedVfxMarkId && mark.keyframes?.filter((frame) => frame.time >= mark.time && frame.time <= mark.time + titleDuration).map((frame, index) => <span key={`${mark.id}-key-${index}`} aria-hidden="true" className="pointer-events-none absolute top-1/2 z-[5] h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rotate-45 border border-white bg-white shadow-[0_0_4px_rgba(255,255,255,0.9)]" style={{ left: `${Math.max(0, Math.min(100, (frame.time - mark.time) / titleDuration * 100))}%` }} />)}
-              <button type="button" aria-label={language === 'es' ? 'Recortar inicio del título' : 'Trim title start'} onPointerDown={(event) => beginEdge(event, 'title', mark.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-fuchsia-200/80 hover:bg-white" />
-              <button type="button" aria-label={language === 'es' ? 'Recortar final del título' : 'Trim title end'} onPointerDown={(event) => beginEdge(event, 'title', mark.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-fuchsia-200/80 hover:bg-white" />
-            </div>;
-          })}
-          {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]" style={{ left: `${progress}%` }} />}
-        </div>
-
-        <div onPointerDown={(event) => beginScrub(event, true)} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} onDragOver={(event) => event.preventDefault()} onDragEnter={(event) => { event.preventDefault(); setDropTarget('music'); }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null); }} onDrop={(event) => onDrop(event, 'music')} className={`rounded-md border px-3 py-1.5 transition-colors ${dropTarget === 'music' ? 'border-neon-cyan bg-neon-cyan/10' : 'border-night-600 bg-night-850'}`}>
-          {!audioTrack ? <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-gray-400 transition hover:text-white"><Plus className="h-3.5 w-3.5 text-neon-cyan"/><Music2 className="h-3.5 w-3.5"/>{language === 'es' ? 'Agregar Audio / Música' : 'Add Audio / Music'}<input type="file" accept="audio/*" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) onAudioSelect(file); event.target.value = ''; }}/></label> : <div className="space-y-1.5">
-            <div className="flex min-w-0 items-center gap-2"><Music2 className="h-3.5 w-3.5 flex-shrink-0 text-neon-cyan"/><span className="min-w-0 flex-1 truncate text-xs font-medium text-cyan-100">{audioTrack.name}</span><label className="flex w-36 flex-shrink-0 items-center gap-1 text-[10px] text-gray-400"><Volume2 className="h-3 w-3"/><input type="range" min="0" max="200" value={audioTrack.volume} onChange={(event) => onAudioVolumeChange(Number(event.target.value))} aria-label={language === 'es' ? 'Volumen de música' : 'Music volume'} className="min-w-0 flex-1 accent-cyan-400"/><span className="w-8 text-right">{audioTrack.volume}%</span></label><label className="flex flex-shrink-0 items-center gap-1 text-[10px] text-gray-400">{language === 'es' ? 'Inicio' : 'Start'}<input type="number" min="0" max={editDuration} step="0.1" value={audioTrack.startOffset} onChange={(event) => onAudioOffsetChange(Number(event.target.value))} aria-label={language === 'es' ? 'Desfase inicial del audio en segundos' : 'Audio start offset in seconds'} className="w-14 rounded border border-night-600 bg-night-900 px-1.5 py-1 text-xs text-white outline-none focus:border-neon-cyan"/>s</label><button onClick={onAudioRemove} aria-label={language === 'es' ? 'Quitar pista de audio' : 'Remove audio track'} className="rounded p-1 text-gray-500 hover:text-red-300"><X className="h-3.5 w-3.5"/></button></div>
-            <div ref={audioLaneRef} onPointerDown={(event) => beginScrub(event, true)} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-7 touch-none overflow-hidden rounded border border-night-700 bg-night-900">{clips.map((clip, index) => {
-              const left = editDuration > 0 ? clip.start / editDuration * 100 : 0;
-              const width = editDuration > 0 ? (clip.end - clip.start) / editDuration * 100 : 100;
-              const selected = clip.id === selectedAudioClipId;
-              return <div key={clip.id} onClick={() => onSelectAudioClip(clip.id)} onPointerDown={(event) => beginDrag(event, 'audio', clip.id, clip.start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-0 touch-none overflow-hidden rounded bg-gradient-to-r from-cyan-700/80 to-neon-blue/60 text-[10px] leading-7 text-cyan-50 ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, width: `${width}%`, minWidth: 14 }} title={`${clip.start.toFixed(2)}s–${clip.end.toFixed(2)}s`}>
-                <span className="pointer-events-none absolute inset-y-0 left-3 truncate">{language === 'es' ? 'Música' : 'Music'} {index + 1}</span><button type="button" aria-label={language === 'es' ? 'Recortar inicio del audio' : 'Trim audio start'} onPointerDown={(event) => beginEdge(event, 'audio', clip.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-cyan-300/80"/><button type="button" aria-label={language === 'es' ? 'Recortar final del audio' : 'Trim audio end'} onPointerDown={(event) => beginEdge(event, 'audio', clip.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-cyan-300/80"/>
+      {/* Bounded scrollable tracks container (matches Filmora vertical scrollbar so timeline never swallows screen) */}
+      <div className="max-h-[206px] space-y-1 overflow-y-auto overflow-x-hidden pr-1">
+        {/* Track V1: Video */}
+        <div className="flex items-stretch gap-1.5">
+          <div className="flex w-[4.75rem] flex-shrink-0 items-center justify-between gap-0.5 rounded-md border border-night-700 bg-night-950/85 px-1.5 text-[10px] text-gray-300">
+            <span className="flex items-center gap-0.5 font-mono font-semibold text-neon-cyan"><Video className="h-3 w-3" />V1</span>
+            <span className="flex items-center">
+              <button type="button" onClick={() => toggleTrackLock('video')} title={lockedTracks.video ? 'Desbloquear pista' : 'Bloquear pista'} aria-label="Bloquear pista video" className={`rounded p-0.5 transition hover:bg-night-700 ${lockedTracks.video ? 'text-amber-300' : 'text-gray-500 hover:text-gray-200'}`}>
+                {lockedTracks.video ? <Lock className="h-2.5 w-2.5" /> : <Unlock className="h-2.5 w-2.5" />}
+              </button>
+              <button type="button" onClick={() => toggleTrackHidden('video')} title={hiddenTracks.video ? 'Mostrar pista' : 'Ocultar pista'} aria-label="Visibilidad pista video" className={`rounded p-0.5 transition hover:bg-night-700 ${hiddenTracks.video ? 'text-red-300' : 'text-gray-400 hover:text-white'}`}>
+                {hiddenTracks.video ? <EyeOff className="h-2.5 w-2.5" /> : <Eye className="h-2.5 w-2.5" />}
+              </button>
+            </span>
+          </div>
+          <div ref={videoLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} onDragOver={(event) => event.preventDefault()} onDragEnter={(event) => { event.preventDefault(); setDropTarget('video'); }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null); }} onDrop={(event) => onDrop(event, 'video')} className={`relative h-8 min-w-0 flex-1 touch-none overflow-hidden rounded-md border bg-night-800 transition-all ${hiddenTracks.video ? 'opacity-40' : ''} ${dropTarget === 'video' ? 'border-neon-cyan bg-neon-cyan/10' : 'border-night-600'}`}>
+            {hasVideo ? segments.map((segment, index) => {
+              const left = duration > 0 ? segment.start / duration * 100 : 0;
+              const width = duration > 0 ? (segment.end - segment.start) / duration * 100 : 0;
+              const selected = segment.id === selectedSegmentId && selectedAudioClipId === null;
+              return <div key={segment.id} onClick={() => onSelectSegment(segment.id)} onPointerDown={(event) => beginDrag(event, 'video', segment.id, segment.start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-0 touch-none overflow-hidden border-r border-night-950 bg-gradient-to-r from-night-700 via-night-600 to-night-700 ${manualMode && !lockedTracks.video ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'ring-2 ring-inset ring-neon-cyan' : 'hover:brightness-125'}`} style={{ left: `${left}%`, width: `${width}%`, minWidth: 12 }} title={`Clip ${index + 1}: ${segment.start.toFixed(2)}s–${segment.end.toFixed(2)}s`}>
+                <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center gap-2 overflow-hidden text-[11px] font-medium text-gray-200">{index === 0 && <Film className="h-3.5 w-3.5 flex-shrink-0 text-neon-cyan"/>}<span className="truncate">Clip {index + 1}</span>{(segment.speed ?? 1) !== 1 && <span className="flex-shrink-0 rounded bg-cyan-950/80 px-1 font-mono text-[9px] text-cyan-200">{(segment.speed ?? 1).toFixed(1)}×</span>}{segment.reverse && <span className="flex-shrink-0 rounded bg-amber-950/80 px-1 text-[9px] text-amber-200">REV</span>}</span>
+                <button type="button" aria-label={language === 'es' ? 'Recortar inicio del clip' : 'Trim clip start'} onPointerDown={(event) => beginEdge(event, 'video', segment.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-neon-cyan/80 hover:bg-white"/>
+                <button type="button" aria-label={language === 'es' ? 'Recortar final del clip' : 'Trim clip end'} onPointerDown={(event) => beginEdge(event, 'video', segment.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-neon-cyan/80 hover:bg-white"/>
               </div>;
-            })}<div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]" style={{ left: `${editProgress}%` }}/></div>
-          </div>}
+            }) : <div className="flex h-full items-center justify-center text-xs text-gray-600">{language === 'es' ? 'Suelta un video aquí o impórtalo desde Medios del Proyecto' : 'Drop a video here or import it from Project Media'}</div>}
+            {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]" style={{ left: `${progress}%` }}/>}
+          </div>
+        </div>
+
+        {/* Track FX: Global filter/overlay */}
+        <div className="flex items-stretch gap-1.5">
+          <div className="flex w-[4.75rem] flex-shrink-0 items-center justify-between gap-0.5 rounded-md border border-night-700 bg-night-950/85 px-1.5 text-[10px] text-gray-300">
+            <span className="flex items-center gap-0.5 font-mono font-semibold text-neon-pink"><Sparkles className="h-3 w-3" />FX</span>
+            <button type="button" onClick={() => toggleTrackHidden('fx')} title="Visibilidad filtros" aria-label="Visibilidad filtros" className={`rounded p-0.5 transition hover:bg-night-700 ${hiddenTracks.fx ? 'text-red-300' : 'text-gray-400 hover:text-white'}`}>
+              {hiddenTracks.fx ? <EyeOff className="h-2.5 w-2.5" /> : <Eye className="h-2.5 w-2.5" />}
+            </button>
+          </div>
+          <div ref={effectLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className={`relative h-6 min-w-0 flex-1 touch-none overflow-hidden rounded-md border border-night-600 bg-night-850 ${hiddenTracks.fx ? 'opacity-40' : ''}`}>{hasVideo ? <div className="pointer-events-none flex h-full items-center gap-2 px-3"><Sparkles className="h-3 w-3 flex-shrink-0 text-neon-pink"/><span className="truncate text-[11px] text-gray-300">{language === 'es' ? 'Efecto' : 'Effect'}: {effectLabel(activeFilter)}{(activeFilter !== 'none' || activeOverlay !== 'none') && ' + '}{activeOverlay !== 'none' && effectLabel(activeOverlay)}</span></div> : <div className="pointer-events-none flex h-full items-center justify-center text-[11px] text-gray-600">{language === 'es' ? 'Sin efectos' : 'No effects'}</div>}{hasVideo && <div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-red-500" style={{ left: `${progress}%` }}/>}</div>
+        </div>
+
+        {/* Track VFX: Timed VFX marks */}
+        <div className="flex items-stretch gap-1.5">
+          <div className="flex w-[4.75rem] flex-shrink-0 items-center justify-between gap-0.5 rounded-md border border-night-700 bg-night-950/85 px-1.5 text-[10px] text-gray-300">
+            <span className="font-mono font-semibold text-violet-300">VFX</span>
+            <span className="flex items-center">
+              <button type="button" onClick={() => toggleTrackLock('vfx')} title={lockedTracks.vfx ? 'Desbloquear VFX' : 'Bloquear VFX'} aria-label="Bloquear VFX" className={`rounded p-0.5 transition hover:bg-night-700 ${lockedTracks.vfx ? 'text-amber-300' : 'text-gray-500 hover:text-gray-200'}`}>
+                {lockedTracks.vfx ? <Lock className="h-2.5 w-2.5" /> : <Unlock className="h-2.5 w-2.5" />}
+              </button>
+              <button type="button" onClick={() => toggleTrackHidden('vfx')} title="Visibilidad VFX" aria-label="Visibilidad VFX" className={`rounded p-0.5 transition hover:bg-night-700 ${hiddenTracks.vfx ? 'text-red-300' : 'text-gray-400 hover:text-white'}`}>
+                {hiddenTracks.vfx ? <EyeOff className="h-2.5 w-2.5" /> : <Eye className="h-2.5 w-2.5" />}
+              </button>
+            </span>
+          </div>
+          <div ref={vfxLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className={`relative h-7 min-w-0 flex-1 touch-none overflow-hidden rounded-md border border-night-600 bg-night-850 ${hiddenTracks.vfx ? 'opacity-40' : ''}`} aria-label={language === 'es' ? 'Pista de efectos VFX; arrastra los bordes para alargar o recortar' : 'VFX effects track; drag the edges to stretch or trim'}>
+            {duration > 0 && vfxMarks.filter((mark) => mark.vfx !== 'title').map((mark) => {
+              const markDuration = Math.max(0.2, Math.min(duration - mark.time, getVfxMarkDuration(mark)));
+              const left = Math.min(100, mark.time / duration * 100);
+              const clipWidth = Math.max(markDuration / duration * 100, 2.2);
+              return <div key={mark.id} role="group" aria-label={`${vfxLabel(mark.vfx)} · ${markDuration.toFixed(1)}s`} title={`${vfxLabel(mark.vfx)} · ${mark.time.toFixed(2)}s–${(mark.time + markDuration).toFixed(2)}s`} onClick={() => onSelectVfxMark(mark.id)} onContextMenu={(event) => openItemContextMenu(event, 'vfx', mark.id)} onPointerDown={(event) => beginDrag(event, 'vfx', mark.id, mark.time)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-1 touch-none overflow-hidden rounded-sm border border-white/15 text-[9px] leading-6 text-white/90 ${manualMode && !lockedTracks.vfx ? 'cursor-grab active:cursor-grabbing' : ''} ${mark.id === selectedVfxMarkId ? 'ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, width: `${Math.min(100 - left, clipWidth)}%`, minWidth: 18, backgroundColor: vfxColor(mark.vfx) }}>
+                <span className="pointer-events-none absolute inset-y-0 left-2 right-2 truncate drop-shadow">{vfxLabel(mark.vfx)}</span>
+                {mark.id === selectedVfxMarkId && mark.keyframes?.filter((frame) => frame.time >= mark.time && frame.time <= mark.time + markDuration).map((frame, index) => <span key={`${mark.id}-key-${index}`} aria-hidden="true" className="pointer-events-none absolute top-1/2 z-[5] h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rotate-45 border border-white bg-white shadow-[0_0_4px_rgba(255,255,255,0.9)]" style={{ left: `${Math.max(0, Math.min(100, (frame.time - mark.time) / markDuration * 100))}%` }} />)}
+                <button type="button" aria-label={language === 'es' ? `Alargar o recortar inicio de ${vfxLabel(mark.vfx)}` : `Stretch or trim start of ${vfxLabel(mark.vfx)}`} onPointerDown={(event) => beginEdge(event, 'vfx', mark.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-white/70 hover:bg-white" />
+                <button type="button" aria-label={language === 'es' ? `Alargar o recortar final de ${vfxLabel(mark.vfx)}` : `Stretch or trim end of ${vfxLabel(mark.vfx)}`} onPointerDown={(event) => beginEdge(event, 'vfx', mark.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-white/70 hover:bg-white" />
+              </div>;
+            })}
+            {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500" style={{ left: `${progress}%` }}/>}
+          </div>
+        </div>
+
+        {/* Track FX/A: Studio / Weapons / Body-Track */}
+        {studioEffects.length > 0 && (
+          <div className="flex items-stretch gap-1.5">
+            <div className="flex w-[4.75rem] flex-shrink-0 items-center justify-between gap-0.5 rounded-md border border-amber-500/40 bg-night-950/85 px-1.5 text-[10px] text-amber-200">
+              <span className="font-mono font-semibold">IA/FX</span>
+              <span className="flex items-center">
+                <button type="button" onClick={() => toggleTrackLock('studio')} title={lockedTracks.studio ? 'Desbloquear efectos IA' : 'Bloquear efectos IA'} aria-label="Bloquear efectos IA" className={`rounded p-0.5 transition hover:bg-night-700 ${lockedTracks.studio ? 'text-amber-300' : 'text-gray-500 hover:text-gray-200'}`}>
+                  {lockedTracks.studio ? <Lock className="h-2.5 w-2.5" /> : <Unlock className="h-2.5 w-2.5" />}
+                </button>
+                <button type="button" onClick={() => toggleTrackHidden('studio')} title="Visibilidad efectos IA" aria-label="Visibilidad efectos IA" className={`rounded p-0.5 transition hover:bg-night-700 ${hiddenTracks.studio ? 'text-red-300' : 'text-gray-400 hover:text-white'}`}>
+                  {hiddenTracks.studio ? <EyeOff className="h-2.5 w-2.5" /> : <Eye className="h-2.5 w-2.5" />}
+                </button>
+              </span>
+            </div>
+            <div ref={studioLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className={`relative min-w-0 flex-1 touch-none overflow-hidden rounded-md border border-amber-500/35 bg-night-850 ${hiddenTracks.studio ? 'opacity-40' : ''}`} style={{ height: `${Math.max(30, studioLaneEnds.length * 18 + 8)}px` }} aria-label={language === 'es' ? 'Pista de efectos corporales y armas; arrastra para mover y recorta los bordes' : 'Body and weapon effects track; drag to move and trim edges'}>
+              {duration > 0 && studioEffects.map((effect) => {
+                const start = Math.max(0, Math.min(Math.max(0, duration - 0.2), effect.start));
+                const end = Math.max(start + 0.2, Math.min(duration, effect.end));
+                const left = start / duration * 100;
+                const clipWidth = Math.max((end - start) / duration * 100, 2.6);
+                const selected = effect.id === selectedStudioEffectId;
+                const lane = studioLaneById.get(effect.id) ?? 0;
+                const top = 4 + lane * 18;
+                return <div key={effect.id} role="group" aria-label={`${effect.label} · ${(end - start).toFixed(1)}s`} title={`${effect.label} · ${start.toFixed(2)}s–${end.toFixed(2)}s`} onClick={() => onSelectStudioEffect(effect.id)} onContextMenu={(event) => openItemContextMenu(event, 'studio', effect.id)} onPointerDown={(event) => beginDrag(event, 'studio', effect.id, start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute h-4 touch-none overflow-hidden rounded-sm border border-white/25 text-[9px] font-medium leading-[14px] text-white ${manualMode && !lockedTracks.studio ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'z-20 ring-2 ring-inset ring-white shadow-[0_0_8px_rgba(251,191,36,0.55)]' : 'z-[5]'}`} style={{ left: `${left}%`, top: `${top}px`, width: `${Math.min(100 - left, clipWidth)}%`, minWidth: 22, backgroundColor: effect.color }}>
+                  <span className="pointer-events-none absolute inset-y-0 left-2.5 right-2.5 truncate drop-shadow">{effect.label}</span>
+                  <button type="button" aria-label={language === 'es' ? `Recortar inicio de ${effect.label}` : `Trim start of ${effect.label}`} onPointerDown={(event) => beginEdge(event, 'studio', effect.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-white/75 hover:bg-white" />
+                  <button type="button" aria-label={language === 'es' ? `Recortar final de ${effect.label}` : `Trim end of ${effect.label}`} onPointerDown={(event) => beginEdge(event, 'studio', effect.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-white/75 hover:bg-white" />
+                </div>;
+              })}
+              {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-30 w-px bg-red-500" style={{ left: `${progress}%` }} />}
+            </div>
+          </div>
+        )}
+
+        {/* Track T: Titles */}
+        <div className="flex items-stretch gap-1.5">
+          <div className="flex w-[4.75rem] flex-shrink-0 items-center justify-between gap-0.5 rounded-md border border-fuchsia-500/35 bg-night-950/85 px-1.5 text-[10px] text-fuchsia-200">
+            <span className="flex items-center gap-0.5 font-mono font-semibold"><Type className="h-3 w-3" />T1</span>
+            <span className="flex items-center">
+              <button type="button" onClick={() => toggleTrackLock('title')} title={lockedTracks.title ? 'Desbloquear títulos' : 'Bloquear títulos'} aria-label="Bloquear títulos" className={`rounded p-0.5 transition hover:bg-night-700 ${lockedTracks.title ? 'text-amber-300' : 'text-gray-500 hover:text-gray-200'}`}>
+                {lockedTracks.title ? <Lock className="h-2.5 w-2.5" /> : <Unlock className="h-2.5 w-2.5" />}
+              </button>
+              <button type="button" onClick={() => toggleTrackHidden('title')} title="Visibilidad títulos" aria-label="Visibilidad títulos" className={`rounded p-0.5 transition hover:bg-night-700 ${hiddenTracks.title ? 'text-red-300' : 'text-gray-400 hover:text-white'}`}>
+                {hiddenTracks.title ? <EyeOff className="h-2.5 w-2.5" /> : <Eye className="h-2.5 w-2.5" />}
+              </button>
+            </span>
+          </div>
+          <div ref={titleLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className={`relative h-7 min-w-0 flex-1 touch-none overflow-hidden rounded-md border border-fuchsia-500/30 bg-night-850 ${hiddenTracks.title ? 'opacity-40' : ''}`} aria-label={language === 'es' ? 'Pista de títulos y texto' : 'Titles and text track'}>
+            {duration > 0 && titleMarks.map((mark) => {
+              const titleDuration = mark.title?.duration ?? 4.5;
+              const left = Math.min(100, mark.time / duration * 100);
+              const clipWidth = Math.min(100 - left, titleDuration / duration * 100);
+              const titleName = mark.title?.preset === 'viralSubtitle' ? 'Subtítulos Dinámicos'
+                : mark.title?.preset === 'cinematic' ? 'Título Cinemático'
+                  : mark.title?.preset === 'credits' ? 'Créditos Finales' : 'Lower Third';
+              return <div key={mark.id} role="button" tabIndex={0} title={`${titleName} · ${mark.time.toFixed(2)}s–${(mark.time + titleDuration).toFixed(2)}s`} onClick={() => onSelectVfxMark(mark.id)} onContextMenu={(event) => openItemContextMenu(event, 'title', mark.id)} onPointerDown={(event) => beginDrag(event, 'title', mark.id, mark.time)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-1 touch-none overflow-hidden rounded border border-fuchsia-200/40 bg-gradient-to-r from-fuchsia-700/80 to-violet-600/70 text-[10px] font-medium leading-7 text-fuchsia-50 ${manualMode && !lockedTracks.title ? 'cursor-grab active:cursor-grabbing' : ''} ${mark.id === selectedVfxMarkId ? 'ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, width: `${clipWidth}%`, minWidth: 22 }}>
+                <span className="pointer-events-none absolute inset-y-0 left-3 right-3 truncate">{titleName}</span>
+                {mark.id === selectedVfxMarkId && mark.keyframes?.filter((frame) => frame.time >= mark.time && frame.time <= mark.time + titleDuration).map((frame, index) => <span key={`${mark.id}-key-${index}`} aria-hidden="true" className="pointer-events-none absolute top-1/2 z-[5] h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rotate-45 border border-white bg-white shadow-[0_0_4px_rgba(255,255,255,0.9)]" style={{ left: `${Math.max(0, Math.min(100, (frame.time - mark.time) / titleDuration * 100))}%` }} />)}
+                <button type="button" aria-label={language === 'es' ? 'Recortar inicio del título' : 'Trim title start'} onPointerDown={(event) => beginEdge(event, 'title', mark.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-fuchsia-200/80 hover:bg-white" />
+                <button type="button" aria-label={language === 'es' ? 'Recortar final del título' : 'Trim title end'} onPointerDown={(event) => beginEdge(event, 'title', mark.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-fuchsia-200/80 hover:bg-white" />
+              </div>;
+            })}
+            {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]" style={{ left: `${progress}%` }} />}
+          </div>
+        </div>
+
+        {/* Track A1: Audio / Music */}
+        <div className="flex items-stretch gap-1.5">
+          <div className="flex w-[4.75rem] flex-shrink-0 items-center justify-between gap-0.5 rounded-md border border-night-700 bg-night-950/85 px-1.5 text-[10px] text-cyan-200">
+            <span className="flex items-center gap-0.5 font-mono font-semibold"><Music2 className="h-3 w-3" />A1</span>
+            <span className="flex items-center">
+              <button type="button" onClick={() => toggleTrackLock('audio')} title={lockedTracks.audio ? 'Desbloquear audio' : 'Bloquear audio'} aria-label="Bloquear pista audio" className={`rounded p-0.5 transition hover:bg-night-700 ${lockedTracks.audio ? 'text-amber-300' : 'text-gray-500 hover:text-gray-200'}`}>
+                {lockedTracks.audio ? <Lock className="h-2.5 w-2.5" /> : <Unlock className="h-2.5 w-2.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (audioTrack) {
+                    if (onToggleAudioMute) onToggleAudioMute();
+                    else {
+                      const next = !effectiveAudioMuted;
+                      setLocalAudioMuted(next);
+                      onAudioVolumeChange(next ? 0 : 100);
+                    }
+                  } else if (onToggleVideoMute) {
+                    onToggleVideoMute();
+                  } else {
+                    onVideoVolumeChange(videoVolume > 0 ? 0 : 100);
+                  }
+                }}
+                title={language === 'es' ? 'Silenciar / Activar sonido' : 'Mute / Unmute'}
+                aria-label="Silenciar pista audio"
+                className={`rounded p-0.5 transition hover:bg-night-700 ${(audioTrack ? effectiveAudioMuted || audioTrack.volume === 0 : videoVolume === 0) ? 'text-red-300' : 'text-gray-300 hover:text-white'}`}
+              >
+                {(audioTrack ? effectiveAudioMuted || audioTrack.volume === 0 : videoVolume === 0) ? <VolumeX className="h-2.5 w-2.5" /> : <Volume2 className="h-2.5 w-2.5" />}
+              </button>
+            </span>
+          </div>
+          <div onPointerDown={(event) => beginScrub(event, true)} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} onDragOver={(event) => event.preventDefault()} onDragEnter={(event) => { event.preventDefault(); setDropTarget('music'); }} onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null); }} onDrop={(event) => onDrop(event, 'music')} className={`min-w-0 flex-1 rounded-md border px-3 py-1.5 transition-colors ${dropTarget === 'music' ? 'border-neon-cyan bg-neon-cyan/10' : 'border-night-600 bg-night-850'}`}>
+            {!audioTrack ? <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-gray-400 transition hover:text-white"><Plus className="h-3.5 w-3.5 text-neon-cyan"/><Music2 className="h-3.5 w-3.5"/>{language === 'es' ? 'Agregar Audio / Música' : 'Add Audio / Music'}<input type="file" accept="audio/*" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) onAudioSelect(file); event.target.value = ''; }}/></label> : <div className="space-y-1.5">
+              <div className="flex min-w-0 items-center gap-2"><Music2 className="h-3.5 w-3.5 flex-shrink-0 text-neon-cyan"/><span className="min-w-0 flex-1 truncate text-xs font-medium text-cyan-100">{audioTrack.name}</span><label className="flex w-32 flex-shrink-0 items-center gap-1 text-[10px] text-gray-400"><Volume2 className="h-3 w-3"/><input type="range" min="0" max="200" value={audioTrack.volume} onChange={(event) => onAudioVolumeChange(Number(event.target.value))} aria-label={language === 'es' ? 'Volumen de música' : 'Music volume'} className="min-w-0 flex-1 accent-cyan-400"/><span className="w-8 text-right">{audioTrack.volume}%</span></label><label className="flex flex-shrink-0 items-center gap-1 text-[10px] text-gray-400">{language === 'es' ? 'Inicio' : 'Start'}<input type="number" min="0" max={editDuration} step="0.1" value={audioTrack.startOffset} onChange={(event) => onAudioOffsetChange(Number(event.target.value))} aria-label={language === 'es' ? 'Desfase inicial del audio en segundos' : 'Audio start offset in seconds'} className="w-14 rounded border border-night-600 bg-night-900 px-1.5 py-1 text-xs text-white outline-none focus:border-neon-cyan"/>s</label><button onClick={onAudioRemove} aria-label={language === 'es' ? 'Quitar pista de audio' : 'Remove audio track'} className="rounded p-1 text-gray-500 hover:text-red-300"><X className="h-3.5 w-3.5"/></button></div>
+              <div ref={audioLaneRef} onPointerDown={(event) => beginScrub(event, true)} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-7 touch-none overflow-hidden rounded border border-night-700 bg-night-900">{clips.map((clip, index) => {
+                const left = editDuration > 0 ? clip.start / editDuration * 100 : 0;
+                const width = editDuration > 0 ? (clip.end - clip.start) / editDuration * 100 : 100;
+                const selected = clip.id === selectedAudioClipId;
+                return <div key={clip.id} onClick={() => onSelectAudioClip(clip.id)} onPointerDown={(event) => beginDrag(event, 'audio', clip.id, clip.start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute inset-y-0 touch-none overflow-hidden rounded bg-gradient-to-r from-cyan-700/80 to-neon-blue/60 text-[10px] leading-7 text-cyan-50 ${manualMode && !lockedTracks.audio ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, width: `${width}%`, minWidth: 14 }} title={`${clip.start.toFixed(2)}s–${clip.end.toFixed(2)}s`}>
+                  <span className="pointer-events-none absolute inset-y-0 left-3 truncate">{language === 'es' ? 'Música' : 'Music'} {index + 1}</span><button type="button" aria-label={language === 'es' ? 'Recortar inicio del audio' : 'Trim audio start'} onPointerDown={(event) => beginEdge(event, 'audio', clip.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-cyan-300/80"/><button type="button" aria-label={language === 'es' ? 'Recortar final del audio' : 'Trim audio end'} onPointerDown={(event) => beginEdge(event, 'audio', clip.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-cyan-300/80"/>
+                </div>;
+              })}<div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]" style={{ left: `${editProgress}%` }}/></div>
+            </div>}
+          </div>
         </div>
       </div>
 

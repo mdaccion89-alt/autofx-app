@@ -1,5 +1,5 @@
 import { Crosshair, Flame, Loader2, CircleCheck, CircleAlert, Volume2, Move, RotateCcw, Sparkles } from 'lucide-react';
-import type { AutoWeaponFireMode, AutoWeaponSelection, AutoWeaponSettings, ShellCasingType, ShellEjectSide } from '../fx/autoWeaponTracker';
+import type { AutoWeaponFireMode, AutoWeaponSelection, AutoWeaponSettings, MuzzleFlashStyle, ShellCasingType, ShellEjectSide } from '../fx/autoWeaponTracker';
 
 interface AutoWeaponPanelProps {
   settings: AutoWeaponSettings;
@@ -46,6 +46,15 @@ const FIRE_MODES: Array<{ id: AutoWeaponFireMode; label: string }> = [
   { id: 'burst', label: 'Ráfaga ×3' },
   { id: 'single', label: 'Tiro a tiro' },
   { id: 'manual', label: 'Manual (F)' },
+];
+
+const MUZZLE_STYLE_OPTIONS: Array<{ id: MuzzleFlashStyle; label: string }> = [
+  { id: 'intense', label: 'Intenso (Cine Acción)' },
+  { id: 'dragon', label: 'Aliento de Dragón (Llamarada)' },
+  { id: 'starburst', label: 'Estrella Explosiva' },
+  { id: 'dualVent', label: 'Doble Freno (Rifle / Sniper)' },
+  { id: 'plasma', label: 'Plasma / Energía Neón' },
+  { id: 'cinema', label: 'Clásico Balanceado' },
 ];
 
 const MUZZLE_SCALE_PRESETS = [0.75, 1, 1.5, 2, 3];
@@ -173,6 +182,22 @@ export default function AutoWeaponPanel({
         </select>
       </label>
 
+      {/* Muzzle flash style selector */}
+      <label className="block space-y-1">
+        <span className="text-[10px] font-semibold text-amber-200">Estilo de Fogonazo</span>
+        <select
+          value={settings.muzzleFlashStyle ?? 'intense'}
+          onChange={(e) => onChange({ muzzleFlashStyle: e.target.value as MuzzleFlashStyle })}
+          className="w-full rounded-md border border-amber-500/45 bg-night-900 px-2 py-1.5 text-[11px] text-white outline-none focus:border-amber-400"
+        >
+          {MUZZLE_STYLE_OPTIONS.map((opt) => (
+            <option key={opt.id} value={opt.id}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      </label>
+
       {/* Fire mode selector */}
       <div className="space-y-1">
         <span className="text-[10px] font-semibold text-gray-300">Modo de Disparo</span>
@@ -269,6 +294,21 @@ export default function AutoWeaponPanel({
             ))}
           </div>
         </div>
+        <label className="block space-y-1">
+          <span className="flex justify-between text-[10px] text-gray-300">
+            <span>Potencia / Brillo del Fogonazo</span>
+            <span className="font-mono text-amber-200">{Math.round((settings.muzzlePower ?? 1.35) * 100)}%</span>
+          </span>
+          <input
+            type="range"
+            min={0.5}
+            max={2.5}
+            step={0.05}
+            value={settings.muzzlePower ?? 1.35}
+            onChange={(e) => onChange({ muzzlePower: Number(e.target.value) })}
+            className="w-full accent-orange-500"
+          />
+        </label>
         <label className="block space-y-1">
           <span className="flex justify-between text-[10px] text-gray-300">
             <span>Resplandor Rostro / Reflejo Fuego</span>
@@ -500,7 +540,7 @@ export default function AutoWeaponPanel({
           ['tracers', 'Trazadores y chispas'],
           ['soundEnabled', 'Sonido disparo'],
           ['recoilKick', 'Retroceso cámara'],
-          ['showLockReticle', 'Mira de bloqueo'],
+          ['showLockReticle', 'Mira (solo previa)'],
         ] as Array<[keyof AutoWeaponSettings, string]>).map(([key, label]) => (
           <label
             key={key}
