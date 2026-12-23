@@ -5,7 +5,7 @@ import { ARTERIAL_BLOOD_WOUND_PRESETS, BODY_ZONE_OPTIONS, EYE_VFX_MODES, FIRING_
 import { MUZZLE_CATEGORIES, filterMuzzlePresets, type MuzzleCategory, type MuzzlePreset500 } from '../fx/muzzlePresets';
 import { QUALITY_PRESETS, VIRTUAL_SCENES, type BackgroundChangerSettings, type QualityEnhancerSettings, type QualityPresetId, type VirtualSceneId } from '../fx/postProcessor';
 import { CINEMA_PACK_CATALOG, type CinemaPackId, type CinemaPackMeta, type CinemaPackSettings, type CinemaPacksState } from '../fx/cinemaPacks';
-import { playActionPack50Sound, playMuzzleCategorySound, STUDIO_AUDIO_PACK_CATALOG, type StudioAudioEngineId, type StudioAudioPackMeta, type StudioAudioPresetId, type StudioAudioSettings, type WeaponBurstMode, type WeaponId } from '../fx/sound';
+import { getMasterAudioLevel, playActionPack50Sound, playMuzzleCategorySound, STUDIO_AUDIO_PACK_CATALOG, type StudioAudioEngineId, type StudioAudioPackMeta, type StudioAudioPresetId, type StudioAudioSettings, type WeaponBurstMode, type WeaponId } from '../fx/sound';
 import { ACTION_PACK_50_CATEGORIES, ACTION_PACK_50_PRESETS, type ActionPack50Category, type ActionPack50Preset } from '../fx/actionPack50';
 import { formatTime } from '../utils/media';
 import { isTimedEffectActiveAtTime } from '../fx/effectTiming';
@@ -83,6 +83,7 @@ interface EffectsPanelProps {
   onStudioAudioStrengthChange: (engine: StudioAudioEngineId, strength: number) => void;
   onEnableAllStudioAudioPacks: () => void;
   onStudioAudioPresetChange: (preset: StudioAudioPresetId) => void;
+  onStudioAudioSettingsChange?: (patch: Partial<StudioAudioSettings>) => void;
   onAutoEdit: () => void;
   titlePlacementArmed: boolean;
   selectedTitleId: number | null;
@@ -90,7 +91,7 @@ interface EffectsPanelProps {
   selectedMarkDuration: number | null;
   selectedMarkMaxDuration: number;
   selectedMarkKeyframeCount: number;
-  selectedMarkTransform: { rotation: number; flipX: boolean; flipY: boolean } | null;
+  selectedMarkTransform: { rotation: number; flipX: boolean; flipY: boolean; scale?: number } | null;
   selectedMarkLockStatus?: { mode: 'mesh' | 'planar' | 'none'; confidence: number } | null;
   canAutoTrackSelectedMark: boolean;
   autoTrackBusy: boolean;
@@ -108,6 +109,7 @@ interface EffectsPanelProps {
   onSelectedMarkDurationChange: (duration: number) => void;
   onRotateSelectedMark: (degrees: number) => void;
   onFlipSelectedMark: (axis: 'x' | 'y') => void;
+  onScaleSelectedMark?: (scale: number) => void;
   onPlaceTitle: (title: VfxTitle) => void;
   onUpdateSelectedTitle: (patch: Partial<VfxTitle>) => void;
   selectedMuzzlePresetId: string | null;
@@ -140,6 +142,7 @@ interface EffectsPanelProps {
   autoWeapon: AutoWeaponSettings;
   onAutoWeaponChange: (patch: Partial<AutoWeaponSettings>) => void;
   onAutoWeaponFireNow: () => void;
+  onAutoWeaponEjectCasingsNow?: () => void;
   onSelectAutoWeaponOnCanvas?: () => void;
   isAutoWeaponSelectedOnCanvas?: boolean;
   backgroundChanger: BackgroundChangerSettings;
@@ -275,6 +278,7 @@ export default function EffectsPanel({
   onStudioAudioStrengthChange,
   onEnableAllStudioAudioPacks,
   onStudioAudioPresetChange,
+  onStudioAudioSettingsChange,
   onAutoEdit,
   titlePlacementArmed,
   selectedTitleId,
@@ -300,6 +304,7 @@ export default function EffectsPanel({
   onSelectedMarkDurationChange,
   onRotateSelectedMark,
   onFlipSelectedMark,
+  onScaleSelectedMark,
   onPlaceTitle,
   onUpdateSelectedTitle,
   selectedMuzzlePresetId,
@@ -332,6 +337,7 @@ export default function EffectsPanel({
   autoWeapon,
   onAutoWeaponChange,
   onAutoWeaponFireNow,
+  onAutoWeaponEjectCasingsNow,
   onSelectAutoWeaponOnCanvas,
   isAutoWeaponSelectedOnCanvas,
   backgroundChanger,
@@ -600,9 +606,63 @@ export default function EffectsPanel({
         {selectedMarkTransform && (
           <section className="rounded-lg border border-neon-cyan/30 bg-neon-cyan/5 p-3">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-100">Girar y Voltear</h3>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-100">Tamaño, Girar y Voltear</h3>
               <span className="rounded bg-night-950 px-2 py-1 text-[10px] tabular-nums text-cyan-200">{Math.round(selectedMarkTransform.rotation)}°</span>
             </div>
+            {onScaleSelectedMark && (
+              <div className="mb-2.5 space-y-1.5 rounded-md border border-amber-400/35 bg-amber-950/20 p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200">Tamaño / Agrandar Efecto</span>
+                  <span className="rounded bg-night-950 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-amber-200">
+                    {Math.round((selectedMarkTransform.scale ?? 1) * 100)}%
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onScaleSelectedMark(Math.max(0.2, Number(((selectedMarkTransform.scale ?? 1) - 0.15).toFixed(2))))}
+                    aria-label="Reducir tamaño del efecto"
+                    className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded border border-night-600 bg-night-850 text-sm font-bold text-white hover:border-amber-400"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="range"
+                    min="0.25"
+                    max="5"
+                    step="0.05"
+                    value={Math.max(0.25, Math.min(5, selectedMarkTransform.scale ?? 1))}
+                    onChange={(e) => onScaleSelectedMark(Number(e.target.value))}
+                    aria-label="Escala del efecto seleccionado"
+                    className="min-w-0 flex-1 accent-amber-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onScaleSelectedMark(Math.min(5, Number(((selectedMarkTransform.scale ?? 1) + 0.25).toFixed(2))))}
+                    aria-label="Agrandar efecto"
+                    className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded border border-amber-400/60 bg-amber-500/20 text-sm font-bold text-amber-100 hover:bg-amber-500/35"
+                  >
+                    +
+                  </button>
+                </div>
+                <div className="grid grid-cols-6 gap-1">
+                  {[0.5, 1, 1.5, 2, 3, 4].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => onScaleSelectedMark(preset)}
+                      className={`rounded border py-1 text-[9px] font-semibold transition ${
+                        Math.abs((selectedMarkTransform.scale ?? 1) - preset) < 0.05
+                          ? 'border-amber-400 bg-amber-500/25 text-amber-100'
+                          : 'border-night-700 bg-night-900 text-gray-300 hover:border-amber-400/50 hover:text-white'
+                      }`}
+                    >
+                      {Math.round(preset * 100)}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-2">
               <button type="button" onClick={() => onRotateSelectedMark(45)} className="rounded-md border border-neon-cyan/30 bg-night-850 px-3 py-2 text-left text-xs font-semibold text-white transition hover:border-neon-cyan/70 hover:bg-neon-cyan/10">↻ Girar 45°</button>
               <button type="button" onClick={() => onFlipSelectedMark('x')} aria-pressed={selectedMarkTransform.flipX} className={`rounded-md border px-3 py-2 text-left text-xs font-semibold transition ${selectedMarkTransform.flipX ? 'border-neon-cyan bg-neon-cyan/15 text-cyan-100' : 'border-night-600 bg-night-850 text-gray-200 hover:border-neon-cyan/50'}`}>⇄ Voltear Horizontal (Flip X)</button>
@@ -1488,19 +1548,142 @@ export default function EffectsPanel({
 
         {tab === 'audio' && (
           <section className="space-y-3">
-            <div className="rounded-lg border border-emerald-400/30 bg-gradient-to-br from-emerald-400/10 to-neon-cyan/5 p-3">
-              <div className="flex items-center justify-between gap-2">
+            <div className="rounded-lg border border-emerald-400/35 bg-gradient-to-br from-emerald-500/15 via-night-900 to-cyan-950/35 p-3 space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
                 <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-widest text-emerald-200">Packs de Audio y Voz · 6</h3>
-                  <p className="mt-0.5 text-[10px] text-emerald-100/70">
-                    Incluidos y activos offline ({STUDIO_AUDIO_PACK_CATALOG.filter((p) => studioAudioSettings[p.id]).length}/6 activos)
+                  <h3 className="text-xs font-semibold uppercase tracking-widest text-emerald-200">Limpieza Real de Voz y Audio</h3>
+                  <p className="mt-0.5 text-[10px] text-emerald-100/75">
+                    Procesamiento DSP en vivo para el audio del video y la exportación final.
                   </p>
                 </div>
+                {onStudioAudioSettingsChange && (
+                  <button
+                    type="button"
+                    aria-pressed={Boolean(studioAudioSettings.bypass)}
+                    onClick={() => onStudioAudioSettingsChange({ bypass: !studioAudioSettings.bypass })}
+                    className={`flex-shrink-0 rounded-md border px-2 py-1 text-[10px] font-bold transition ${
+                      studioAudioSettings.bypass
+                        ? 'border-amber-400 bg-amber-500/25 text-amber-100'
+                        : 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30'
+                    }`}
+                  >
+                    {studioAudioSettings.bypass ? 'A/B: ORIGINAL' : 'A/B: LIMPIO'}
+                  </button>
+                )}
+              </div>
+
+              <AudioLiveLevelMeter />
+
+              {onStudioAudioSettingsChange && (
+                <>
+                  <div className="grid grid-cols-3 gap-1">
+                    {([
+                      ['podcast', 'Voz Podcast'],
+                      ['streetClean', 'Ruido Calle'],
+                      ['windCut', 'Quitar Viento'],
+                      ['dialogue', 'Diálogo'],
+                      ['cinema', 'Cinema'],
+                      ['clean', 'Natural'],
+                    ] as Array<[Exclude<StudioAudioPresetId, 'custom'>, string]>).map(([presetId, label]) => (
+                      <button
+                        key={presetId}
+                        type="button"
+                        onClick={() => onStudioAudioPresetChange(presetId)}
+                        className={`rounded border px-1.5 py-1.5 text-[9px] font-semibold transition ${
+                          studioAudioSettings.preset === presetId && !studioAudioSettings.bypass
+                            ? 'border-emerald-400 bg-emerald-500/25 text-white'
+                            : 'border-night-700 bg-night-900 text-gray-300 hover:border-emerald-400/50 hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="space-y-2 rounded-md border border-night-700/80 bg-night-950/60 p-2.5">
+                    <label className="block space-y-0.5">
+                      <span className="flex justify-between text-[10px] text-gray-300">
+                        <span>Corte Graves / Viento / Tráfico</span>
+                        <span className="font-mono text-emerald-200">{Math.round(studioAudioSettings.rumbleCutHz ?? 85)} Hz</span>
+                      </span>
+                      <input
+                        type="range"
+                        min={20}
+                        max={240}
+                        step={5}
+                        value={studioAudioSettings.rumbleCutHz ?? 85}
+                        onChange={(e) => onStudioAudioSettingsChange({ rumbleCutHz: Number(e.target.value), bypass: false, preset: 'custom' })}
+                        className="w-full accent-emerald-400"
+                      />
+                    </label>
+                    <label className="block space-y-0.5">
+                      <span className="flex justify-between text-[10px] text-gray-300">
+                        <span>Corte Siseo / Ruido Agudo</span>
+                        <span className="font-mono text-cyan-200">{((studioAudioSettings.hissCutHz ?? 17000) / 1000).toFixed(1)} kHz</span>
+                      </span>
+                      <input
+                        type="range"
+                        min={4000}
+                        max={20000}
+                        step={250}
+                        value={studioAudioSettings.hissCutHz ?? 17000}
+                        onChange={(e) => onStudioAudioSettingsChange({ hissCutHz: Number(e.target.value), bypass: false, preset: 'custom' })}
+                        className="w-full accent-cyan-400"
+                      />
+                    </label>
+                    <div className="space-y-1">
+                      <span className="text-[10px] text-gray-300">Eliminar Zumbido Eléctrico (Hum)</span>
+                      <div className="grid grid-cols-3 gap-1">
+                        {([
+                          [0, 'Apagado'],
+                          [50, '50 Hz (EU)'],
+                          [60, '60 Hz (US)'],
+                        ] as Array<[0 | 50 | 60, string]>).map(([hz, label]) => (
+                          <button
+                            key={hz}
+                            type="button"
+                            onClick={() => onStudioAudioSettingsChange({ humNotchHz: hz, bypass: false, preset: 'custom' })}
+                            className={`rounded border py-1 text-[9px] font-semibold transition ${
+                              (studioAudioSettings.humNotchHz ?? 0) === hz
+                                ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                                : 'border-night-700 bg-night-900 text-gray-400 hover:text-white'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <label className="block space-y-0.5">
+                      <span className="flex justify-between text-[10px] text-gray-300">
+                        <span>Volumen / Presencia de Salida</span>
+                        <span className="font-mono text-amber-200">{Math.round((studioAudioSettings.outputGain ?? 1) * 100)}%</span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={2.2}
+                        step={0.05}
+                        value={studioAudioSettings.outputGain ?? 1}
+                        onChange={(e) => onStudioAudioSettingsChange({ outputGain: Number(e.target.value), bypass: false, preset: 'custom' })}
+                        className="w-full accent-amber-400"
+                      />
+                    </label>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-emerald-400/25 bg-night-900/70 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-[10px] font-semibold uppercase tracking-widest text-emerald-200">
+                  Módulos de Estudio ({STUDIO_AUDIO_PACK_CATALOG.filter((p) => studioAudioSettings[p.id]).length}/6)
+                </h4>
                 {STUDIO_AUDIO_PACK_CATALOG.some((p) => !studioAudioSettings[p.id]) ? (
                   <button
                     type="button"
                     onClick={onEnableAllStudioAudioPacks}
-                    className="flex-shrink-0 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+                    className="flex-shrink-0 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
                   >
                     Activar 6
                   </button>
@@ -1508,27 +1691,7 @@ export default function EffectsPanel({
                   <span className="rounded-full border border-emerald-300/25 bg-emerald-300/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-emerald-200">Live · Offline</span>
                 )}
               </div>
-              <p className="mt-1.5 text-[10px] leading-relaxed text-gray-400">
-                {language === 'es' ? 'Procesamiento real para reproducción y exportación de video sin depender de internet.' : 'Real-time offline processing for playback and video exports.'}
-              </p>
             </div>
-
-            <label className="block">
-              <span className="mb-1.5 block text-[10px] font-semibold uppercase tracking-widest text-gray-400">
-                {language === 'es' ? 'Preset de estudio' : 'Studio preset'}
-              </span>
-              <select
-                value={studioAudioSettings.preset}
-                onChange={(event) => onStudioAudioPresetChange(event.target.value as StudioAudioPresetId)}
-                className="w-full rounded-md border border-night-600 bg-night-800 px-3 py-2 text-xs text-white outline-none focus:border-emerald-300"
-                aria-label={language === 'es' ? 'Preset de audio de estudio' : 'Studio audio preset'}
-              >
-                <option value="cinema">Hollywood Cinema</option>
-                <option value="dialogue">{language === 'es' ? 'Diálogo al frente' : 'Dialogue Forward'}</option>
-                <option value="clean">{language === 'es' ? 'Limpieza natural' : 'Natural Cleanup'}</option>
-                {studioAudioSettings.preset === 'custom' && <option value="custom" disabled>{language === 'es' ? 'Personalizado' : 'Custom'}</option>}
-              </select>
-            </label>
 
             <div className="space-y-2">
               {STUDIO_AUDIO_PACK_CATALOG.map((pack) => {
@@ -1716,6 +1879,7 @@ export default function EffectsPanel({
                 poseAiStatus={poseAiStatus}
                 onChange={onAutoWeaponChange}
                 onFireNow={onAutoWeaponFireNow}
+                onEjectCasingsNow={onAutoWeaponEjectCasingsNow}
                 onSelectOnCanvas={onSelectAutoWeaponOnCanvas}
                 isSelectedOnCanvas={isAutoWeaponSelectedOnCanvas}
               />
@@ -2282,6 +2446,47 @@ export default function EffectsPanel({
             </div>
           </section>
         )}
+      </div>
+    </div>
+  );
+}
+
+function AudioLiveLevelMeter() {
+  const [level, setLevel] = useState(0);
+
+  useEffect(() => {
+    let rafId = 0;
+    let active = true;
+    const tick = () => {
+      if (!active) return;
+      try {
+        setLevel(getMasterAudioLevel());
+      } catch {
+        setLevel(0);
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      active = false;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, []);
+
+  const pct = Math.max(0, Math.min(100, level));
+  const barColor = pct > 88 ? 'from-emerald-400 via-amber-400 to-rose-500' : pct > 62 ? 'from-emerald-400 to-amber-300' : 'from-emerald-500 to-cyan-300';
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[9px] text-gray-300">
+        <span className="uppercase tracking-wider">Nivel de voz / mezcla en vivo</span>
+        <span className="font-mono tabular-nums text-emerald-200">{Math.round(pct)}%</span>
+      </div>
+      <div className="h-2 overflow-hidden rounded-full bg-night-950 ring-1 ring-night-700/80">
+        <div
+          className={`h-full rounded-full bg-gradient-to-r transition-[width] duration-75 ${barColor}`}
+          style={{ width: `${pct}%` }}
+        />
       </div>
     </div>
   );

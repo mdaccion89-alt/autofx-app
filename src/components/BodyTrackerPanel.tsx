@@ -170,21 +170,39 @@ export default function BodyTrackerPanel({
 
       {/* Fine sliders */}
       <div className="space-y-2 rounded-md border border-night-700 bg-night-950/60 p-2.5">
-        <label className="block space-y-1">
-          <span className="flex justify-between text-[10px] text-gray-300">
-            <span>Escala</span>
-            <span className="font-mono text-cyan-200">{Math.round(settings.scale * 100)}%</span>
-          </span>
-          <input
-            type="range"
-            min={0.4}
-            max={2.4}
-            step={0.05}
-            value={settings.scale}
-            onChange={(e) => onChange({ scale: Number(e.target.value) })}
-            className="w-full accent-cyan-400"
-          />
-        </label>
+        <div className="space-y-1">
+          <label className="block space-y-1">
+            <span className="flex justify-between text-[10px] text-gray-300">
+              <span>Escala / Tamaño</span>
+              <span className="font-mono text-cyan-200">{Math.round(settings.scale * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              min={0.35}
+              max={4.5}
+              step={0.05}
+              value={settings.scale}
+              onChange={(e) => onChange({ scale: Number(e.target.value) })}
+              className="w-full accent-cyan-400"
+            />
+          </label>
+          <div className="grid grid-cols-5 gap-1">
+            {[0.75, 1, 1.5, 2.5, 4].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => onChange({ scale: preset })}
+                className={`rounded border py-0.5 text-[9px] font-semibold transition ${
+                  Math.abs(settings.scale - preset) < 0.05
+                    ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                    : 'border-night-700 bg-night-900 text-gray-400 hover:border-cyan-400/50 hover:text-white'
+                }`}
+              >
+                {Math.round(preset * 100)}%
+              </button>
+            ))}
+          </div>
+        </div>
         <label className="block space-y-1">
           <span className="flex justify-between text-[10px] text-gray-300">
             <span>Opacidad Screen</span>

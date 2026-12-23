@@ -121,6 +121,7 @@ import {
   getAutoWeaponClips,
   isAutoWeaponActiveAtTime,
   normalizeAutoWeapon,
+  queueManualShellEject,
   queueManualWeaponFire,
   type AutoWeaponRuntimeState,
   type AutoWeaponSettings,
@@ -1674,6 +1675,12 @@ export default function App() {
     lastPoseInferenceTimeRef.current = Number.NaN;
     renderDirtyRef.current = true;
   }, []);
+  const handleAutoWeaponEjectCasingsNow = useCallback(() => {
+    autoWeaponRuntimeRef.current ??= createAutoWeaponRuntimeState();
+    const cnt = Math.max(1, Math.min(4, Math.round(autoWeaponRef.current.shellCountPerShot ?? 2)));
+    queueManualShellEject(autoWeaponRuntimeRef.current, Math.max(2, cnt));
+    renderDirtyRef.current = true;
+  }, []);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -2985,7 +2992,7 @@ export default function App() {
           ...mark,
           x,
           y,
-          ...(usesMotionTracking(mark) ? { scale: Math.max(0.2, Math.min(4, (mark.scale ?? 1) * trackingScale)) } : {}),
+          ...(usesMotionTracking(mark) ? { scale: Math.max(0.2, Math.min(5, (mark.scale ?? 1) * trackingScale)) } : {}),
           ...(mark.telekinesis
             ? {
                 telekinesis: {
@@ -5567,11 +5574,19 @@ export default function App() {
   const changeStudioAudioPreset = (preset: StudioAudioPresetId) => {
     if (preset === 'custom') return;
     const presetConfig = STUDIO_AUDIO_PRESETS[preset];
-    setStudioAudioSettingsState({
+    setStudioAudioSettingsState(normalizeStudioAudioSettings({
       preset,
       ...presetConfig,
       strengths: { ...presetConfig.strengths },
-    });
+    }));
+  };
+
+  const changeStudioAudioSettings = (patch: Partial<StudioAudioSettings>) => {
+    setStudioAudioSettingsState((current) => normalizeStudioAudioSettings({
+      ...current,
+      ...patch,
+      strengths: patch.strengths ? { ...current.strengths, ...patch.strengths } : current.strengths,
+    }));
   };
 
   const changeAudioOffset = (startOffset: number) => {
@@ -6704,7 +6719,7 @@ export default function App() {
     const h = cleanCanvas.height;
     const rawCx = liveBody?.x ?? liveSurface?.x ?? transform.x;
     const rawCy = liveBody?.y ?? liveSurface?.y ?? transform.y;
-    const scaleFactor = Math.max(0.5, Math.min(2.6, transform.scale || 1));
+    const scaleFactor = Math.max(0.5, Math.min(4.5, transform.scale || 1));
     const baseHalf = Math.min(w, h) * 0.14 * scaleFactor;
     const halfW = Math.max(52, Math.min(w * 0.28, baseHalf));
     const halfH = Math.max(52, Math.min(h * 0.28, baseHalf));
@@ -7261,7 +7276,7 @@ export default function App() {
             time: clampedT,
             x: resolved.x + offsetX,
             y: resolved.y + offsetY,
-            scale: Math.max(0.2, Math.min(4, baseScale * (followScale ? resolved.scale : 1))),
+            scale: Math.max(0.2, Math.min(5, baseScale * (followScale ? resolved.scale : 1))),
             rotation: baseRotation + (followRotation ? (resolved.rotation * 180) / Math.PI : 0),
             ...(followRotation && followScale && resolved.affine ? { affine: resolved.affine } : {}),
             confidence: matched ? 0.92 : 0.6,
@@ -7972,7 +7987,7 @@ export default function App() {
       return;
     }
     if (drag.mode === 'resize') {
-      const scale = Math.max(0.2, Math.min(4, drag.markStartScale * (Math.hypot(point.x - drag.markStartX, point.y - drag.markStartY) / drag.pointerStartDistance)));
+      const scale = Math.max(0.2, Math.min(5, drag.markStartScale * (Math.hypot(point.x - drag.markStartX, point.y - drag.markStartY) / drag.pointerStartDistance)));
       const keyTime = videoRef.current?.currentTime ?? 0;
       setVfxMarks((previous) => previous.map((mark) => {
         if (mark.id !== drag.id) return mark;
@@ -10473,6 +10488,7 @@ export default function App() {
                 renderDirtyRef.current = true;
               }}
               onFireNow={handleAutoWeaponFireNow}
+              onEjectCasingsNow={handleAutoWeaponEjectCasingsNow}
             />
           </div>
         )}
@@ -10715,6 +10731,7 @@ export default function App() {
             renderDirtyRef.current = true;
           }}
           onAutoWeaponFireNow={handleAutoWeaponFireNow}
+          onAutoWeaponEjectCasingsNow={handleAutoWeaponEjectCasingsNow}
           onSelectAutoWeaponOnCanvas={() => {
             setSelectedStudioEffectId('auto-weapon:0');
             setSelectedVfxMarkId(null);
@@ -10890,6 +10907,7 @@ export default function App() {
           onStudioAudioStrengthChange={changeStudioAudioStrength}
           onEnableAllStudioAudioPacks={enableAllStudioAudioPacks}
           onStudioAudioPresetChange={changeStudioAudioPreset}
+          onStudioAudioSettingsChange={changeStudioAudioSettings}
           objectRemovalMode={objectRemovalMode}
           objectRemovalBrushSize={objectRemovalBrushSize}
           onObjectRemovalModeChange={setObjectRemovalMode}
@@ -10913,7 +10931,12 @@ export default function App() {
             const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
             if (!selected) return null;
             const transform = getVfxMarkTransformAtTime(selected, videoRef.current?.currentTime ?? selected.time);
-            return { rotation: transform.rotation, flipX: selected.flipX ?? false, flipY: selected.flipY ?? false };
+            return {
+              rotation: transform.rotation,
+              flipX: selected.flipX ?? false,
+              flipY: selected.flipY ?? false,
+              scale: transform.scale ?? selected.scale ?? 1,
+            };
           })()}
           selectedMarkLockStatus={(() => {
             const selected = vfxMarks.find((mark) => mark.id === selectedVfxMarkId);
@@ -10970,6 +10993,25 @@ export default function App() {
           onFlipSelectedMark={(axis) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId
             ? axis === 'x' ? { ...mark, flipX: !mark.flipX } : { ...mark, flipY: !mark.flipY }
             : mark))}
+          onScaleSelectedMark={(nextScale) => {
+            const clamped = Math.max(0.2, Math.min(5, nextScale));
+            setVfxMarks((previous) => previous.map((mark) => {
+              if (mark.id !== selectedVfxMarkId) return mark;
+              if (isBodyAnchorLive(mark)) return { ...mark, scale: clamped };
+              const time = videoRef.current?.currentTime ?? mark.time;
+              const transform = getVfxMarkTransformAtTime(mark, time);
+              const updatedBase = { ...mark, scale: clamped };
+              return upsertVfxMarkKeyframe(updatedBase, {
+                time,
+                x: transform.x,
+                y: transform.y,
+                scale: clamped,
+                rotation: transform.rotation,
+                affine: transform.affine,
+              });
+            }));
+            renderDirtyRef.current = true;
+          }}
           onPlaceTitle={armTitlePlacement}
           onUpdateSelectedTitle={(patch) => setVfxMarks((previous) => previous.map((mark) => mark.id === selectedVfxMarkId && mark.vfx === 'title' && mark.title ? { ...mark, title: { ...mark.title, ...patch } } : mark))}
           onVfxChange={(id) => {

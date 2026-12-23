@@ -52,7 +52,7 @@ let recordingDestination: MediaStreamAudioDestinationNode | null = null;
 let masterAnalyser: AnalyserNode | null = null;
 let audioScheduleOffset = 0;
 
-export type StudioAudioPresetId = 'cinema' | 'dialogue' | 'clean' | 'custom';
+export type StudioAudioPresetId = 'cinema' | 'dialogue' | 'clean' | 'podcast' | 'streetClean' | 'windCut' | 'custom';
 export type StudioAudioEngineId =
   | 'denoise'
   | 'spectralRepair'
@@ -70,6 +70,16 @@ export interface StudioAudioSettings {
   deEsserCompressor: boolean;
   masteringLimiter: boolean;
   strengths: Record<StudioAudioEngineId, number>;
+  /** True bypasses all DSP so the user can A/B compare Original vs Limpio live. */
+  bypass?: boolean;
+  /** Manual high-pass rumble/wind cut frequency in Hz (20..240). */
+  rumbleCutHz?: number;
+  /** Manual low-pass background hiss cut frequency in Hz (4000..20000). */
+  hissCutHz?: number;
+  /** Powerline hum notch filter frequency (0 = off, 50 or 60 Hz). */
+  humNotchHz?: 0 | 50 | 60;
+  /** Clean makeup output gain multiplier (0.5..2.2). */
+  outputGain?: number;
 }
 
 export interface StudioAudioPackMeta {
@@ -157,6 +167,11 @@ export const DEFAULT_STUDIO_AUDIO_SETTINGS: StudioAudioSettings = {
   deEsserCompressor: true,
   masteringLimiter: true,
   strengths: { ...DEFAULT_STUDIO_AUDIO_STRENGTHS },
+  bypass: false,
+  rumbleCutHz: 85,
+  hissCutHz: 17000,
+  humNotchHz: 0,
+  outputGain: 1.0,
 };
 
 export const STUDIO_AUDIO_PRESETS: Record<Exclude<StudioAudioPresetId, 'custom'>, Omit<StudioAudioSettings, 'preset'>> = {
@@ -168,6 +183,11 @@ export const STUDIO_AUDIO_PRESETS: Record<Exclude<StudioAudioPresetId, 'custom'>
     deEsserCompressor: true,
     masteringLimiter: true,
     strengths: { denoise: 0.78, spectralRepair: 0.68, voiceEq: 0.76, clarityFocus: 0.72, deEsserCompressor: 0.74, masteringLimiter: 0.82 },
+    bypass: false,
+    rumbleCutHz: 85,
+    hissCutHz: 17500,
+    humNotchHz: 0,
+    outputGain: 1.0,
   },
   dialogue: {
     denoise: true,
@@ -177,6 +197,11 @@ export const STUDIO_AUDIO_PRESETS: Record<Exclude<StudioAudioPresetId, 'custom'>
     deEsserCompressor: true,
     masteringLimiter: true,
     strengths: { denoise: 0.86, spectralRepair: 0.78, voiceEq: 0.88, clarityFocus: 0.9, deEsserCompressor: 0.85, masteringLimiter: 0.76 },
+    bypass: false,
+    rumbleCutHz: 105,
+    hissCutHz: 14500,
+    humNotchHz: 0,
+    outputGain: 1.15,
   },
   clean: {
     denoise: true,
@@ -186,6 +211,53 @@ export const STUDIO_AUDIO_PRESETS: Record<Exclude<StudioAudioPresetId, 'custom'>
     deEsserCompressor: true,
     masteringLimiter: true,
     strengths: { denoise: 0.68, spectralRepair: 0.72, voiceEq: 0.5, clarityFocus: 0.55, deEsserCompressor: 0.6, masteringLimiter: 0.7 },
+    bypass: false,
+    rumbleCutHz: 80,
+    hissCutHz: 16000,
+    humNotchHz: 0,
+    outputGain: 1.0,
+  },
+  podcast: {
+    denoise: true,
+    spectralRepair: true,
+    voiceEq: true,
+    clarityFocus: true,
+    deEsserCompressor: true,
+    masteringLimiter: true,
+    strengths: { denoise: 0.92, spectralRepair: 0.86, voiceEq: 0.92, clarityFocus: 0.94, deEsserCompressor: 0.9, masteringLimiter: 0.88 },
+    bypass: false,
+    rumbleCutHz: 110,
+    hissCutHz: 13500,
+    humNotchHz: 60,
+    outputGain: 1.25,
+  },
+  streetClean: {
+    denoise: true,
+    spectralRepair: true,
+    voiceEq: true,
+    clarityFocus: true,
+    deEsserCompressor: true,
+    masteringLimiter: true,
+    strengths: { denoise: 0.98, spectralRepair: 0.96, voiceEq: 0.82, clarityFocus: 0.96, deEsserCompressor: 0.88, masteringLimiter: 0.82 },
+    bypass: false,
+    rumbleCutHz: 145,
+    hissCutHz: 9500,
+    humNotchHz: 60,
+    outputGain: 1.18,
+  },
+  windCut: {
+    denoise: true,
+    spectralRepair: true,
+    voiceEq: true,
+    clarityFocus: true,
+    deEsserCompressor: true,
+    masteringLimiter: true,
+    strengths: { denoise: 1.0, spectralRepair: 0.9, voiceEq: 0.75, clarityFocus: 0.88, deEsserCompressor: 0.8, masteringLimiter: 0.78 },
+    bypass: false,
+    rumbleCutHz: 190,
+    hissCutHz: 12000,
+    humNotchHz: 0,
+    outputGain: 1.15,
   },
 };
 
@@ -194,7 +266,13 @@ export function normalizeStudioAudioSettings(raw?: Partial<StudioAudioSettings> 
     return { ...DEFAULT_STUDIO_AUDIO_SETTINGS, strengths: { ...DEFAULT_STUDIO_AUDIO_STRENGTHS } };
   }
   const preset: StudioAudioPresetId =
-    raw.preset === 'cinema' || raw.preset === 'dialogue' || raw.preset === 'clean' || raw.preset === 'custom'
+    raw.preset === 'cinema' ||
+    raw.preset === 'dialogue' ||
+    raw.preset === 'clean' ||
+    raw.preset === 'podcast' ||
+    raw.preset === 'streetClean' ||
+    raw.preset === 'windCut' ||
+    raw.preset === 'custom'
       ? raw.preset
       : 'cinema';
   const strengths: Record<StudioAudioEngineId, number> = { ...DEFAULT_STUDIO_AUDIO_STRENGTHS };
@@ -206,6 +284,7 @@ export function normalizeStudioAudioSettings(raw?: Partial<StudioAudioSettings> 
       }
     }
   }
+  const humNotchHz: 0 | 50 | 60 = raw.humNotchHz === 50 || raw.humNotchHz === 60 ? raw.humNotchHz : 0;
   return {
     preset,
     denoise: typeof raw.denoise === 'boolean' ? raw.denoise : DEFAULT_STUDIO_AUDIO_SETTINGS.denoise,
@@ -215,6 +294,11 @@ export function normalizeStudioAudioSettings(raw?: Partial<StudioAudioSettings> 
     deEsserCompressor: typeof raw.deEsserCompressor === 'boolean' ? raw.deEsserCompressor : DEFAULT_STUDIO_AUDIO_SETTINGS.deEsserCompressor,
     masteringLimiter: typeof raw.masteringLimiter === 'boolean' ? raw.masteringLimiter : DEFAULT_STUDIO_AUDIO_SETTINGS.masteringLimiter,
     strengths,
+    bypass: Boolean(raw.bypass),
+    rumbleCutHz: Math.max(20, Math.min(240, Number(raw.rumbleCutHz ?? DEFAULT_STUDIO_AUDIO_SETTINGS.rumbleCutHz ?? 85) || 85)),
+    hissCutHz: Math.max(4000, Math.min(20000, Number(raw.hissCutHz ?? DEFAULT_STUDIO_AUDIO_SETTINGS.hissCutHz ?? 17000) || 17000)),
+    humNotchHz,
+    outputGain: Math.max(0.5, Math.min(2.2, Number(raw.outputGain ?? DEFAULT_STUDIO_AUDIO_SETTINGS.outputGain ?? 1.0) || 1.0)),
   };
 }
 
@@ -222,6 +306,7 @@ interface StudioAudioGraph {
   context: AudioContext;
   input: GainNode;
   rumble: BiquadFilterNode;
+  humNotch: BiquadFilterNode;
   gateFallback: DynamicsCompressorNode;
   gateFallbackGain: GainNode;
   gateWorkletGain: GainNode;
@@ -234,6 +319,7 @@ interface StudioAudioGraph {
   clarityFocusBand: BiquadFilterNode;
   presence: BiquadFilterNode;
   sheen: BiquadFilterNode;
+  hissLowpass: BiquadFilterNode;
   deEssBypass: GainNode;
   deEssLowpass: BiquadFilterNode;
   deEssHighpass: BiquadFilterNode;
@@ -245,6 +331,7 @@ interface StudioAudioGraph {
   vocalMakeup: GainNode;
   warmth: WaveShaperNode;
   limiter: DynamicsCompressorNode;
+  outputGainNode: GainNode;
   analyser: AnalyserNode;
   noiseGateWorklet: AudioWorkletNode | null;
 }
@@ -319,16 +406,21 @@ function createWarmthCurve(enabled: boolean, strength = 0.82): Float32Array {
 
 function applyStudioAudioSettingsToGraph(graph: StudioAudioGraph): void {
   const { context } = graph;
+  const bypass = Boolean(studioAudioSettings.bypass);
   const s = studioAudioSettings.strengths ?? DEFAULT_STUDIO_AUDIO_STRENGTHS;
-  const denoise = studioAudioSettings.denoise;
-  const spectral = studioAudioSettings.spectralRepair;
-  const voiceEq = studioAudioSettings.voiceEq;
-  const clarity = studioAudioSettings.clarityFocus;
-  const voiceProcessing = studioAudioSettings.deEsserCompressor;
-  const mastering = studioAudioSettings.masteringLimiter;
+  const denoise = !bypass && studioAudioSettings.denoise;
+  const spectral = !bypass && studioAudioSettings.spectralRepair;
+  const voiceEq = !bypass && studioAudioSettings.voiceEq;
+  const clarity = !bypass && studioAudioSettings.clarityFocus;
+  const voiceProcessing = !bypass && studioAudioSettings.deEsserCompressor;
+  const mastering = !bypass && studioAudioSettings.masteringLimiter;
   const preset = studioAudioSettings.preset;
-  const dialogue = preset === 'dialogue';
+  const dialogue = preset === 'dialogue' || preset === 'podcast' || preset === 'streetClean';
   const clean = preset === 'clean';
+  const humNotchHz = bypass ? 0 : (studioAudioSettings.humNotchHz ?? 0);
+  const manualRumble = Math.max(20, Math.min(240, studioAudioSettings.rumbleCutHz ?? 85));
+  const manualHiss = Math.max(4000, Math.min(20000, studioAudioSettings.hissCutHz ?? 17000));
+  const outputGain = bypass ? 1.0 : Math.max(0.5, Math.min(2.2, studioAudioSettings.outputGain ?? 1.0));
 
   const denoiseAmount = Math.max(0, Math.min(1, s.denoise));
   const spectralAmount = Math.max(0, Math.min(1, s.spectralRepair));
@@ -337,8 +429,11 @@ function applyStudioAudioSettingsToGraph(graph: StudioAudioGraph): void {
   const speechAmount = Math.max(0, Math.min(1, s.deEsserCompressor));
   const masterAmount = Math.max(0, Math.min(1, s.masteringLimiter));
 
-  // Pack 1 — Voice Isolation & Leveler (Fairlight style)
-  setAudioParam(graph.rumble.frequency, denoise ? 55 + denoiseAmount * 45 : 20, context);
+  // Pack 1 — Voice Isolation & Leveler (Fairlight style) + adjustable wind/rumble cut
+  setAudioParam(graph.rumble.frequency, bypass ? 20 : denoise ? Math.max(manualRumble, 50 + denoiseAmount * 40) : manualRumble, context);
+  setAudioParam(graph.humNotch.frequency, humNotchHz === 50 ? 50 : humNotchHz === 60 ? 60 : 60, context);
+  setAudioParam(graph.humNotch.Q, humNotchHz > 0 ? 12 : 0.001, context);
+  setAudioParam(graph.humNotch.gain, humNotchHz > 0 ? -24 : 0, context);
   setAudioParam(graph.gateFallback.threshold, denoise ? -62 + denoiseAmount * 14 : 0, context);
   setAudioParam(graph.gateFallback.ratio, denoise ? 1.5 + denoiseAmount * 2.2 : 1, context);
   setAudioParam(graph.gateFallback.knee, 0, context);
@@ -361,25 +456,28 @@ function applyStudioAudioSettingsToGraph(graph: StudioAudioGraph): void {
 
   // Pack 2 — Spectral Repair & De-Noise (iZotope RX style)
   setAudioParam(graph.spectralNotch.frequency, 320, context);
-  setAudioParam(graph.spectralNotch.gain, spectral ? -4.2 * spectralAmount : 0, context);
-  setAudioParam(graph.spectralHiss.frequency, 12500, context);
-  setAudioParam(graph.spectralHiss.gain, spectral ? -3.4 * spectralAmount : 0, context);
+  setAudioParam(graph.spectralNotch.gain, spectral ? -4.8 * spectralAmount : 0, context);
+  setAudioParam(graph.spectralHiss.frequency, 11800, context);
+  setAudioParam(graph.spectralHiss.gain, spectral ? -4.2 * spectralAmount : 0, context);
 
   // Pack 3 — Voice Resynthesis & Body (dxRevive style)
   setAudioParam(graph.chest.frequency, 140, context);
-  setAudioParam(graph.chest.gain, voiceEq ? (dialogue ? 2.8 : clean ? 1.2 : 2.3) * voiceEqAmount : 0, context);
+  setAudioParam(graph.chest.gain, voiceEq ? (dialogue ? 3.0 : clean ? 1.2 : 2.3) * voiceEqAmount : 0, context);
   setAudioParam(graph.mud.frequency, 320, context);
-  setAudioParam(graph.mud.gain, voiceEq ? (dialogue ? -3.8 : clean ? -1.4 : -3.2) * voiceEqAmount : 0, context);
-  setAudioParam(graph.presence.frequency, 4000, context);
-  setAudioParam(graph.presence.gain, voiceEq ? (dialogue ? 5.4 : clean ? 2.0 : 4.2) * voiceEqAmount : 0, context);
-  setAudioParam(graph.sheen.frequency, 10000, context);
-  setAudioParam(graph.sheen.gain, voiceEq ? (dialogue ? 3.2 : clean ? 1.2 : 2.6) * voiceEqAmount : 0, context);
+  setAudioParam(graph.mud.gain, voiceEq ? (dialogue ? -4.2 : clean ? -1.4 : -3.2) * voiceEqAmount : 0, context);
+  setAudioParam(graph.presence.frequency, 3800, context);
+  setAudioParam(graph.presence.gain, voiceEq ? (dialogue ? 5.6 : clean ? 2.0 : 4.2) * voiceEqAmount : 0, context);
+  setAudioParam(graph.sheen.frequency, 9600, context);
+  setAudioParam(graph.sheen.gain, voiceEq ? (dialogue ? 3.0 : clean ? 1.2 : 2.4) * voiceEqAmount : 0, context);
 
   // Pack 4 — Dialogue Clarity Focus (Waves Clarity Vx style)
   setAudioParam(graph.clarityDip.frequency, 480, context);
-  setAudioParam(graph.clarityDip.gain, clarity ? -2.6 * clarityAmount : 0, context);
+  setAudioParam(graph.clarityDip.gain, clarity ? -3.0 * clarityAmount : 0, context);
   setAudioParam(graph.clarityFocusBand.frequency, 2400, context);
-  setAudioParam(graph.clarityFocusBand.gain, clarity ? (dialogue ? 4.2 : 3.2) * clarityAmount : 0, context);
+  setAudioParam(graph.clarityFocusBand.gain, clarity ? (dialogue ? 4.5 : 3.2) * clarityAmount : 0, context);
+
+  // Manual high-frequency hiss low-pass cut (4..20 kHz)
+  setAudioParam(graph.hissLowpass.frequency, bypass ? 20000 : manualHiss, context);
 
   // Pack 5 — Enhance Speech + De-Esser & Optical Compressor (Premiere style)
   setAudioParam(graph.deEssBypass.gain, voiceProcessing ? 0 : 1, context);
@@ -397,7 +495,7 @@ function applyStudioAudioSettingsToGraph(graph: StudioAudioGraph): void {
   setAudioParam(graph.vocalCompressor.knee, voiceProcessing ? 8 : 0, context);
   setAudioParam(graph.vocalCompressor.attack, 0.005, context);
   setAudioParam(graph.vocalCompressor.release, 0.15, context);
-  setAudioParam(graph.vocalMakeup.gain, voiceProcessing ? 1 + (dialogue ? 0.42 : clean ? 0.18 : 0.34) * speechAmount : 1, context);
+  setAudioParam(graph.vocalMakeup.gain, voiceProcessing ? 1 + (dialogue ? 0.45 : clean ? 0.18 : 0.34) * speechAmount : 1, context);
 
   // Pack 6 — Cinema Mastering Limiter & Warmth (Yaps + −1 dBFS style)
   setAudioParam(graph.limiter.threshold, mastering ? -0.4 - masterAmount * 0.9 : 0, context);
@@ -405,6 +503,7 @@ function applyStudioAudioSettingsToGraph(graph: StudioAudioGraph): void {
   setAudioParam(graph.limiter.knee, 0, context);
   setAudioParam(graph.limiter.attack, 0.001, context);
   setAudioParam(graph.limiter.release, 0.07, context);
+  setAudioParam(graph.outputGainNode.gain, outputGain, context);
   graph.warmth.curve = createWarmthCurve(mastering, masterAmount);
 }
 
@@ -437,6 +536,7 @@ function installNoiseGateWorklet(graph: StudioAudioGraph): void {
 function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
   const input = context.createGain();
   const rumble = context.createBiquadFilter();
+  const humNotch = context.createBiquadFilter();
   const gateFallback = context.createDynamicsCompressor();
   const gateFallbackGain = context.createGain();
   const gateWorkletGain = context.createGain();
@@ -449,6 +549,7 @@ function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
   const clarityFocusBand = context.createBiquadFilter();
   const presence = context.createBiquadFilter();
   const sheen = context.createBiquadFilter();
+  const hissLowpass = context.createBiquadFilter();
   const deEssBypass = context.createGain();
   const deEssLowpass = context.createBiquadFilter();
   const deEssHighpass = context.createBiquadFilter();
@@ -460,10 +561,15 @@ function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
   const vocalMakeup = context.createGain();
   const warmth = context.createWaveShaper();
   const limiter = context.createDynamicsCompressor();
+  const outputGainNode = context.createGain();
   const analyser = context.createAnalyser();
 
   rumble.type = 'highpass';
   rumble.Q.value = 0.707;
+  humNotch.type = 'peaking';
+  humNotch.frequency.value = 60;
+  humNotch.Q.value = 0.001;
+  humNotch.gain.value = 0;
   spectralNotch.type = 'peaking';
   spectralNotch.Q.value = 1.6;
   spectralHiss.type = 'highshelf';
@@ -478,6 +584,9 @@ function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
   presence.type = 'peaking';
   presence.Q.value = 0.9;
   sheen.type = 'highshelf';
+  hissLowpass.type = 'lowpass';
+  hissLowpass.Q.value = 0.707;
+  hissLowpass.frequency.value = 17000;
   deEssLowpass.type = 'lowpass';
   deEssLowpass.Q.value = 0.707;
   deEssHighpass.type = 'highpass';
@@ -486,7 +595,8 @@ function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
   analyser.fftSize = 256;
   analyser.smoothingTimeConstant = 0.72;
 
-  input.connect(rumble);
+  input.connect(humNotch);
+  humNotch.connect(rumble);
   rumble.connect(gateFallback);
   gateFallback.connect(gateFallbackGain);
   gateFallbackGain.connect(gatePost);
@@ -499,12 +609,13 @@ function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
   clarityDip.connect(clarityFocusBand);
   clarityFocusBand.connect(presence);
   presence.connect(sheen);
-  sheen.connect(deEssBypass);
+  sheen.connect(hissLowpass);
+  hissLowpass.connect(deEssBypass);
   deEssBypass.connect(deEssMix);
-  sheen.connect(deEssLowpass);
+  hissLowpass.connect(deEssLowpass);
   deEssLowpass.connect(deEssLowGain);
   deEssLowGain.connect(deEssMix);
-  sheen.connect(deEssHighpass);
+  hissLowpass.connect(deEssHighpass);
   deEssHighpass.connect(deEssCompressor);
   deEssCompressor.connect(deEssHighGain);
   deEssHighGain.connect(deEssMix);
@@ -512,13 +623,15 @@ function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
   vocalCompressor.connect(vocalMakeup);
   vocalMakeup.connect(warmth);
   warmth.connect(limiter);
-  limiter.connect(analyser);
+  limiter.connect(outputGainNode);
+  outputGainNode.connect(analyser);
   analyser.connect(context.destination);
 
   const graph: StudioAudioGraph = {
     context,
     input,
     rumble,
+    humNotch,
     gateFallback,
     gateFallbackGain,
     gateWorkletGain,
@@ -531,6 +644,7 @@ function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
     clarityFocusBand,
     presence,
     sheen,
+    hissLowpass,
     deEssBypass,
     deEssLowpass,
     deEssHighpass,
@@ -542,6 +656,7 @@ function createStudioAudioGraph(context: AudioContext): StudioAudioGraph {
     vocalMakeup,
     warmth,
     limiter,
+    outputGainNode,
     analyser,
     noiseGateWorklet: null,
   };
