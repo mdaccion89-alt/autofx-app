@@ -1,5 +1,6 @@
-import { Minus, Pause, Play, Plus, RotateCcw, Volume2, VolumeX, Zap } from 'lucide-react';
+import { Cpu, Minus, Pause, Play, Plus, RotateCcw, Volume2, VolumeX, Zap } from 'lucide-react';
 import type { TurboMode, TurboStats } from '../fx/turboEngine';
+import type { PreviewQuality } from '../fx/TurboRenderEngine';
 import { formatTime } from '../utils/media';
 
 interface PlayerControlsProps {
@@ -9,6 +10,10 @@ interface PlayerControlsProps {
   duration: number;
   videoVolume: number;
   turboStats?: TurboStats;
+  turboGpuEnabled?: boolean;
+  onToggleTurboGpu?: () => void;
+  previewQuality?: PreviewQuality;
+  onPreviewQualityChange?: (quality: PreviewQuality) => void;
   onTurboModeChange?: (mode: TurboMode) => void;
   onClearTurboCache?: () => void;
   onTogglePlay: () => void;
@@ -24,6 +29,10 @@ export default function PlayerControls({
   duration,
   videoVolume,
   turboStats,
+  turboGpuEnabled,
+  onToggleTurboGpu,
+  previewQuality,
+  onPreviewQualityChange,
   onTurboModeChange,
   onClearTurboCache,
   onTogglePlay,
@@ -122,6 +131,35 @@ export default function PlayerControls({
           <span className="hidden font-mono text-[10px] text-gray-500 lg:inline">
             · {turboStats.cachedFrames}f
           </span>
+          {onToggleTurboGpu && (
+            <button
+              type="button"
+              onClick={onToggleTurboGpu}
+              title={es ? 'Modo Turbo GPU (WebGL 2 + WebCodecs)' : 'Turbo GPU Mode (WebGL 2 + WebCodecs)'}
+              aria-pressed={Boolean(turboGpuEnabled)}
+              className={`ml-0.5 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                turboGpuEnabled
+                  ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
+                  : 'border-night-600 bg-night-800/80 text-gray-400 hover:text-gray-200'
+              }`}
+            >
+              <Cpu className="h-3 w-3" />
+              GPU
+            </button>
+          )}
+          {previewQuality && onPreviewQualityChange && (
+            <select
+              value={previewQuality}
+              onChange={(e) => onPreviewQualityChange(e.target.value as PreviewQuality)}
+              aria-label={es ? 'Calidad de vista previa' : 'Preview quality'}
+              title={es ? 'Calidad de vista previa (la exportación siempre mantiene 100%)' : 'Preview quality (export stays 100%)'}
+              className="rounded border border-night-600 bg-night-800 px-1 py-0.5 text-[10px] font-medium text-gray-200 outline-none focus:border-cyan-400"
+            >
+              <option value="full">1/1</option>
+              <option value="half">1/2</option>
+              <option value="quarter">1/4</option>
+            </select>
+          )}
           {onClearTurboCache && (
             <button
               type="button"

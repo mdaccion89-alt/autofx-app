@@ -34,6 +34,19 @@ import {
   type TurboStats,
 } from './fx/turboEngine';
 import {
+  DEFAULT_GPU_COLOR_GRADE,
+  getPreviewQualityScale,
+  hasActiveGpuAdjustments,
+  loadSavedTurboRenderConfig,
+  normalizeTurboRenderConfig,
+  saveTurboRenderConfig,
+  TurboRenderEngine,
+  type GpuBlendMode,
+  type PreviewQuality,
+  type TurboRenderCapabilities,
+  type TurboRenderConfig,
+} from './fx/TurboRenderEngine';
+import {
   DEFAULT_HORROR_EYE_COLOR,
   drawHorrorEyeColorOverlay,
   normalizeHorrorEyeColor,
@@ -1251,7 +1264,48 @@ export default function App() {
   const [isExportSettingsOpen, setIsExportSettingsOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [language, setLanguage] = useState<'es' | 'en'>(() => window.localStorage.getItem('autofx-language') === 'en' ? 'en' : 'es');
-  const [previewPlaybackQuality, setPreviewPlaybackQuality] = useState<'full' | 'half'>(() => window.localStorage.getItem('autofx-preview-quality') === 'half' ? 'half' : 'full');
+  const [turboRenderConfig, setTurboRenderConfig] = useState<TurboRenderConfig>(() => loadSavedTurboRenderConfig());
+  const turboRenderConfigRef = useRef<TurboRenderConfig>(turboRenderConfig);
+  turboRenderConfigRef.current = turboRenderConfig;
+  const turboRenderEngineRef = useRef<TurboRenderEngine | null>(null);
+  const [turboRenderCaps, setTurboRenderCaps] = useState<TurboRenderCapabilities>({
+    webgl2: false,
+    webcodecs: false,
+    hardwareEncode: false,
+    gpuRenderer: 'Inicializando…',
+  });
+  useEffect(() => {
+    try {
+      const engine = new TurboRenderEngine();
+      turboRenderEngineRef.current = engine;
+      setTurboRenderCaps(engine.getCapabilities());
+      const timer = window.setTimeout(() => {
+        if (turboRenderEngineRef.current) setTurboRenderCaps(turboRenderEngineRef.current.getCapabilities());
+      }, 650);
+      return () => {
+        window.clearTimeout(timer);
+        engine.dispose();
+        turboRenderEngineRef.current = null;
+      };
+    } catch {
+      return undefined;
+    }
+  }, []);
+  useEffect(() => {
+    saveTurboRenderConfig(turboRenderConfig);
+  }, [turboRenderConfig]);
+  const updateTurboRenderConfig = useCallback((patch: Partial<TurboRenderConfig>) => {
+    setTurboRenderConfig((prev) => normalizeTurboRenderConfig({
+      ...prev,
+      ...patch,
+      colorGrade: patch.colorGrade ? { ...prev.colorGrade, ...patch.colorGrade } : prev.colorGrade,
+    }));
+    renderDirtyRef.current = true;
+  }, []);
+  const previewPlaybackQuality: PreviewQuality = turboRenderConfig.previewQuality;
+  const setPreviewPlaybackQuality = useCallback((quality: PreviewQuality) => {
+    updateTurboRenderConfig({ previewQuality: quality });
+  }, [updateTurboRenderConfig]);
   const turboEngineRef = useRef<TurboEngine | null>(null);
   if (!turboEngineRef.current) {
     turboEngineRef.current = new TurboEngine(loadSavedTurboMode());
@@ -2513,7 +2567,9 @@ export default function App() {
       turbo.syncSceneSignature(sceneSig);
 
       const turboScale = turbo.getRenderScale(isPlayingNow, isExportingRef.current);
-      const effectivePreviewScale = previewPlaybackQuality === 'half' ? Math.min(0.5, turboScale) : turboScale;
+      const effectivePreviewScale = isExportingRef.current
+        ? 1.0
+        : Math.min(getPreviewQualityScale(previewPlaybackQuality, false), turboScale);
       const aiSkip = turbo.getAiSkip(isPlayingNow, isExportingRef.current);
       const canUseRamPreviewCache = !isExportingRef.current
         && !autoWeaponActiveAtTime
@@ -3694,7 +3750,31 @@ export default function App() {
       }
 
       const exportState = exportStateRef.current;
-      if (exportState) drawExportFrame(canvas, exportState.canvas);
+      const gpuCfg = turboRenderConfigRef.current;
+      if (exportState) {
+        try {
+          if (gpuCfg.enabled && hasActiveGpuAdjustments(gpuCfg) && turboRenderEngineRef.current?.isWebGL2Ready()) {
+            const expCtx = exportState.canvas.getContext('2d');
+            if (expCtx) {
+              turboRenderEngineRef.current.renderToContext2D(
+                canvas,
+                expCtx,
+                0,
+                0,
+                exportState.canvas.width,
+                exportState.canvas.height,
+                gpuCfg,
+              );
+            } else {
+              drawExportFrame(canvas, exportState.canvas);
+            }
+          } else {
+            drawExportFrame(canvas, exportState.canvas);
+          }
+        } catch {
+          drawExportFrame(canvas, exportState.canvas);
+        }
+      }
       const preview = previewCanvasRef.current;
       const previewScale = effectivePreviewScale;
       if (preview) {
@@ -3716,12 +3796,18 @@ export default function App() {
           const rx = autoWeaponRecoilX * previewScale;
           const ry = autoWeaponRecoilY * previewScale;
           const zoomPad = Math.hypot(rx, ry) > 0.35 ? 1.03 : 1;
-          if (zoomPad > 1) {
-            const dw = previewWidth * zoomPad;
-            const dh = previewHeight * zoomPad;
-            previewContext.drawImage(canvas, (previewWidth - dw) * 0.5 + rx, (previewHeight - dh) * 0.5 + ry, dw, dh);
-          } else {
-            previewContext.drawImage(canvas, 0, 0, previewWidth, previewHeight);
+          const drawX = zoomPad > 1 ? (previewWidth - previewWidth * zoomPad) * 0.5 + rx : 0;
+          const drawY = zoomPad > 1 ? (previewHeight - previewHeight * zoomPad) * 0.5 + ry : 0;
+          const drawW = zoomPad > 1 ? previewWidth * zoomPad : previewWidth;
+          const drawH = zoomPad > 1 ? previewHeight * zoomPad : previewHeight;
+          try {
+            if (!isExportingRef.current && gpuCfg.enabled && turboRenderEngineRef.current?.isWebGL2Ready()) {
+              turboRenderEngineRef.current.renderToContext2D(canvas, previewContext, drawX, drawY, drawW, drawH, gpuCfg);
+            } else {
+              previewContext.drawImage(canvas, drawX, drawY, drawW, drawH);
+            }
+          } catch {
+            previewContext.drawImage(canvas, drawX, drawY, drawW, drawH);
           }
           if (canUseRamPreviewCache && !isExportingRef.current) {
             turbo.storeCachedFrame(time, canvas, previewScale);
@@ -10480,6 +10566,10 @@ export default function App() {
             duration={segments.length > 0 ? duration : 0}
             videoVolume={videoVolume}
             turboStats={turboStats}
+            turboGpuEnabled={turboRenderConfig.enabled}
+            onToggleTurboGpu={() => updateTurboRenderConfig({ enabled: !turboRenderConfig.enabled })}
+            previewQuality={previewPlaybackQuality}
+            onPreviewQualityChange={setPreviewPlaybackQuality}
             onTurboModeChange={handleTurboModeChange}
             onClearTurboCache={handleClearTurboCache}
             onTogglePlay={togglePlay}
@@ -10591,9 +10681,64 @@ export default function App() {
               <div><p className="text-[10px] font-semibold uppercase tracking-[0.24em] text-neon-cyan">AutoFX</p><h2 id="settings-title" className="mt-1 text-xl font-semibold text-white">{language === 'es' ? 'Ajustes' : 'Settings'}</h2><p className="mt-1 text-sm text-gray-400">{language === 'es' ? 'Personaliza el editor y la exportación.' : 'Customize the editor and export defaults.'}</p></div>
               <button type="button" onClick={() => setIsSettingsOpen(false)} aria-label={language === 'es' ? 'Cerrar ajustes' : 'Close settings'} className="rounded-lg p-2 text-gray-500 transition hover:bg-night-800 hover:text-white"><X className="h-4 w-4"/></button>
             </div>
-            <div className="space-y-5 p-6">
+            <div className="max-h-[75vh] space-y-4 overflow-y-auto p-6">
               <label className="block"><span className="mb-1.5 block text-xs font-semibold uppercase tracking-widest text-gray-400">{language === 'es' ? 'Idioma de interfaz' : 'UI language'}</span><select value={language} onChange={(event) => setLanguage(event.target.value as 'es' | 'en')} className="w-full rounded-md border border-night-600 bg-night-800 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan"><option value="es">Español</option><option value="en">English</option></select></label>
-              <label className="block"><span className="mb-1.5 block text-xs font-semibold uppercase tracking-widest text-gray-400">{language === 'es' ? 'Calidad de reproducción de vista previa' : 'Preview playback quality'}</span><select value={previewPlaybackQuality} onChange={(event) => setPreviewPlaybackQuality(event.target.value as 'full' | 'half')} className="w-full rounded-md border border-night-600 bg-night-800 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan"><option value="full">{language === 'es' ? 'Completa' : 'Full'}</option><option value="half">{language === 'es' ? 'Media (más fluida)' : 'Half (smoother)'}</option></select><span className="mt-1 block text-[11px] text-gray-500">{language === 'es' ? 'La vista previa se muestra a media resolución; la exportación conserva la resolución elegida.' : 'The preview is displayed at half resolution; exports keep their selected resolution.'}</span></label>
+              <label className="block"><span className="mb-1.5 block text-xs font-semibold uppercase tracking-widest text-gray-400">{language === 'es' ? 'Calidad de Vista Previa' : 'Preview Quality'}</span><select value={previewPlaybackQuality} onChange={(event) => setPreviewPlaybackQuality(event.target.value as PreviewQuality)} className="w-full rounded-md border border-night-600 bg-night-800 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan"><option value="full">{language === 'es' ? 'Completa (1/1)' : 'Full (1/1)'}</option><option value="half">{language === 'es' ? '1/2 Media (más fluida)' : '1/2 Half (smoother)'}</option><option value="quarter">{language === 'es' ? '1/4 Ultra fluida (cero lag)' : '1/4 Quarter (zero lag)'}</option></select><span className="mt-1 block text-[11px] text-gray-500">{language === 'es' ? 'Reduce la escala solo durante la edición; la exportación conserva el 100% de la resolución.' : 'Reduces preview scale only while editing; exports stay at 100% resolution.'}</span></label>
+              <div className="space-y-3 rounded-lg border border-cyan-400/35 bg-gradient-to-br from-cyan-950/35 via-night-900 to-night-950 p-3.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="block text-sm font-semibold text-cyan-100">{language === 'es' ? 'Modo Turbo GPU (WebGL 2 + WebCodecs)' : 'Turbo GPU Mode (WebGL 2 + WebCodecs)'}</span>
+                    <span className="mt-0.5 block text-[10px] text-gray-400">{turboRenderCaps.gpuRenderer} · WebGL 2 {turboRenderCaps.webgl2 ? '✓' : 'Fallback'} · WebCodecs {turboRenderCaps.hardwareEncode ? 'HW ✓' : turboRenderCaps.webcodecs ? 'SW ✓' : '—'}</span>
+                  </div>
+                  <input type="checkbox" checked={turboRenderConfig.enabled} onChange={(e) => updateTurboRenderConfig({ enabled: e.target.checked })} className="mt-1 h-4 w-4 accent-cyan-400" />
+                </div>
+                {turboRenderConfig.enabled && (
+                  <div className="space-y-2 border-t border-night-700/80 pt-2.5 text-[11px]">
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-0.5">
+                        <span className="flex justify-between text-gray-300"><span>{language === 'es' ? 'Brillo' : 'Brightness'}</span><span className="font-mono text-cyan-200">{Math.round(turboRenderConfig.colorGrade.brightness * 100)}</span></span>
+                        <input type="range" min={-0.5} max={0.5} step={0.01} value={turboRenderConfig.colorGrade.brightness} onChange={(e) => updateTurboRenderConfig({ colorGrade: { ...turboRenderConfig.colorGrade, brightness: Number(e.target.value) } })} className="w-full accent-cyan-400" />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="flex justify-between text-gray-300"><span>{language === 'es' ? 'Contraste' : 'Contrast'}</span><span className="font-mono text-cyan-200">{Math.round(turboRenderConfig.colorGrade.contrast * 100)}%</span></span>
+                        <input type="range" min={0.5} max={1.8} step={0.02} value={turboRenderConfig.colorGrade.contrast} onChange={(e) => updateTurboRenderConfig({ colorGrade: { ...turboRenderConfig.colorGrade, contrast: Number(e.target.value) } })} className="w-full accent-cyan-400" />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="flex justify-between text-gray-300"><span>{language === 'es' ? 'Saturación' : 'Saturation'}</span><span className="font-mono text-cyan-200">{Math.round(turboRenderConfig.colorGrade.saturation * 100)}%</span></span>
+                        <input type="range" min={0} max={2} step={0.02} value={turboRenderConfig.colorGrade.saturation} onChange={(e) => updateTurboRenderConfig({ colorGrade: { ...turboRenderConfig.colorGrade, saturation: Number(e.target.value) } })} className="w-full accent-cyan-400" />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="flex justify-between text-gray-300"><span>{language === 'es' ? 'Temperatura' : 'Temperature'}</span><span className="font-mono text-cyan-200">{Math.round(turboRenderConfig.colorGrade.temperature * 100)}</span></span>
+                        <input type="range" min={-1} max={1} step={0.02} value={turboRenderConfig.colorGrade.temperature} onChange={(e) => updateTurboRenderConfig({ colorGrade: { ...turboRenderConfig.colorGrade, temperature: Number(e.target.value) } })} className="w-full accent-amber-400" />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="flex justify-between text-gray-300"><span>{language === 'es' ? 'Nitidez GPU' : 'GPU Sharpen'}</span><span className="font-mono text-cyan-200">{Math.round(turboRenderConfig.colorGrade.sharpen * 100)}%</span></span>
+                        <input type="range" min={0} max={1} step={0.02} value={turboRenderConfig.colorGrade.sharpen} onChange={(e) => updateTurboRenderConfig({ colorGrade: { ...turboRenderConfig.colorGrade, sharpen: Number(e.target.value) } })} className="w-full accent-cyan-400" />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="flex justify-between text-gray-300"><span>{language === 'es' ? 'Viñeta' : 'Vignette'}</span><span className="font-mono text-cyan-200">{Math.round(turboRenderConfig.colorGrade.vignette * 100)}%</span></span>
+                        <input type="range" min={0} max={1} step={0.02} value={turboRenderConfig.colorGrade.vignette} onChange={(e) => updateTurboRenderConfig({ colorGrade: { ...turboRenderConfig.colorGrade, vignette: Number(e.target.value) } })} className="w-full accent-cyan-400" />
+                      </label>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <label className="flex items-center gap-2 text-gray-300">
+                        <span>{language === 'es' ? 'Fusión GPU:' : 'GPU Blend:'}</span>
+                        <select value={turboRenderConfig.blendMode} onChange={(e) => updateTurboRenderConfig({ blendMode: e.target.value as GpuBlendMode })} className="rounded border border-night-600 bg-night-800 px-2 py-1 text-[11px] text-white outline-none focus:border-cyan-400">
+                          <option value="normal">Normal</option>
+                          <option value="screen">Screen</option>
+                          <option value="multiply">Multiply</option>
+                          <option value="add">Add</option>
+                        </select>
+                      </label>
+                      <button type="button" onClick={() => updateTurboRenderConfig({ blendMode: 'normal', blendOpacity: 1, colorGrade: { ...DEFAULT_GPU_COLOR_GRADE } })} className="rounded border border-night-600 bg-night-800 px-2 py-1 text-[10px] text-gray-200 hover:border-cyan-400">{language === 'es' ? 'Resetear GPU' : 'Reset GPU'}</button>
+                    </div>
+                    <label className="flex cursor-pointer items-center justify-between pt-1 text-[10px] text-gray-300">
+                      <span>{language === 'es' ? 'Preferir aceleración por hardware al exportar (WebCodecs)' : 'Prefer hardware encode on export (WebCodecs)'}</span>
+                      <input type="checkbox" checked={turboRenderConfig.preferHardwareEncoder} onChange={(e) => updateTurboRenderConfig({ preferHardwareEncoder: e.target.checked })} className="accent-cyan-400" />
+                    </label>
+                  </div>
+                )}
+              </div>
               <label className="block"><span className="mb-1.5 block text-xs font-semibold uppercase tracking-widest text-gray-400">{language === 'es' ? 'Resolución de exportación predeterminada' : 'Default export resolution'}</span><select value={exportResolution} onChange={(event) => setExportResolution(event.target.value as ExportResolution)} className="w-full rounded-md border border-night-600 bg-night-800 px-3 py-2.5 text-sm text-white outline-none focus:border-neon-cyan"><option value="720p">720p</option><option value="1080p">1080p Full HD</option><option value="4k">4K Ultra HD · 3840 × 2160</option></select></label>
               <label className="flex cursor-pointer items-center justify-between rounded-lg border border-night-700 bg-night-850 px-4 py-3"><span><span className="block text-sm font-medium text-white">{language === 'es' ? 'Guardado automático (cada 10 s)' : 'Auto-save (every 10 s)'}</span><span className="mt-0.5 block text-[11px] text-gray-500">{isElectronMode ? (language === 'es' ? 'Guarda automáticamente en Documentos/AutoFX Projects/ e IndexedDB.' : 'Saves automatically to Documents/AutoFX Projects/ and IndexedDB.') : (language === 'es' ? 'Guarda automáticamente el proyecto y el video en IndexedDB.' : 'Saves project and video automatically in IndexedDB.')}</span></span><input type="checkbox" checked={autoSaveEnabled} onChange={(event) => setAutoSaveEnabled(event.target.checked)} className="h-4 w-4 accent-cyan-400"/></label>
               <div className="flex justify-end border-t border-night-700 pt-4"><button type="button" onClick={() => setIsSettingsOpen(false)} className="rounded-lg bg-gradient-to-r from-neon-purple to-neon-blue px-4 py-2 text-sm font-semibold text-white">{language === 'es' ? 'Listo' : 'Done'}</button></div>
