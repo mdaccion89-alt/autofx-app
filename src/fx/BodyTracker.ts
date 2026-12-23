@@ -11,19 +11,23 @@ export type BodyTrackerEffectStyle = 'fireAura' | 'energyCore' | 'cyberGlow' | '
 
 export interface BodyTrackerSettings {
   enabled: boolean;
+  startTime?: number;
+  duration?: number;
   zone: BodyTrackerZone;
   effectStyle: BodyTrackerEffectStyle;
-  scale: number; // 0.4..2.5
+  scale: number; // 0.35..3.5
   opacity: number; // 0.1..1
   smoothing: number; // 0.1..0.95
-  offsetX: number; // -0.25..0.25 (normalized)
-  offsetY: number; // -0.25..0.25 (normalized)
+  offsetX: number; // -0.45..0.45 (normalized)
+  offsetY: number; // -0.45..0.45 (normalized)
   showSkeletonGuide: boolean;
   syncSelectedMark: boolean;
 }
 
 export const DEFAULT_BODY_TRACKER_SETTINGS: BodyTrackerSettings = {
   enabled: false,
+  startTime: 0,
+  duration: 6,
   zone: 'torso',
   effectStyle: 'fireAura',
   scale: 1.0,

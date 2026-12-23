@@ -140,6 +140,8 @@ interface EffectsPanelProps {
   autoWeapon: AutoWeaponSettings;
   onAutoWeaponChange: (patch: Partial<AutoWeaponSettings>) => void;
   onAutoWeaponFireNow: () => void;
+  onSelectAutoWeaponOnCanvas?: () => void;
+  isAutoWeaponSelectedOnCanvas?: boolean;
   backgroundChanger: BackgroundChangerSettings;
   onBackgroundChangerChange: (patch: Partial<BackgroundChangerSettings>) => void;
   qualityEnhancer: QualityEnhancerSettings;
@@ -330,6 +332,8 @@ export default function EffectsPanel({
   autoWeapon,
   onAutoWeaponChange,
   onAutoWeaponFireNow,
+  onSelectAutoWeaponOnCanvas,
+  isAutoWeaponSelectedOnCanvas,
   backgroundChanger,
   onBackgroundChangerChange,
   qualityEnhancer,
@@ -1712,6 +1716,8 @@ export default function EffectsPanel({
                 poseAiStatus={poseAiStatus}
                 onChange={onAutoWeaponChange}
                 onFireNow={onAutoWeaponFireNow}
+                onSelectOnCanvas={onSelectAutoWeaponOnCanvas}
+                isSelectedOnCanvas={isAutoWeaponSelectedOnCanvas}
               />
             )}
             {activeStudioTool === 'fire' && (

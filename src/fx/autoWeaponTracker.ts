@@ -34,6 +34,12 @@ export interface AutoWeaponSettings {
   handPreference: 'auto' | 'right' | 'left';
   /** Tracking sensitivity for dark/metallic barrel scanning (0.2..1). */
   detectionSensitivity: number;
+  /** Manual horizontal offset relative to detected muzzle tip (-0.5..0.5 of frame width). */
+  offsetX?: number;
+  /** Manual vertical offset relative to detected muzzle tip (-0.5..0.5 of frame height). */
+  offsetY?: number;
+  /** Manual barrel angle adjustment in degrees (-180..180). */
+  rotationOffsetDeg?: number;
 }
 
 export const DEFAULT_AUTO_WEAPON: AutoWeaponSettings = {
@@ -53,6 +59,9 @@ export const DEFAULT_AUTO_WEAPON: AutoWeaponSettings = {
   showLockReticle: true,
   handPreference: 'auto',
   detectionSensitivity: 0.65,
+  offsetX: 0,
+  offsetY: 0,
+  rotationOffsetDeg: 0,
 };
 
 export function normalizeAutoWeapon(partial?: Partial<AutoWeaponSettings> | null): AutoWeaponSettings {
@@ -61,8 +70,11 @@ export function normalizeAutoWeapon(partial?: Partial<AutoWeaponSettings> | null
     ...DEFAULT_AUTO_WEAPON,
     ...partial,
     fireRateRpm: Math.max(60, Math.min(900, Number(partial.fireRateRpm ?? DEFAULT_AUTO_WEAPON.fireRateRpm) || 360)),
-    muzzleScale: Math.max(0.45, Math.min(2.4, Number(partial.muzzleScale ?? DEFAULT_AUTO_WEAPON.muzzleScale) || 1.15)),
+    muzzleScale: Math.max(0.35, Math.min(3.5, Number(partial.muzzleScale ?? DEFAULT_AUTO_WEAPON.muzzleScale) || 1.15)),
     detectionSensitivity: Math.max(0.2, Math.min(1, Number(partial.detectionSensitivity ?? DEFAULT_AUTO_WEAPON.detectionSensitivity) || 0.65)),
+    offsetX: Math.max(-0.5, Math.min(0.5, Number(partial.offsetX ?? 0) || 0)),
+    offsetY: Math.max(-0.5, Math.min(0.5, Number(partial.offsetY ?? 0) || 0)),
+    rotationOffsetDeg: Math.max(-180, Math.min(180, Number(partial.rotationOffsetDeg ?? 0) || 0)),
   };
 }
 
@@ -157,6 +169,16 @@ export interface AutoWeaponRuntimeState {
   manualFireQueue: number;
   recoilOffsetX: number;
   recoilOffsetY: number;
+  /** Last rendered anchor (AI tracked or manual fallback) so canvas hit-testing & gizmos always match. */
+  lastRenderedAnchor: {
+    x: number;
+    y: number;
+    radius: number;
+    angle: number;
+    detected: boolean;
+    baseTipX: number;
+    baseTipY: number;
+  } | null;
 }
 
 export function createAutoWeaponRuntimeState(): AutoWeaponRuntimeState {
@@ -178,6 +200,7 @@ export function createAutoWeaponRuntimeState(): AutoWeaponRuntimeState {
     manualFireQueue: 0,
     recoilOffsetX: 0,
     recoilOffsetY: 0,
+    lastRenderedAnchor: null,
   };
 }
 
@@ -722,27 +745,92 @@ export function drawAutoWeaponOverlay(
   state.recoilOffsetX *= Math.pow(0.06, dt);
   state.recoilOffsetY *= Math.pow(0.06, dt);
 
-  const track = updateAutoWeaponTrack(state, video, poseLandmarks, w, h, time, settings);
-  const weapon: WeaponId = track
-    ? (settings.weaponSelection === 'auto' ? track.inferredWeapon : settings.weaponSelection)
+  const rawTracked = updateAutoWeaponTrack(state, video, poseLandmarks, w, h, time, settings);
+  const offX = (settings.offsetX ?? 0) * w;
+  const offY = (settings.offsetY ?? 0) * h;
+  const rotOffsetRad = ((settings.rotationOffsetDeg ?? 0) * Math.PI) / 180;
+  const weapon: WeaponId = rawTracked
+    ? (settings.weaponSelection === 'auto' ? rawTracked.inferredWeapon : settings.weaponSelection)
     : (settings.weaponSelection === 'auto' ? 'pistol9mm' : settings.weaponSelection);
 
-  // Trigger manual fire immediately (even if paused, user sees crisp muzzle flash & casings!)
-  if (track && state.manualFireQueue > 0) {
+  const rotateVec = (vx: number, vy: number, rad: number): [number, number] => {
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    return [vx * c - vy * s, vx * s + vy * c];
+  };
+
+  // Apply persistent user move/rotate adjustments on top of live AI track, or provide a draggable manual anchor if no pose is detected yet
+  const track: DetectedWeaponTrack | null = rawTracked
+    ? (() => {
+        const [rdx, rdy] = rotateVec(rawTracked.dirX, rawTracked.dirY, rotOffsetRad);
+        const ejectDx = rawTracked.ejectX - rawTracked.tipX;
+        const ejectDy = rawTracked.ejectY - rawTracked.tipY;
+        const [redx, redy] = rotateVec(ejectDx, ejectDy, rotOffsetRad);
+        return {
+          ...rawTracked,
+          tipX: rawTracked.tipX + offX,
+          tipY: rawTracked.tipY + offY,
+          gripX: rawTracked.gripX + offX,
+          gripY: rawTracked.gripY + offY,
+          ejectX: rawTracked.tipX + offX + redx,
+          ejectY: rawTracked.tipY + offY + redy,
+          dirX: rdx,
+          dirY: rdy,
+          angle: rawTracked.angle + rotOffsetRad,
+        };
+      })()
+    : null;
+
+  const baseFallbackX = w * 0.5;
+  const baseFallbackY = h * 0.5;
+  const fallbackDirX = Math.cos(rotOffsetRad);
+  const fallbackDirY = Math.sin(rotOffsetRad);
+  const activeTrack: DetectedWeaponTrack = track ?? {
+    detected: false,
+    confidence: 0,
+    tipX: baseFallbackX + offX,
+    tipY: baseFallbackY + offY,
+    gripX: baseFallbackX + offX - fallbackDirX * Math.min(w, h) * 0.09,
+    gripY: baseFallbackY + offY - fallbackDirY * Math.min(w, h) * 0.09,
+    ejectX: baseFallbackX + offX - fallbackDirX * Math.min(w, h) * 0.05,
+    ejectY: baseFallbackY + offY - fallbackDirY * Math.min(w, h) * 0.05,
+    dirX: fallbackDirX,
+    dirY: fallbackDirY,
+    angle: rotOffsetRad,
+    isFrontAim: false,
+    barrelLengthNorm: 0.09,
+    inferredWeapon: weapon,
+    gripMode: 'right',
+    lastSeenTime: time,
+  };
+
+  const anchorProfile = resolveWeaponFlashColors(weapon);
+  state.lastRenderedAnchor = {
+    x: activeTrack.tipX,
+    y: activeTrack.tipY,
+    radius: Math.max(28, Math.min(w, h) * 0.1 * settings.muzzleScale * anchorProfile.scale),
+    angle: activeTrack.angle,
+    detected: Boolean(track),
+    baseTipX: rawTracked ? rawTracked.tipX : baseFallbackX,
+    baseTipY: rawTracked ? rawTracked.tipY : baseFallbackY,
+  };
+
+  // Trigger manual fire immediately (even if paused or without pose, user ALWAYS sees crisp muzzle flash & casings!)
+  if (state.manualFireQueue > 0) {
     state.manualFireQueue -= 1;
-    spawnWeaponShot(state, track, weapon, time, settings, true);
+    spawnWeaponShot(state, activeTrack, weapon, time, settings, true);
     state.lastAutoShotTime = time;
   } else if (track && isPlaying && settings.fireMode !== 'manual') {
     const interval = 60 / Math.max(60, settings.fireRateRpm);
     if (settings.fireMode === 'auto') {
       if (time - state.lastAutoShotTime >= interval) {
-        spawnWeaponShot(state, track, weapon, time, settings, true);
+        spawnWeaponShot(state, activeTrack, weapon, time, settings, true);
         state.lastAutoShotTime = time;
       }
     } else if (settings.fireMode === 'burst') {
       if (state.burstShotsLeft > 0) {
         if (time - state.lastAutoShotTime >= Math.min(0.11, interval)) {
-          spawnWeaponShot(state, track, weapon, time, settings, true);
+          spawnWeaponShot(state, activeTrack, weapon, time, settings, true);
           state.lastAutoShotTime = time;
           state.burstShotsLeft -= 1;
           if (state.burstShotsLeft === 0) state.burstCooldownUntil = time + 0.9;
@@ -752,7 +840,7 @@ export function drawAutoWeaponOverlay(
       }
     } else if (settings.fireMode === 'single') {
       if (time - state.lastAutoShotTime >= 1.25) {
-        spawnWeaponShot(state, track, weapon, time, settings, true);
+        spawnWeaponShot(state, activeTrack, weapon, time, settings, true);
         state.lastAutoShotTime = time;
       }
     }

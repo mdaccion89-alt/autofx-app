@@ -273,7 +273,6 @@ export default function Timeline(props: TimelineProps) {
     studioLaneEnds[lane] = end;
     studioLaneById.set(effect.id, lane);
   }
-  const studioLaneHeight = Math.max(28, studioLaneEnds.length * 14 + 6);
   const rulerTicks = duration > 0 ? Array.from({ length: 11 }, (_, index) => ({ time: duration * index / 10, left: index * 10 })) : [];
 
   return (
@@ -350,23 +349,23 @@ export default function Timeline(props: TimelineProps) {
           {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500" style={{ left: `${progress}%` }}/>}
         </div>
 
-        {studioEffects.length > 0 && <div ref={studioLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative touch-none overflow-hidden rounded-md border border-amber-500/25 bg-night-850" style={{ height: `${studioLaneHeight}px` }} aria-label={language === 'es' ? 'Pista de efectos corporales; arrastra para mover y recorta los bordes' : 'Body effects track; drag to move and trim edges'}>
-          <span className="pointer-events-none absolute left-3 top-1 text-[9px] font-semibold uppercase tracking-wide text-amber-200/70">{language === 'es' ? 'FUEGO / SANGRE' : 'FIRE / BLOOD'}</span>
+        {studioEffects.length > 0 && <div ref={studioLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative touch-none overflow-hidden rounded-md border border-amber-500/35 bg-night-850" style={{ height: `${Math.max(30, studioLaneEnds.length * 18 + 8)}px` }} aria-label={language === 'es' ? 'Pista de efectos corporales y armas; arrastra para mover y recorta los bordes' : 'Body and weapon effects track; drag to move and trim edges'}>
+          <span className="pointer-events-none absolute left-2 top-1/2 z-10 -translate-y-1/2 rounded bg-night-950/85 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-200/90">{language === 'es' ? 'EFECTOS / ARMAS' : 'FX / WEAPONS'}</span>
           {duration > 0 && studioEffects.map((effect) => {
             const start = Math.max(0, Math.min(Math.max(0, duration - 0.2), effect.start));
             const end = Math.max(start + 0.2, Math.min(duration, effect.end));
             const left = start / duration * 100;
-            const clipWidth = Math.max((end - start) / duration * 100, 2.2);
+            const clipWidth = Math.max((end - start) / duration * 100, 2.6);
             const selected = effect.id === selectedStudioEffectId;
             const lane = studioLaneById.get(effect.id) ?? 0;
-            const top = 3 + lane * 14;
-            return <div key={effect.id} role="group" aria-label={`${effect.label} · ${(end - start).toFixed(1)}s`} title={`${effect.label} · ${start.toFixed(2)}s–${end.toFixed(2)}s`} onClick={() => onSelectStudioEffect(effect.id)} onPointerDown={(event) => beginDrag(event, 'studio', effect.id, start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute h-3 touch-none overflow-hidden rounded-sm border border-white/20 text-[8px] leading-[10px] text-white/90 ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'z-10 ring-2 ring-inset ring-white' : ''}`} style={{ left: `${left}%`, top: `${top}px`, width: `${Math.min(100 - left, clipWidth)}%`, minWidth: 18, backgroundColor: effect.color }}>
-              <span className="pointer-events-none absolute inset-y-0 left-2 right-2 truncate drop-shadow">{effect.label}</span>
+            const top = 4 + lane * 18;
+            return <div key={effect.id} role="group" aria-label={`${effect.label} · ${(end - start).toFixed(1)}s`} title={`${effect.label} · ${start.toFixed(2)}s–${end.toFixed(2)}s`} onClick={() => onSelectStudioEffect(effect.id)} onPointerDown={(event) => beginDrag(event, 'studio', effect.id, start)} onPointerMove={moveDrag} onPointerUp={finishDrag} onPointerCancel={finishDrag} className={`absolute h-4 touch-none overflow-hidden rounded-sm border border-white/25 text-[9px] font-medium leading-[14px] text-white ${manualMode ? 'cursor-grab active:cursor-grabbing' : ''} ${selected ? 'z-20 ring-2 ring-inset ring-white shadow-[0_0_8px_rgba(251,191,36,0.55)]' : 'z-[5]'}`} style={{ left: `${left}%`, top: `${top}px`, width: `${Math.min(100 - left, clipWidth)}%`, minWidth: 22, backgroundColor: effect.color }}>
+              <span className="pointer-events-none absolute inset-y-0 left-2.5 right-2.5 truncate drop-shadow">{effect.label}</span>
               <button type="button" aria-label={language === 'es' ? `Recortar inicio de ${effect.label}` : `Trim start of ${effect.label}`} onPointerDown={(event) => beginEdge(event, 'studio', effect.id, 'start')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 left-0 z-10 w-2 cursor-ew-resize bg-white/75 hover:bg-white" />
               <button type="button" aria-label={language === 'es' ? `Recortar final de ${effect.label}` : `Trim end of ${effect.label}`} onPointerDown={(event) => beginEdge(event, 'studio', effect.id, 'end')} onPointerMove={moveEdge} onPointerUp={finishDrag} onPointerCancel={finishDrag} className="absolute inset-y-0 right-0 z-10 w-2 cursor-ew-resize bg-white/75 hover:bg-white" />
             </div>;
           })}
-          {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-20 w-px bg-red-500" style={{ left: `${progress}%` }} />}
+          {hasVideo && <div className="pointer-events-none absolute inset-y-0 z-30 w-px bg-red-500" style={{ left: `${progress}%` }} />}
         </div>}
 
         <div ref={titleLaneRef} onPointerDown={beginScrub} onPointerMove={moveScrub} onPointerUp={finishScrub} onPointerCancel={finishScrub} className="relative h-7 touch-none overflow-hidden rounded-md border border-fuchsia-500/30 bg-night-850" aria-label={language === 'es' ? 'Pista de títulos y texto' : 'Titles and text track'}>

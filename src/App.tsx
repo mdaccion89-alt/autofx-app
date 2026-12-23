@@ -408,8 +408,19 @@ interface DraggingMark {
 interface DraggingStudioEffect {
   id: string;
   pointerId: number;
+  mode: 'move' | 'resize' | 'rotate';
   offsetX: number;
   offsetY: number;
+  startPointerX: number;
+  startPointerY: number;
+  startPointerDist: number;
+  startPointerAngle: number;
+  centerX: number;
+  centerY: number;
+  startScale: number;
+  startOffsetX: number;
+  startOffsetY: number;
+  startRotationDeg: number;
 }
 
 interface ObjectRemovalDraft {
@@ -1598,6 +1609,7 @@ export default function App() {
   const bodyTrackerSettingsRef = useRef<BodyTrackerSettings>(bodyTrackerSettings);
   bodyTrackerSettingsRef.current = bodyTrackerSettings;
   const bodyTrackerRef = useRef<BodyTracker | null>(null);
+  const bodyTrackerLastAnchorRef = useRef<{ x: number; y: number; radius: number } | null>(null);
   const [bodyTrackerStatus, setBodyTrackerStatus] = useState<BodyTrackerStatus>('idle');
   const [bodyTrackerError, setBodyTrackerError] = useState<string | null>(null);
   const [bodyTrackerDelegate, setBodyTrackerDelegate] = useState<'GPU' | 'CPU' | null>(null);
@@ -1613,6 +1625,9 @@ export default function App() {
     setBodyTrackerSettings((prev) => {
       const next = { ...prev, ...patch };
       if (!prev.enabled && next.enabled) {
+        const videoDur = Number.isFinite(videoRef.current?.duration) ? (videoRef.current?.duration ?? 0) : 0;
+        if (next.startTime === undefined) next.startTime = 0;
+        if (!next.duration || next.duration <= 0.2) next.duration = Math.max(6, videoDur);
         try {
           bodyTrackerRef.current ??= new BodyTracker();
           setBodyTrackerStatus('loading');
@@ -1632,6 +1647,10 @@ export default function App() {
           setBodyTrackerStatus('error');
           setBodyTrackerError(err instanceof Error ? err.message : 'Error al iniciar BodyTracker');
         }
+        setSelectedStudioEffectId('body-track:0');
+        setSelectedVfxMarkId(null);
+        setSelectedSegmentId(null);
+        setSelectedAudioClipId(null);
       }
       return next;
     });
@@ -2486,7 +2505,7 @@ export default function App() {
         lv.enabled ? `lv:${lv.mode}:${lv.height}:${lv.auraIntensity}:${lv.startTime}:${lv.duration}` : 'lv0',
         tp.enabled ? `tp:${tp.mode}:${tp.startTime}:${tp.duration}` : 'tp0',
         hx.enabled ? `hx:${hx.preset}:${hx.intensity}:${hx.startTime}:${hx.duration}` : 'hx0',
-        aw.enabled ? `aw:${aw.weaponSelection}:${aw.fireMode}:${aw.fireRateRpm}:${Math.round(aw.muzzleScale * 100)}:${aw.shellCasings ? 1 : 0}:${aw.showLockReticle ? 1 : 0}` : 'aw0',
+        aw.enabled ? `aw:${aw.weaponSelection}:${aw.fireMode}:${aw.fireRateRpm}:${Math.round(aw.muzzleScale * 100)}:${Math.round((aw.offsetX ?? 0) * 100)}:${Math.round((aw.offsetY ?? 0) * 100)}:${Math.round(aw.rotationOffsetDeg ?? 0)}:${aw.shellCasings ? 1 : 0}:${aw.showLockReticle ? 1 : 0}` : 'aw0',
         bg.enabled ? `bg:${bg.mode}` : 'bg0',
         `fm:${getFilmoraSignature(filmoraStateRef.current)}`,
         marksSig,
@@ -3632,11 +3651,19 @@ export default function App() {
       }
 
       // Isolated optional BodyTracker module (MediaPipe Pose Lite + Face Web/GPU)
-      if (bodyTrackerSettingsRef.current.enabled && bodyTrackerRef.current) {
+      const btCfg = bodyTrackerSettingsRef.current;
+      const btStart = btCfg.startTime ?? 0;
+      const btEnd = btCfg.duration && btCfg.duration > 0 ? btStart + btCfg.duration : Number.POSITIVE_INFINITY;
+      const bodyTrackerActiveAtTime = btCfg.enabled && liveFxTime >= btStart && liveFxTime <= btEnd;
+      if (bodyTrackerActiveAtTime && bodyTrackerRef.current) {
         try {
-          const btCfg = bodyTrackerSettingsRef.current;
           const btAnchor = bodyTrackerRef.current.detectZone(video, w, h, btCfg, liveFxTime);
           if (btAnchor) {
+            bodyTrackerLastAnchorRef.current = {
+              x: btAnchor.x * w,
+              y: btAnchor.y * h,
+              radius: Math.max(32, Math.min(w, h) * 0.11 * btCfg.scale),
+            };
             bodyTrackerRef.current.renderOverlay(ctx, w, h, btAnchor, btCfg, liveFxTime);
             const activeMarkId = selectedVfxMarkIdRef.current;
             if (btCfg.syncSelectedMark && activeMarkId !== null) {
@@ -3739,23 +3766,69 @@ export default function App() {
           if (!isExportingRef.current && selectedStudioEffectIdRef.current) {
             const selectedPosition = getStudioEffectPosition(selectedStudioEffectIdRef.current, canvas);
             if (selectedPosition) {
+              const hitRadius = selectedPosition.hitRadius;
+              const resizeOffset = hitRadius * 0.72;
+              const resizeX = selectedPosition.x + resizeOffset;
+              const resizeY = selectedPosition.y + resizeOffset;
+              const handleSize = Math.max(10, previewWidth * 0.011);
               previewContext.save();
               previewContext.scale(previewScale, previewScale);
               previewContext.strokeStyle = '#fbbf24';
-              previewContext.fillStyle = 'rgba(251,191,36,0.12)';
-              previewContext.lineWidth = Math.max(1.5, previewWidth * 0.0018);
-              previewContext.setLineDash([5, 4]);
+              previewContext.fillStyle = 'rgba(251,191,36,0.10)';
+              previewContext.lineWidth = Math.max(1.8, previewWidth * 0.002);
+              previewContext.setLineDash([6, 4]);
               previewContext.beginPath();
-              previewContext.arc(selectedPosition.x, selectedPosition.y, Math.max(18, selectedPosition.radius * 1.8), 0, Math.PI * 2);
+              previewContext.arc(selectedPosition.x, selectedPosition.y, hitRadius, 0, Math.PI * 2);
               previewContext.fill();
               previewContext.stroke();
               previewContext.setLineDash([]);
+              // Center move crosshair
               previewContext.beginPath();
-              previewContext.moveTo(selectedPosition.x - 7, selectedPosition.y);
-              previewContext.lineTo(selectedPosition.x + 7, selectedPosition.y);
-              previewContext.moveTo(selectedPosition.x, selectedPosition.y - 7);
-              previewContext.lineTo(selectedPosition.x, selectedPosition.y + 7);
+              previewContext.moveTo(selectedPosition.x - 9, selectedPosition.y);
+              previewContext.lineTo(selectedPosition.x + 9, selectedPosition.y);
+              previewContext.moveTo(selectedPosition.x, selectedPosition.y - 9);
+              previewContext.lineTo(selectedPosition.x, selectedPosition.y + 9);
               previewContext.stroke();
+              // Bottom-right resize handle (enlarge / shrink directly on video)
+              previewContext.fillStyle = '#fbbf24';
+              previewContext.strokeStyle = '#111827';
+              previewContext.lineWidth = Math.max(1.5, previewWidth * 0.0016);
+              previewContext.beginPath();
+              previewContext.rect(resizeX - handleSize * 0.5, resizeY - handleSize * 0.5, handleSize, handleSize);
+              previewContext.fill();
+              previewContext.stroke();
+              // Optional top rotation handle (Auto-Weapon muzzle angle)
+              if (selectedPosition.canRotate) {
+                const rotStem = Math.max(24, canvas.height * 0.04);
+                const rotX = selectedPosition.x;
+                const rotY = selectedPosition.y - hitRadius - rotStem;
+                previewContext.strokeStyle = '#22d3ee';
+                previewContext.lineWidth = Math.max(1.6, previewWidth * 0.0018);
+                previewContext.beginPath();
+                previewContext.moveTo(selectedPosition.x, selectedPosition.y - hitRadius);
+                previewContext.lineTo(rotX, rotY);
+                previewContext.stroke();
+                previewContext.fillStyle = '#22d3ee';
+                previewContext.strokeStyle = '#0f172a';
+                previewContext.beginPath();
+                previewContext.arc(rotX, rotY, handleSize * 0.56, 0, Math.PI * 2);
+                previewContext.fill();
+                previewContext.stroke();
+              }
+              // Compact live edit badge
+              const badgeFont = Math.max(11, Math.round(canvas.height * 0.017));
+              previewContext.font = `700 ${badgeFont}px sans-serif`;
+              const badgeText = `${selectedPosition.label} · ${Math.round(selectedPosition.scale * 100)}%`;
+              const textW = previewContext.measureText(badgeText).width;
+              const bx = selectedPosition.x - textW * 0.5 - 8;
+              const by = selectedPosition.y + hitRadius + 8;
+              previewContext.fillStyle = 'rgba(15, 23, 42, 0.85)';
+              previewContext.fillRect(bx, by, textW + 16, badgeFont + 10);
+              previewContext.strokeStyle = 'rgba(251, 191, 36, 0.8)';
+              previewContext.lineWidth = 1.2;
+              previewContext.strokeRect(bx, by, textW + 16, badgeFont + 10);
+              previewContext.fillStyle = '#fef3c7';
+              previewContext.fillText(badgeText, bx + 8, by + badgeFont + 2);
               previewContext.restore();
             }
           }
@@ -4470,6 +4543,10 @@ export default function App() {
           }
           return { ...previous, bodyClips, ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}) };
         });
+      } else if (kind === 'auto-weapon') {
+        setAutoWeapon((previous) => normalizeAutoWeapon({ ...previous, enabled: false }));
+      } else if (kind === 'body-track') {
+        setBodyTrackerSettings((previous) => ({ ...previous, enabled: false }));
       }
       setSelectedStudioEffectId(null);
       renderDirtyRef.current = true;
@@ -4543,7 +4620,11 @@ export default function App() {
             ? (snapshot.fireHands.bodyClips?.length
               ? snapshot.fireHands.bodyClips.some((clip) => clip.id === id)
               : id === 0 && snapshot.fireHands.enabled && snapshot.fireHands.placementMode === 'body')
-            : false;
+            : kind === 'auto-weapon'
+              ? autoWeaponRef.current.enabled
+              : kind === 'body-track'
+                ? bodyTrackerSettingsRef.current.enabled
+                : false;
       if (!stillExists) setSelectedStudioEffectId(null);
     }
   };
@@ -4679,6 +4760,20 @@ export default function App() {
         const primary = nextClips[0];
         return normalizeFireHands({ ...previous, bodyClips: nextClips, ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}) });
       });
+    } else if (kind === 'auto-weapon') {
+      setAutoWeapon((previous) => normalizeAutoWeapon({
+        ...previous,
+        startTime: Math.max(0, Math.min(Math.max(0, duration - previous.duration), requestedStart)),
+      }));
+    } else if (kind === 'body-track') {
+      setBodyTrackerSettings((previous) => {
+        const clipDur = previous.duration ?? Math.max(0.2, duration);
+        return {
+          ...previous,
+          startTime: Math.max(0, Math.min(Math.max(0, duration - clipDur), requestedStart)),
+          duration: clipDur,
+        };
+      });
     }
     renderDirtyRef.current = true;
   };
@@ -4726,6 +4821,18 @@ export default function App() {
         });
         const primary = nextClips[0];
         return normalizeFireHands({ ...previous, bodyClips: nextClips, ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}) });
+      });
+    } else if (kind === 'auto-weapon') {
+      setAutoWeapon((previous) => {
+        const range = trimRange(previous.startTime, previous.startTime + previous.duration);
+        return normalizeAutoWeapon({ ...previous, startTime: range.start, duration: range.end - range.start });
+      });
+    } else if (kind === 'body-track') {
+      setBodyTrackerSettings((previous) => {
+        const start = previous.startTime ?? 0;
+        const clipDur = previous.duration ?? Math.max(0.2, duration);
+        const range = trimRange(start, start + clipDur);
+        return { ...previous, startTime: range.start, duration: range.end - range.start };
       });
     }
     renderDirtyRef.current = true;
@@ -7352,6 +7459,46 @@ export default function App() {
     const [kind, rawId] = studioId.split(':');
     const id = Number(rawId);
     if (!Number.isFinite(id)) return null;
+    if (kind === 'auto-weapon') {
+      const aw = autoWeaponRef.current;
+      if (!aw.enabled) return null;
+      const anchor = autoWeaponRuntimeRef.current?.lastRenderedAnchor;
+      const x = anchor?.x ?? canvas.width * (0.5 + (aw.offsetX ?? 0));
+      const y = anchor?.y ?? canvas.height * (0.5 + (aw.offsetY ?? 0));
+      const radius = anchor?.radius ?? Math.max(28, Math.min(canvas.width, canvas.height) * 0.1 * aw.muzzleScale);
+      return {
+        x,
+        y,
+        radius,
+        hitRadius: Math.max(28, radius * 1.1),
+        scale: aw.muzzleScale,
+        offsetX: aw.offsetX ?? 0,
+        offsetY: aw.offsetY ?? 0,
+        rotationDeg: aw.rotationOffsetDeg ?? 0,
+        canRotate: true,
+        label: 'ARMA / FOGONAZO',
+      };
+    }
+    if (kind === 'body-track') {
+      const bt = bodyTrackerSettingsRef.current;
+      if (!bt.enabled) return null;
+      const anchor = bodyTrackerLastAnchorRef.current;
+      const x = anchor?.x ?? canvas.width * (0.5 + bt.offsetX);
+      const y = anchor?.y ?? canvas.height * (0.5 + bt.offsetY);
+      const radius = anchor?.radius ?? Math.max(32, Math.min(canvas.width, canvas.height) * 0.11 * bt.scale);
+      return {
+        x,
+        y,
+        radius,
+        hitRadius: Math.max(30, radius * 1.1),
+        scale: bt.scale,
+        offsetX: bt.offsetX,
+        offsetY: bt.offsetY,
+        rotationDeg: 0,
+        canRotate: false,
+        label: 'AUTO-TRACK',
+      };
+    }
     if (kind === 'fire-pin') {
       const pin = fireHandsRef.current.pins.find((item) => item.id === id);
       if (!pin) return null;
@@ -7364,9 +7511,19 @@ export default function App() {
         canvas.height,
       );
       const visualScale = fireHandsRef.current.flameSize;
-      return cached
+      const pos = cached
         ? { x: cached.x, y: cached.y, radius: cached.radius * cached.motionScale * visualScale }
         : { ...live, radius: live.radius * live.motionScale * visualScale };
+      return {
+        ...pos,
+        hitRadius: Math.max(24, pos.radius * 1.8),
+        scale: visualScale,
+        offsetX: 0,
+        offsetY: 0,
+        rotationDeg: 0,
+        canRotate: false,
+        label: 'FUEGO',
+      };
     }
     if (kind === 'blood-wound') {
       const wound = bulletBloodRef.current.wounds.find((item) => item.id === id);
@@ -7374,18 +7531,26 @@ export default function App() {
       const cached = bulletBloodStateRef.current?.positions.get(id);
       const live = getBulletWoundPosition(wound, faceLandmarksRef.current, poseLandmarksRef.current, canvas.width, canvas.height);
       const visualScale = bulletBloodRef.current.scale;
-      return cached
+      const pos = cached
         ? { x: cached.x, y: cached.y, radius: cached.radius * visualScale }
         : { ...live, radius: live.radius * visualScale };
+      return {
+        ...pos,
+        hitRadius: Math.max(24, pos.radius * 1.8),
+        scale: visualScale,
+        offsetX: 0,
+        offsetY: 0,
+        rotationDeg: 0,
+        canRotate: false,
+        label: 'HERIDA',
+      };
     }
     return null;
   };
 
   const beginStudioEffectDrag = (event: React.PointerEvent<HTMLCanvasElement>): boolean => {
-    const studioId = selectedStudioEffectIdRef.current;
     if (
-      !studioId
-      || event.button !== 0
+      event.button !== 0
       || isAutoEditing
       || isExporting
       || activeVfxRef.current !== null
@@ -7398,18 +7563,90 @@ export default function App() {
     const canvas = canvasRef.current;
     const point = canvasPointWithoutCamera(event.clientX, event.clientY);
     if (!canvas || !point) return false;
-    const position = getStudioEffectPosition(studioId, canvas);
-    if (!position || Math.hypot(point.x - position.x, point.y - position.y) > Math.max(26, position.radius * 1.8)) return false;
-    draggingStudioEffectRef.current = {
-      id: studioId,
-      pointerId: event.pointerId,
-      offsetX: point.x - position.x,
-      offsetY: point.y - position.y,
+
+    const handleTol = Math.max(18, canvas.width * 0.022);
+    const startDragFor = (studioId: string, position: NonNullable<ReturnType<typeof getStudioEffectPosition>>, mode: DraggingStudioEffect['mode']) => {
+      draggingStudioEffectRef.current = {
+        id: studioId,
+        pointerId: event.pointerId,
+        mode,
+        offsetX: point.x - position.x,
+        offsetY: point.y - position.y,
+        startPointerX: point.x,
+        startPointerY: point.y,
+        startPointerDist: Math.max(12, Math.hypot(point.x - position.x, point.y - position.y)),
+        startPointerAngle: Math.atan2(point.y - position.y, point.x - position.x),
+        centerX: position.x,
+        centerY: position.y,
+        startScale: position.scale,
+        startOffsetX: position.offsetX,
+        startOffsetY: position.offsetY,
+        startRotationDeg: position.rotationDeg,
+      };
+      suppressCanvasClickRef.current = true;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      renderDirtyRef.current = true;
     };
-    suppressCanvasClickRef.current = true;
-    event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    return true;
+
+    // 1. Check already-selected studio effect handles first (rotate -> resize -> move)
+    const selectedId = selectedStudioEffectIdRef.current;
+    if (selectedId) {
+      const selectedPos = getStudioEffectPosition(selectedId, canvas);
+      if (selectedPos) {
+        if (selectedPos.canRotate) {
+          const rotStem = Math.max(24, canvas.height * 0.04);
+          const rotX = selectedPos.x;
+          const rotY = selectedPos.y - selectedPos.hitRadius - rotStem;
+          if (Math.hypot(point.x - rotX, point.y - rotY) <= handleTol) {
+            startDragFor(selectedId, selectedPos, 'rotate');
+            return true;
+          }
+        }
+        const resizeOffset = selectedPos.hitRadius * 0.72;
+        const resizeX = selectedPos.x + resizeOffset;
+        const resizeY = selectedPos.y + resizeOffset;
+        if (Math.hypot(point.x - resizeX, point.y - resizeY) <= handleTol) {
+          startDragFor(selectedId, selectedPos, 'resize');
+          return true;
+        }
+        if (Math.hypot(point.x - selectedPos.x, point.y - selectedPos.y) <= selectedPos.hitRadius) {
+          startDragFor(selectedId, selectedPos, 'move');
+          return true;
+        }
+      }
+    }
+
+    // 2. Direct touch/click selection on ANY active studio effect on the video (only if no VFX mark was directly clicked)
+    if (findMarkAtPoint(point.x, point.y)) return false;
+    const nowTime = videoRef.current?.currentTime ?? currentTime;
+    const candidateIds: string[] = [];
+    if (isAutoWeaponActiveAtTime(autoWeaponRef.current, nowTime)) candidateIds.push('auto-weapon:0');
+    const btCfg = bodyTrackerSettingsRef.current;
+    if (btCfg.enabled && nowTime >= (btCfg.startTime ?? 0) && nowTime <= (btCfg.startTime ?? 0) + (btCfg.duration ?? Number.POSITIVE_INFINITY)) {
+      candidateIds.push('body-track:0');
+    }
+    for (const pin of fireHandsRef.current.pins) candidateIds.push(`fire-pin:${pin.id}`);
+    for (const wound of bulletBloodRef.current.wounds) candidateIds.push(`blood-wound:${wound.id}`);
+
+    let bestHit: { id: string; pos: NonNullable<ReturnType<typeof getStudioEffectPosition>>; dist: number } | null = null;
+    for (const id of candidateIds) {
+      const pos = getStudioEffectPosition(id, canvas);
+      if (!pos) continue;
+      const d = Math.hypot(point.x - pos.x, point.y - pos.y);
+      if (d <= pos.hitRadius && (!bestHit || d < bestHit.dist)) {
+        bestHit = { id, pos, dist: d };
+      }
+    }
+    if (bestHit) {
+      setSelectedStudioEffectId(bestHit.id);
+      setSelectedVfxMarkId(null);
+      setSelectedSegmentId(null);
+      setSelectedAudioClipId(null);
+      startDragFor(bestHit.id, bestHit.pos, 'move');
+      return true;
+    }
+    return false;
   };
 
   const updateStudioEffectDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -7418,10 +7655,60 @@ export default function App() {
     const point = canvasPointWithoutCamera(event.clientX, event.clientY);
     const canvas = canvasRef.current;
     if (!point || !canvas) return;
-    const x = Math.max(0, Math.min(canvas.width, point.x - drag.offsetX)) / canvas.width;
-    const y = Math.max(0, Math.min(canvas.height, point.y - drag.offsetY)) / canvas.height;
     const [kind, rawId] = drag.id.split(':');
     const id = Number(rawId);
+
+    if (drag.mode === 'resize') {
+      const currentDist = Math.hypot(point.x - drag.centerX, point.y - drag.centerY);
+      const nextScale = Math.max(0.35, Math.min(3.5, drag.startScale * (currentDist / Math.max(12, drag.startPointerDist))));
+      if (kind === 'auto-weapon') {
+        setAutoWeapon((previous) => normalizeAutoWeapon({ ...previous, muzzleScale: nextScale }));
+      } else if (kind === 'body-track') {
+        setBodyTrackerSettings((previous) => ({ ...previous, scale: nextScale }));
+      } else if (kind === 'fire-pin') {
+        setFireHands((previous) => normalizeFireHands({ ...previous, flameSize: Math.max(0.4, Math.min(3.0, nextScale)) }));
+      } else if (kind === 'blood-wound') {
+        setBulletBlood((previous) => normalizeBulletBlood({ ...previous, scale: Math.max(0.4, Math.min(3.0, nextScale)) }));
+      }
+      renderDirtyRef.current = true;
+      return;
+    }
+
+    if (drag.mode === 'rotate' && kind === 'auto-weapon') {
+      const currentAngle = Math.atan2(point.y - drag.centerY, point.x - drag.centerX);
+      const deltaDeg = Math.atan2(Math.sin(currentAngle - drag.startPointerAngle), Math.cos(currentAngle - drag.startPointerAngle)) * (180 / Math.PI);
+      const rawDeg = drag.startRotationDeg + deltaDeg;
+      const wrappedDeg = ((rawDeg + 180) % 360 + 360) % 360 - 180;
+      setAutoWeapon((previous) => normalizeAutoWeapon({ ...previous, rotationOffsetDeg: Math.round(wrappedDeg) }));
+      renderDirtyRef.current = true;
+      return;
+    }
+
+    if (kind === 'auto-weapon') {
+      const dxNorm = (point.x - drag.startPointerX) / Math.max(1, canvas.width);
+      const dyNorm = (point.y - drag.startPointerY) / Math.max(1, canvas.height);
+      setAutoWeapon((previous) => normalizeAutoWeapon({
+        ...previous,
+        offsetX: Math.max(-0.5, Math.min(0.5, drag.startOffsetX + dxNorm)),
+        offsetY: Math.max(-0.5, Math.min(0.5, drag.startOffsetY + dyNorm)),
+      }));
+      renderDirtyRef.current = true;
+      return;
+    }
+    if (kind === 'body-track') {
+      const dxNorm = (point.x - drag.startPointerX) / Math.max(1, canvas.width);
+      const dyNorm = (point.y - drag.startPointerY) / Math.max(1, canvas.height);
+      setBodyTrackerSettings((previous) => ({
+        ...previous,
+        offsetX: Math.max(-0.45, Math.min(0.45, drag.startOffsetX + dxNorm)),
+        offsetY: Math.max(-0.45, Math.min(0.45, drag.startOffsetY + dyNorm)),
+      }));
+      renderDirtyRef.current = true;
+      return;
+    }
+
+    const x = Math.max(0, Math.min(canvas.width, point.x - drag.offsetX)) / canvas.width;
+    const y = Math.max(0, Math.min(canvas.height, point.y - drag.offsetY)) / canvas.height;
     if (kind === 'fire-pin') {
       setFireHands((previous) => ({
         ...previous,
@@ -8917,6 +9204,41 @@ export default function App() {
       color: '#7f1d1d',
     });
   }
+  if (autoWeapon.enabled) {
+    const weaponLabelMap: Record<string, string> = {
+      auto: language === 'es' ? 'Arma IA (Auto)' : 'Auto Weapon',
+      shotgun: 'Escopeta 12ga',
+      pistol9mm: 'Pistola 9mm',
+      acp45: 'Pistola .45',
+      revolver: 'Revólver .357',
+      smg: 'SMG / MP5',
+      ar15: 'Rifle AR-15',
+      ak47: 'Rifle AK-47',
+      sniper: 'Sniper',
+      sniper50: 'Sniper .50',
+      minigun: 'Minigun',
+      silenced: 'Silenciada',
+    };
+    const wLabel = weaponLabelMap[autoWeapon.weaponSelection] ?? 'Arma IA';
+    studioTimelineItems.push({
+      id: 'auto-weapon:0',
+      label: wLabel,
+      start: autoWeapon.startTime,
+      end: autoWeapon.startTime + Math.max(0.2, autoWeapon.duration),
+      color: '#d97706',
+    });
+  }
+  if (bodyTrackerSettings.enabled) {
+    const btStart = bodyTrackerSettings.startTime ?? 0;
+    const btDur = bodyTrackerSettings.duration && bodyTrackerSettings.duration > 0 ? bodyTrackerSettings.duration : Math.max(0.2, duration || 6);
+    studioTimelineItems.push({
+      id: 'body-track:0',
+      label: language === 'es' ? `Auto-Track (${bodyTrackerSettings.zone})` : `Body Track (${bodyTrackerSettings.zone})`,
+      start: btStart,
+      end: btStart + btDur,
+      color: '#0891b2',
+    });
+  }
   const changeWorkspaceTab = (tab: WorkspaceTab) => {
     setWorkspaceTab(tab);
     if (tab !== 'vfx') {
@@ -9376,6 +9698,15 @@ export default function App() {
               settings={autoWeapon}
               hasVideo={hasVideo && !!duration}
               poseAiStatus={poseAiStatus}
+              isSelectedOnCanvas={selectedStudioEffectId === 'auto-weapon:0'}
+              onSelectOnCanvas={() => {
+                setSelectedStudioEffectId('auto-weapon:0');
+                setSelectedVfxMarkId(null);
+                setSelectedSegmentId(null);
+                setSelectedAudioClipId(null);
+                setActiveVfx(null);
+                renderDirtyRef.current = true;
+              }}
               onChange={(patch) => {
                 setAutoWeapon((prev) => {
                   const playheadTime = videoRef.current?.currentTime ?? currentTime;
@@ -9386,6 +9717,10 @@ export default function App() {
                   });
                   if (!prev.enabled && next.enabled) {
                     lastPoseInferenceTimeRef.current = Number.NaN;
+                    setSelectedStudioEffectId('auto-weapon:0');
+                    setSelectedVfxMarkId(null);
+                    setSelectedSegmentId(null);
+                    setSelectedAudioClipId(null);
                   }
                   return next;
                 });
@@ -9624,12 +9959,25 @@ export default function App() {
               });
               if (!prev.enabled && next.enabled) {
                 lastPoseInferenceTimeRef.current = Number.NaN;
+                setSelectedStudioEffectId('auto-weapon:0');
+                setSelectedVfxMarkId(null);
+                setSelectedSegmentId(null);
+                setSelectedAudioClipId(null);
               }
               return next;
             });
             renderDirtyRef.current = true;
           }}
           onAutoWeaponFireNow={handleAutoWeaponFireNow}
+          onSelectAutoWeaponOnCanvas={() => {
+            setSelectedStudioEffectId('auto-weapon:0');
+            setSelectedVfxMarkId(null);
+            setSelectedSegmentId(null);
+            setSelectedAudioClipId(null);
+            setActiveVfx(null);
+            renderDirtyRef.current = true;
+          }}
+          isAutoWeaponSelectedOnCanvas={selectedStudioEffectId === 'auto-weapon:0'}
           backgroundChanger={backgroundChanger}
           onBackgroundChangerChange={(patch) => {
             setBackgroundChanger((prev) => ({ ...prev, ...patch }));

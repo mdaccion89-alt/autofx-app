@@ -1,4 +1,4 @@
-import { Crosshair, Flame, Loader2, CircleCheck, CircleAlert, Volume2 } from 'lucide-react';
+import { Crosshair, Flame, Loader2, CircleCheck, CircleAlert, Volume2, Move, RotateCcw } from 'lucide-react';
 import type { AutoWeaponFireMode, AutoWeaponSelection, AutoWeaponSettings } from '../fx/autoWeaponTracker';
 
 interface AutoWeaponPanelProps {
@@ -7,6 +7,8 @@ interface AutoWeaponPanelProps {
   poseAiStatus: 'idle' | 'loading' | 'ready' | 'error';
   onChange: (patch: Partial<AutoWeaponSettings>) => void;
   onFireNow: () => void;
+  onSelectOnCanvas?: () => void;
+  isSelectedOnCanvas?: boolean;
 }
 
 const WEAPON_OPTIONS: Array<{ id: AutoWeaponSelection; label: string }> = [
@@ -37,6 +39,8 @@ export default function AutoWeaponPanel({
   poseAiStatus,
   onChange,
   onFireNow,
+  onSelectOnCanvas,
+  isSelectedOnCanvas,
 }: AutoWeaponPanelProps) {
   return (
     <section className="mb-4 space-y-3 rounded-lg border border-amber-400/45 bg-gradient-to-br from-amber-950/35 via-night-900 to-night-950 p-3">
@@ -101,19 +105,39 @@ export default function AutoWeaponPanel({
         </span>
       </div>
 
-      {/* Instant manual fire trigger */}
-      <button
-        type="button"
-        disabled={!hasVideo}
-        onClick={() => {
-          if (!settings.enabled) onChange({ enabled: true });
-          onFireNow();
-        }}
-        className="flex w-full items-center justify-center gap-2 rounded-md bg-gradient-to-r from-orange-500 to-red-600 px-3 py-2 text-xs font-bold text-white shadow transition hover:from-orange-400 hover:to-red-500 active:scale-[0.98] disabled:opacity-40"
-      >
-        <Flame className="h-4 w-4" />
-        Disparar Ahora (Tecla F)
-      </button>
+      {/* Instant manual fire & canvas edit triggers */}
+      <div className="space-y-1.5">
+        <button
+          type="button"
+          disabled={!hasVideo}
+          onClick={() => {
+            if (!settings.enabled) onChange({ enabled: true });
+            onFireNow();
+          }}
+          className="flex w-full items-center justify-center gap-2 rounded-md bg-gradient-to-r from-orange-500 to-red-600 px-3 py-2 text-xs font-bold text-white shadow transition hover:from-orange-400 hover:to-red-500 active:scale-[0.98] disabled:opacity-40"
+        >
+          <Flame className="h-4 w-4" />
+          Disparar Ahora (Tecla F)
+        </button>
+        {onSelectOnCanvas && (
+          <button
+            type="button"
+            disabled={!hasVideo}
+            onClick={() => {
+              if (!settings.enabled) onChange({ enabled: true });
+              onSelectOnCanvas();
+            }}
+            className={`flex w-full items-center justify-center gap-2 rounded-md border px-3 py-1.5 text-[11px] font-semibold transition disabled:opacity-40 ${
+              isSelectedOnCanvas
+                ? 'border-amber-300 bg-amber-400/20 text-amber-100'
+                : 'border-cyan-400/45 bg-cyan-500/10 text-cyan-100 hover:bg-cyan-500/20'
+            }`}
+          >
+            <Move className="h-3.5 w-3.5" />
+            {isSelectedOnCanvas ? 'Editando en video (Arrastra / Agranda)' : 'Editar en video (Mover / Agrandar)'}
+          </button>
+        )}
+      </div>
 
       {/* Weapon selector */}
       <label className="block space-y-1">
@@ -201,8 +225,8 @@ export default function AutoWeaponPanel({
           </span>
           <input
             type="range"
-            min={0.5}
-            max={2.2}
+            min={0.35}
+            max={3.5}
             step={0.05}
             value={settings.muzzleScale}
             onChange={(e) => onChange({ muzzleScale: Number(e.target.value) })}
@@ -224,6 +248,66 @@ export default function AutoWeaponPanel({
             className="w-full accent-cyan-400"
           />
         </label>
+        <div className="border-t border-night-700/80 pt-2 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-semibold text-amber-200/90">Ajuste Manual (o arrastra en el video)</span>
+            {((settings.offsetX ?? 0) !== 0 || (settings.offsetY ?? 0) !== 0 || (settings.rotationOffsetDeg ?? 0) !== 0) && (
+              <button
+                type="button"
+                onClick={() => onChange({ offsetX: 0, offsetY: 0, rotationOffsetDeg: 0 })}
+                className="inline-flex items-center gap-1 rounded border border-night-600 bg-night-800 px-1.5 py-0.5 text-[9px] text-gray-200 hover:border-amber-400"
+              >
+                <RotateCcw className="h-2.5 w-2.5" />
+                Centrar
+              </button>
+            )}
+          </div>
+          <label className="block space-y-0.5">
+            <span className="flex justify-between text-[10px] text-gray-300">
+              <span>Posición X</span>
+              <span className="font-mono text-cyan-200">{Math.round((settings.offsetX ?? 0) * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              min={-0.5}
+              max={0.5}
+              step={0.01}
+              value={settings.offsetX ?? 0}
+              onChange={(e) => onChange({ offsetX: Number(e.target.value) })}
+              className="w-full accent-cyan-400"
+            />
+          </label>
+          <label className="block space-y-0.5">
+            <span className="flex justify-between text-[10px] text-gray-300">
+              <span>Posición Y</span>
+              <span className="font-mono text-cyan-200">{Math.round((settings.offsetY ?? 0) * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              min={-0.5}
+              max={0.5}
+              step={0.01}
+              value={settings.offsetY ?? 0}
+              onChange={(e) => onChange({ offsetY: Number(e.target.value) })}
+              className="w-full accent-cyan-400"
+            />
+          </label>
+          <label className="block space-y-0.5">
+            <span className="flex justify-between text-[10px] text-gray-300">
+              <span>Rotación</span>
+              <span className="font-mono text-amber-200">{Math.round(settings.rotationOffsetDeg ?? 0)}°</span>
+            </span>
+            <input
+              type="range"
+              min={-180}
+              max={180}
+              step={1}
+              value={settings.rotationOffsetDeg ?? 0}
+              onChange={(e) => onChange({ rotationOffsetDeg: Number(e.target.value) })}
+              className="w-full accent-amber-400"
+            />
+          </label>
+        </div>
       </div>
 
       {/* Real FX toggles */}
