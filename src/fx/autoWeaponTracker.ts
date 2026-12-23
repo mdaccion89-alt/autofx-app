@@ -6,10 +6,18 @@ import type { ArmPosePoint } from './vfx';
 export type AutoWeaponFireMode = 'auto' | 'burst' | 'single' | 'manual';
 export type AutoWeaponSelection = 'auto' | WeaponId;
 
+export interface AutoWeaponClipRange {
+  id: number;
+  startTime: number;
+  duration: number;
+}
+
 export interface AutoWeaponSettings {
   enabled: boolean;
   startTime: number;
   duration: number;
+  /** Optional independent timeline clip ranges for split/duplicate/paste. */
+  clips?: AutoWeaponClipRange[];
   weaponSelection: AutoWeaponSelection;
   fireMode: AutoWeaponFireMode;
   /** Shots per minute when firing continuously in auto/burst mode. */
@@ -66,9 +74,19 @@ export const DEFAULT_AUTO_WEAPON: AutoWeaponSettings = {
 
 export function normalizeAutoWeapon(partial?: Partial<AutoWeaponSettings> | null): AutoWeaponSettings {
   if (!partial) return { ...DEFAULT_AUTO_WEAPON };
+  const normalizedClips = Array.isArray(partial.clips)
+    ? partial.clips
+        .filter((clip): clip is AutoWeaponClipRange => !!clip && Number.isFinite(clip.id) && Number.isFinite(clip.startTime) && Number.isFinite(clip.duration))
+        .map((clip) => ({
+          id: clip.id,
+          startTime: Math.max(0, clip.startTime),
+          duration: Math.max(0.2, clip.duration),
+        }))
+    : undefined;
   return {
     ...DEFAULT_AUTO_WEAPON,
     ...partial,
+    ...(normalizedClips ? { clips: normalizedClips } : {}),
     fireRateRpm: Math.max(60, Math.min(900, Number(partial.fireRateRpm ?? DEFAULT_AUTO_WEAPON.fireRateRpm) || 360)),
     muzzleScale: Math.max(0.35, Math.min(3.5, Number(partial.muzzleScale ?? DEFAULT_AUTO_WEAPON.muzzleScale) || 1.15)),
     detectionSensitivity: Math.max(0.2, Math.min(1, Number(partial.detectionSensitivity ?? DEFAULT_AUTO_WEAPON.detectionSensitivity) || 0.65)),
@@ -78,8 +96,17 @@ export function normalizeAutoWeapon(partial?: Partial<AutoWeaponSettings> | null
   };
 }
 
+export function getAutoWeaponClips(settings: AutoWeaponSettings): AutoWeaponClipRange[] {
+  if (settings.clips && settings.clips.length > 0) return settings.clips;
+  return [{ id: 0, startTime: settings.startTime, duration: Math.max(0.2, settings.duration) }];
+}
+
 export function isAutoWeaponActiveAtTime(settings: AutoWeaponSettings, time: number): boolean {
-  return settings.enabled && isTimedEffectActiveAtTime(settings, time);
+  if (!settings.enabled) return false;
+  if (settings.clips && settings.clips.length > 0) {
+    return settings.clips.some((clip) => time >= clip.startTime && time <= clip.startTime + Math.max(0.2, clip.duration));
+  }
+  return isTimedEffectActiveAtTime(settings, time);
 }
 
 export interface DetectedWeaponTrack {

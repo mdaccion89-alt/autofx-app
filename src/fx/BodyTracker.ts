@@ -9,10 +9,18 @@ export type BodyTrackerZone = 'torso' | 'leftArm' | 'rightArm' | 'head';
 
 export type BodyTrackerEffectStyle = 'fireAura' | 'energyCore' | 'cyberGlow' | 'sparks' | 'crimsonMist' | 'custom';
 
+export interface BodyTrackerClipRange {
+  id: number;
+  startTime: number;
+  duration: number;
+}
+
 export interface BodyTrackerSettings {
   enabled: boolean;
   startTime?: number;
   duration?: number;
+  /** Optional independent timeline clip ranges for split/duplicate/paste. */
+  clips?: BodyTrackerClipRange[];
   zone: BodyTrackerZone;
   effectStyle: BodyTrackerEffectStyle;
   scale: number; // 0.35..3.5
@@ -38,6 +46,23 @@ export const DEFAULT_BODY_TRACKER_SETTINGS: BodyTrackerSettings = {
   showSkeletonGuide: true,
   syncSelectedMark: true,
 };
+
+export function getBodyTrackerClips(settings: BodyTrackerSettings, fallbackDuration = 6): BodyTrackerClipRange[] {
+  if (settings.clips && settings.clips.length > 0) return settings.clips;
+  const start = settings.startTime ?? 0;
+  const dur = settings.duration && settings.duration > 0 ? settings.duration : Math.max(0.2, fallbackDuration);
+  return [{ id: 0, startTime: start, duration: Math.max(0.2, dur) }];
+}
+
+export function isBodyTrackerActiveAtTime(settings: BodyTrackerSettings, time: number): boolean {
+  if (!settings.enabled) return false;
+  if (settings.clips && settings.clips.length > 0) {
+    return settings.clips.some((clip) => time >= clip.startTime && time <= clip.startTime + Math.max(0.2, clip.duration));
+  }
+  const start = settings.startTime ?? 0;
+  const end = settings.duration && settings.duration > 0 ? start + settings.duration : Number.POSITIVE_INFINITY;
+  return time >= start && time <= end;
+}
 
 export interface BodyTrackerPoint {
   x: number; // 0..1 normalized to cover frame

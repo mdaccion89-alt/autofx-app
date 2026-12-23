@@ -5,7 +5,7 @@ import Header from './components/Header';
 import EffectsPanel, { type EffectsPanelTab } from './components/EffectsPanel';
 import { getAfterEffectsToolForShortcut, type AfterEffectsToolId } from './components/AfterEffectsToolsToolbar';
 import PlayerControls from './components/PlayerControls';
-import Timeline, { type TimelineAudioClip, type TimelineAudioTrack, type TimelineEffectClip, type VideoSegment } from './components/Timeline';
+import Timeline, { type TimelineAudioTrack, type TimelineEffectClip, type VideoSegment } from './components/Timeline';
 import UploadZone from './components/UploadZone';
 import ViewerToolsBar from './components/ViewerToolsBar';
 import FilmoraProPanel from './components/FilmoraProPanel';
@@ -14,6 +14,8 @@ import BodyTrackerPanel from './components/BodyTrackerPanel';
 import {
   BodyTracker,
   DEFAULT_BODY_TRACKER_SETTINGS,
+  getBodyTrackerClips,
+  isBodyTrackerActiveAtTime,
   type BodyTrackerSettings,
   type BodyTrackerStatus,
 } from './fx/BodyTracker';
@@ -116,6 +118,7 @@ import {
   createAutoWeaponRuntimeState,
   DEFAULT_AUTO_WEAPON,
   drawAutoWeaponOverlay,
+  getAutoWeaponClips,
   isAutoWeaponActiveAtTime,
   normalizeAutoWeapon,
   queueManualWeaponFire,
@@ -3734,9 +3737,7 @@ export default function App() {
 
       // Isolated optional BodyTracker module (MediaPipe Pose Lite + Face Web/GPU)
       const btCfg = bodyTrackerSettingsRef.current;
-      const btStart = btCfg.startTime ?? 0;
-      const btEnd = btCfg.duration && btCfg.duration > 0 ? btStart + btCfg.duration : Number.POSITIVE_INFINITY;
-      const bodyTrackerActiveAtTime = btCfg.enabled && liveFxTime >= btStart && liveFxTime <= btEnd;
+      const bodyTrackerActiveAtTime = isBodyTrackerActiveAtTime(btCfg, liveFxTime);
       if (bodyTrackerActiveAtTime && bodyTrackerRef.current) {
         try {
           const btAnchor = bodyTrackerRef.current.detectZone(video, w, h, btCfg, liveFxTime);
@@ -4488,12 +4489,11 @@ export default function App() {
   };
 
   const splitAtPlayhead = () => {
-    runSafeTimelineAction('Dividir', () => {
+    runSafeTimelineAction('Dividir FX', () => {
       const time = videoRef.current?.currentTime ?? currentTime;
-      const editTime = getEditElapsed(time, segmentsRef.current);
       const minLen = 0.04;
 
-      // 1) Try splitting the explicitly selected item first
+      // 1) Try splitting the explicitly selected EFFECT first (never video/audio clips)
       if (selectedStudioEffectId !== null) {
         const [kind, rawId] = selectedStudioEffectId.split(':');
         const id = Number(rawId);
@@ -4555,6 +4555,46 @@ export default function App() {
               return;
             }
           }
+          if (kind === 'auto-weapon') {
+            const clips = getAutoWeaponClips(autoWeaponRef.current);
+            const clip = clips.find((item) => item.id === id);
+            const end = clip ? Math.min(duration, clip.startTime + clip.duration) : 0;
+            if (clip && time > clip.startTime + minLen && time < end - minLen) {
+              const nextId = Math.max(Date.now(), ...clips.map((item) => item.id)) + 1;
+              const nextClips = clips.flatMap((item) => item.id === id
+                ? [{ ...item, duration: time - item.startTime }, { id: nextId, startTime: time, duration: end - time }]
+                : [item]);
+              const primary = nextClips[0];
+              setAutoWeapon((previous) => normalizeAutoWeapon({
+                ...previous,
+                clips: nextClips,
+                ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}),
+              }));
+              setSelectedStudioEffectId(`auto-weapon:${nextId}`);
+              renderDirtyRef.current = true;
+              return;
+            }
+          }
+          if (kind === 'body-track') {
+            const clips = getBodyTrackerClips(bodyTrackerSettingsRef.current, duration || 6);
+            const clip = clips.find((item) => item.id === id);
+            const end = clip ? Math.min(duration, clip.startTime + clip.duration) : 0;
+            if (clip && time > clip.startTime + minLen && time < end - minLen) {
+              const nextId = Math.max(Date.now(), ...clips.map((item) => item.id)) + 1;
+              const nextClips = clips.flatMap((item) => item.id === id
+                ? [{ ...item, duration: time - item.startTime }, { id: nextId, startTime: time, duration: end - time }]
+                : [item]);
+              const primary = nextClips[0];
+              setBodyTrackerSettings((previous) => ({
+                ...previous,
+                clips: nextClips,
+                ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}),
+              }));
+              setSelectedStudioEffectId(`body-track:${nextId}`);
+              renderDirtyRef.current = true;
+              return;
+            }
+          }
         }
       }
 
@@ -4600,48 +4640,7 @@ export default function App() {
         }
       }
 
-      if (selectedAudioClipId !== null) {
-        const clip = audioTrackRef.current?.clips?.find((item) => item.id === selectedAudioClipId);
-        if (clip && editTime > clip.start + minLen && editTime < clip.end - minLen) {
-          const right: TimelineAudioClip = {
-            id: ++audioClipIdCounter.current,
-            start: editTime,
-            end: clip.end,
-            sourceStart: clip.sourceStart + editTime - clip.start,
-          };
-          setAudioTrack((track) => track ? {
-            ...track,
-            clips: (track.clips ?? []).flatMap((item) => item.id === clip.id ? [{ ...item, end: editTime }, right] : [item]).sort((a, b) => a.start - b.start),
-          } : track);
-          setSelectedAudioClipId(right.id);
-          return;
-        }
-      }
-
-      if (selectedSegmentId !== null) {
-        const segment = segmentsRef.current.find((item) => item.id === selectedSegmentId && time > item.start + minLen && time < item.end - minLen);
-        if (segment) {
-          const right = { ...segment, id: ++segmentIdCounter.current, start: time, end: segment.end };
-          setSegments((previous) => previous
-            .flatMap((item) => item.id === segment.id ? [{ ...item, end: time }, right] : [item])
-            .sort((a, b) => a.start - b.start));
-          setSelectedAudioClipId(null);
-          setSelectedSegmentId(right.id);
-          return;
-        }
-      }
-
-      // 2) Fallback when nothing selected (or selection does not cross playhead): split ALL active tracks crossing playhead
-      let lastSegId: number | null = null;
-      const crossingSeg = segmentsRef.current.find((item) => time > item.start + minLen && time < item.end - minLen);
-      if (crossingSeg) {
-        const rightSeg = { ...crossingSeg, id: ++segmentIdCounter.current, start: time, end: crossingSeg.end };
-        lastSegId = rightSeg.id;
-        setSegments((previous) => previous
-          .flatMap((item) => item.id === crossingSeg.id ? [{ ...item, end: time }, rightSeg] : [item])
-          .sort((a, b) => a.start - b.start));
-      }
-
+      // 2) Fallback when no effect is selected (or selected effect does not cross playhead): split ALL active EFFECTS crossing playhead (never video/audio clips)
       const crossingMarks = marksRef.current.filter((mark) => {
         const end = Math.min(duration, mark.time + getVfxMarkDuration(mark));
         return time > mark.time + minLen && time < end - minLen;
@@ -4676,23 +4675,6 @@ export default function App() {
           ]);
         }
         setVfxMarks((previous) => previous.flatMap((item) => splitMap.get(item.id) ?? [item]));
-      }
-
-      const audioClips = audioTrackRef.current?.clips ?? [];
-      if (audioClips.some((clip) => editTime > clip.start + minLen && editTime < clip.end - minLen)) {
-        setAudioTrack((track) => track ? {
-          ...track,
-          clips: (track.clips ?? []).flatMap((clip) => {
-            if (editTime <= clip.start + minLen || editTime >= clip.end - minLen) return [clip];
-            const right: TimelineAudioClip = {
-              id: ++audioClipIdCounter.current,
-              start: editTime,
-              end: clip.end,
-              sourceStart: clip.sourceStart + editTime - clip.start,
-            };
-            return [{ ...clip, end: editTime }, right];
-          }).sort((a, b) => a.start - b.start),
-        } : track);
       }
 
       const currentFire = fireHandsRef.current;
@@ -4760,16 +4742,62 @@ export default function App() {
         }));
       }
 
-      if (lastSegId !== null && selectedSegmentId === null && selectedVfxMarkId === null && selectedAudioClipId === null && selectedStudioEffectId === null) {
-        setSelectedSegmentId(lastSegId);
+      if (autoWeaponRef.current.enabled) {
+        const awClips = getAutoWeaponClips(autoWeaponRef.current);
+        if (awClips.some((clip) => {
+          const end = Math.min(duration, clip.startTime + clip.duration);
+          return time > clip.startTime + minLen && time < end - minLen;
+        })) {
+          let seed = Math.max(Date.now(), ...awClips.map((item) => item.id));
+          setAutoWeapon((previous) => {
+            const nextClips = getAutoWeaponClips(previous).flatMap((clip) => {
+              const end = Math.min(duration, clip.startTime + clip.duration);
+              if (time <= clip.startTime + minLen || time >= end - minLen) return [clip];
+              seed += 1;
+              return [{ ...clip, duration: time - clip.startTime }, { id: seed, startTime: time, duration: end - time }];
+            });
+            const primary = nextClips[0];
+            return normalizeAutoWeapon({
+              ...previous,
+              clips: nextClips,
+              ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}),
+            });
+          });
+        }
       }
+
+      if (bodyTrackerSettingsRef.current.enabled) {
+        const btClips = getBodyTrackerClips(bodyTrackerSettingsRef.current, duration || 6);
+        if (btClips.some((clip) => {
+          const end = Math.min(duration, clip.startTime + clip.duration);
+          return time > clip.startTime + minLen && time < end - minLen;
+        })) {
+          let seed = Math.max(Date.now(), ...btClips.map((item) => item.id));
+          setBodyTrackerSettings((previous) => {
+            const nextClips = getBodyTrackerClips(previous, duration || 6).flatMap((clip) => {
+              const end = Math.min(duration, clip.startTime + clip.duration);
+              if (time <= clip.startTime + minLen || time >= end - minLen) return [clip];
+              seed += 1;
+              return [{ ...clip, duration: time - clip.startTime }, { id: seed, startTime: time, duration: end - time }];
+            });
+            const primary = nextClips[0];
+            return {
+              ...previous,
+              clips: nextClips,
+              ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}),
+            };
+          });
+        }
+      }
+
       renderDirtyRef.current = true;
     }, (msg) => setExportError(msg));
   };
 
   const copySelectedTimelineItem = (): boolean => {
     let copied = false;
-    runSafeTimelineAction('Copiar', () => {
+    runSafeTimelineAction('Copiar FX', () => {
+      // Strictly operate on EFFECTS (studio effects, VFX marks, titles) — never video or audio clips
       if (selectedStudioEffectId !== null) {
         const [kind, rawId] = selectedStudioEffectId.split(':');
         const id = Number(rawId);
@@ -4813,22 +4841,26 @@ export default function App() {
             });
             copied = true;
           }
-        } else if (kind === 'auto-weapon') {
+        } else if (kind === 'auto-weapon' && Number.isFinite(id)) {
+          const clips = getAutoWeaponClips(autoWeaponRef.current);
+          const clip = clips.find((item) => item.id === id) ?? clips[0];
           timelineClipboardRef.current.set({
             kind: 'studio',
             studioKind: 'auto-weapon',
             sourceId: selectedStudioEffectId,
-            data: safeDeepClone(autoWeaponRef.current) as unknown as Record<string, unknown>,
-            duration: autoWeaponRef.current.duration,
+            data: safeDeepClone({ ...autoWeaponRef.current, ...(clip ? { startTime: clip.startTime, duration: clip.duration } : {}) }) as unknown as Record<string, unknown>,
+            duration: clip?.duration ?? autoWeaponRef.current.duration,
           });
           copied = true;
-        } else if (kind === 'body-track') {
+        } else if (kind === 'body-track' && Number.isFinite(id)) {
+          const clips = getBodyTrackerClips(bodyTrackerSettingsRef.current, duration || 6);
+          const clip = clips.find((item) => item.id === id) ?? clips[0];
           timelineClipboardRef.current.set({
             kind: 'studio',
             studioKind: 'body-track',
             sourceId: selectedStudioEffectId,
-            data: safeDeepClone(bodyTrackerSettingsRef.current) as unknown as Record<string, unknown>,
-            duration: bodyTrackerSettingsRef.current.duration ?? Math.max(3, duration),
+            data: safeDeepClone({ ...bodyTrackerSettingsRef.current, ...(clip ? { startTime: clip.startTime, duration: clip.duration } : {}) }) as unknown as Record<string, unknown>,
+            duration: clip?.duration ?? bodyTrackerSettingsRef.current.duration ?? Math.max(3, duration),
           });
           copied = true;
         }
@@ -4842,26 +4874,6 @@ export default function App() {
           });
           copied = true;
         }
-      } else if (selectedAudioClipId !== null) {
-        const clip = audioTrackRef.current?.clips?.find((item) => item.id === selectedAudioClipId);
-        if (clip) {
-          timelineClipboardRef.current.set({
-            kind: 'audio',
-            data: safeDeepClone(clip),
-            duration: Math.max(0.2, clip.end - clip.start),
-          });
-          copied = true;
-        }
-      } else if (selectedSegmentId !== null) {
-        const seg = segmentsRef.current.find((item) => item.id === selectedSegmentId);
-        if (seg) {
-          timelineClipboardRef.current.set({
-            kind: 'video',
-            data: safeDeepClone(seg),
-            duration: Math.max(0.2, seg.end - seg.start),
-          });
-          copied = true;
-        }
       }
       if (copied) setCanPasteTimelineItem(true);
     }, (msg) => setExportError(msg));
@@ -4869,7 +4881,7 @@ export default function App() {
   };
 
   const cutSelectedTimelineItem = () => {
-    runSafeTimelineAction('Cortar', () => {
+    runSafeTimelineAction('Cortar FX', () => {
       if (copySelectedTimelineItem()) {
         deleteSelectedItem();
       }
@@ -4877,56 +4889,12 @@ export default function App() {
   };
 
   const pasteTimelineItemAtPlayhead = () => {
-    runSafeTimelineAction('Pegar', () => {
+    runSafeTimelineAction('Pegar FX', () => {
       const entry = timelineClipboardRef.current.get();
-      if (!entry) return;
+      if (!entry || entry.kind === 'video' || entry.kind === 'audio') return;
       const time = videoRef.current?.currentTime ?? currentTime;
-      const editTime = getEditElapsed(time, segmentsRef.current);
 
-      if (entry.kind === 'video') {
-        const clipDur = Math.max(0.2, entry.duration);
-        const start = findNonOverlappingStart(
-          segmentsRef.current.map((s) => ({ start: s.start, end: s.end })),
-          time,
-          clipDur,
-          duration,
-        );
-        const nextSeg: VideoSegment = {
-          ...entry.data,
-          id: ++segmentIdCounter.current,
-          start,
-          end: Math.min(duration > 0 ? duration : start + clipDur, start + clipDur),
-        };
-        setSegments((prev) => [...prev, nextSeg].sort((a, b) => a.start - b.start));
-        setSelectedSegmentId(nextSeg.id);
-        setSelectedVfxMarkId(null);
-        setSelectedAudioClipId(null);
-        setSelectedStudioEffectId(null);
-      } else if (entry.kind === 'audio') {
-        const clipDur = Math.max(0.2, entry.duration);
-        const existing = audioTrackRef.current?.clips ?? [];
-        const maxAudioDur = Math.max(editDuration, ...existing.map((c) => c.end), editTime + clipDur);
-        const start = findNonOverlappingStart(
-          existing.map((c) => ({ start: c.start, end: c.end })),
-          editTime,
-          clipDur,
-          maxAudioDur,
-        );
-        const nextClip: TimelineAudioClip = {
-          ...entry.data,
-          id: ++audioClipIdCounter.current,
-          start,
-          end: start + clipDur,
-        };
-        setAudioTrack((track) => track ? {
-          ...track,
-          clips: [...(track.clips ?? []), nextClip].sort((a, b) => a.start - b.start),
-        } : track);
-        setSelectedAudioClipId(nextClip.id);
-        setSelectedSegmentId(null);
-        setSelectedVfxMarkId(null);
-        setSelectedStudioEffectId(null);
-      } else if (entry.kind === 'vfx' || entry.kind === 'title') {
+      if (entry.kind === 'vfx' || entry.kind === 'title') {
         const newId = ++vfxIdCounter.current;
         const pasted = duplicateVfxMark(entry.data, newId, time, entry.duration, duration);
         setVfxMarks((prev) => [...prev, pasted]);
@@ -4963,16 +4931,39 @@ export default function App() {
           }));
           setSelectedStudioEffectId(`fire-body:${nextId}`);
         } else if (entry.studioKind === 'auto-weapon') {
-          setAutoWeapon(normalizeAutoWeapon({ ...(entry.data as unknown as AutoWeaponSettings), enabled: true, startTime: time }));
-          setSelectedStudioEffectId('auto-weapon:0');
-        } else if (entry.studioKind === 'body-track') {
-          setBodyTrackerSettings((prev) => ({
+          const existing = getAutoWeaponClips(autoWeaponRef.current);
+          const start = findNonOverlappingStart(
+            existing.map((c) => ({ start: c.startTime, end: c.startTime + c.duration })),
+            time,
+            entry.duration,
+            duration,
+          );
+          const nextId = Math.max(Date.now(), ...existing.map((item) => item.id)) + 1;
+          const nextClips = [...existing, { id: nextId, startTime: start, duration: Math.max(0.2, entry.duration) }];
+          setAutoWeapon((prev) => normalizeAutoWeapon({
+            ...(entry.data as unknown as AutoWeaponSettings),
             ...prev,
-            ...(entry.data as unknown as BodyTrackerSettings),
             enabled: true,
-            startTime: time,
+            clips: nextClips,
           }));
-          setSelectedStudioEffectId('body-track:0');
+          setSelectedStudioEffectId(`auto-weapon:${nextId}`);
+        } else if (entry.studioKind === 'body-track') {
+          const existing = getBodyTrackerClips(bodyTrackerSettingsRef.current, duration || 6);
+          const start = findNonOverlappingStart(
+            existing.map((c) => ({ start: c.startTime, end: c.startTime + c.duration })),
+            time,
+            entry.duration,
+            duration,
+          );
+          const nextId = Math.max(Date.now(), ...existing.map((item) => item.id)) + 1;
+          const nextClips = [...existing, { id: nextId, startTime: start, duration: Math.max(0.2, entry.duration) }];
+          setBodyTrackerSettings((prev) => ({
+            ...(entry.data as unknown as BodyTrackerSettings),
+            ...prev,
+            enabled: true,
+            clips: nextClips,
+          }));
+          setSelectedStudioEffectId(`body-track:${nextId}`);
         }
         setSelectedSegmentId(null);
         setSelectedVfxMarkId(null);
@@ -4983,7 +4974,8 @@ export default function App() {
   };
 
   const duplicateSelectedTimelineItem = () => {
-    runSafeTimelineAction('Duplicar', () => {
+    runSafeTimelineAction('Duplicar FX', () => {
+      // Strictly operate on EFFECTS (studio effects, VFX marks, titles) — never video or audio clips
       if (selectedStudioEffectId !== null) {
         const [kind, rawId] = selectedStudioEffectId.split(':');
         const id = Number(rawId);
@@ -5036,15 +5028,34 @@ export default function App() {
             bodyClips: [...existing, { id: nextId, startTime: start, duration: clip.duration }],
           }));
           setSelectedStudioEffectId(`fire-body:${nextId}`);
-        } else if (kind === 'auto-weapon') {
-          const current = autoWeaponRef.current;
-          const start = Math.min(Math.max(0, duration - current.duration), current.startTime + current.duration);
-          setAutoWeapon(normalizeAutoWeapon({ ...current, enabled: true, startTime: start }));
-        } else if (kind === 'body-track') {
-          const current = bodyTrackerSettingsRef.current;
-          const dur = current.duration ?? Math.max(3, duration);
-          const start = Math.min(Math.max(0, duration - dur), (current.startTime ?? 0) + dur);
-          setBodyTrackerSettings((prev) => ({ ...prev, enabled: true, startTime: start }));
+        } else if (kind === 'auto-weapon' && Number.isFinite(id)) {
+          const existing = getAutoWeaponClips(autoWeaponRef.current);
+          const clip = existing.find((item) => item.id === id) ?? existing[0];
+          if (!clip) return;
+          const start = findNonOverlappingStart(
+            existing.map((c) => ({ start: c.startTime, end: c.startTime + c.duration })),
+            clip.startTime + clip.duration,
+            clip.duration,
+            duration,
+          );
+          const nextId = Math.max(Date.now(), ...existing.map((item) => item.id)) + 1;
+          const nextClips = [...existing, { id: nextId, startTime: start, duration: clip.duration }];
+          setAutoWeapon((prev) => normalizeAutoWeapon({ ...prev, enabled: true, clips: nextClips }));
+          setSelectedStudioEffectId(`auto-weapon:${nextId}`);
+        } else if (kind === 'body-track' && Number.isFinite(id)) {
+          const existing = getBodyTrackerClips(bodyTrackerSettingsRef.current, duration || 6);
+          const clip = existing.find((item) => item.id === id) ?? existing[0];
+          if (!clip) return;
+          const start = findNonOverlappingStart(
+            existing.map((c) => ({ start: c.startTime, end: c.startTime + c.duration })),
+            clip.startTime + clip.duration,
+            clip.duration,
+            duration,
+          );
+          const nextId = Math.max(Date.now(), ...existing.map((item) => item.id)) + 1;
+          const nextClips = [...existing, { id: nextId, startTime: start, duration: clip.duration }];
+          setBodyTrackerSettings((prev) => ({ ...prev, enabled: true, clips: nextClips }));
+          setSelectedStudioEffectId(`body-track:${nextId}`);
         }
       } else if (selectedVfxMarkId !== null) {
         const mark = marksRef.current.find((item) => item.id === selectedVfxMarkId);
@@ -5055,47 +5066,6 @@ export default function App() {
         const duplicated = duplicateVfxMark(mark, newId, start, dur, duration);
         setVfxMarks((prev) => [...prev, duplicated]);
         setSelectedVfxMarkId(newId);
-      } else if (selectedAudioClipId !== null) {
-        const existing = audioTrackRef.current?.clips ?? [];
-        const clip = existing.find((item) => item.id === selectedAudioClipId);
-        if (!clip) return;
-        const dur = Math.max(0.2, clip.end - clip.start);
-        const maxAudioDur = Math.max(editDuration, ...existing.map((c) => c.end), clip.end + dur);
-        const start = findNonOverlappingStart(
-          existing.map((c) => ({ start: c.start, end: c.end })),
-          clip.end,
-          dur,
-          maxAudioDur,
-        );
-        const nextClip: TimelineAudioClip = {
-          ...safeDeepClone(clip),
-          id: ++audioClipIdCounter.current,
-          start,
-          end: start + dur,
-        };
-        setAudioTrack((track) => track ? {
-          ...track,
-          clips: [...(track.clips ?? []), nextClip].sort((a, b) => a.start - b.start),
-        } : track);
-        setSelectedAudioClipId(nextClip.id);
-      } else if (selectedSegmentId !== null) {
-        const seg = segmentsRef.current.find((item) => item.id === selectedSegmentId);
-        if (!seg) return;
-        const dur = Math.max(0.2, seg.end - seg.start);
-        const start = findNonOverlappingStart(
-          segmentsRef.current.map((s) => ({ start: s.start, end: s.end })),
-          seg.end,
-          dur,
-          Math.max(duration, seg.end + dur),
-        );
-        const nextSeg: VideoSegment = {
-          ...safeDeepClone(seg),
-          id: ++segmentIdCounter.current,
-          start,
-          end: Math.min(duration > 0 ? duration : start + dur, start + dur),
-        };
-        setSegments((prev) => [...prev, nextSeg].sort((a, b) => a.start - b.start));
-        setSelectedSegmentId(nextSeg.id);
       }
       renderDirtyRef.current = true;
     }, (msg) => setExportError(msg));
@@ -5152,10 +5122,24 @@ export default function App() {
           }
           return { ...previous, bodyClips, ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}) };
         });
-      } else if (kind === 'auto-weapon') {
-        setAutoWeapon((previous) => normalizeAutoWeapon({ ...previous, enabled: false }));
-      } else if (kind === 'body-track') {
-        setBodyTrackerSettings((previous) => ({ ...previous, enabled: false }));
+      } else if (kind === 'auto-weapon' && Number.isFinite(id)) {
+        setAutoWeapon((previous) => {
+          const clips = getAutoWeaponClips(previous).filter((clip) => clip.id !== id);
+          if (clips.length === 0) {
+            return normalizeAutoWeapon({ ...previous, enabled: false, clips: [] });
+          }
+          const primary = clips[0]!;
+          return normalizeAutoWeapon({ ...previous, clips, startTime: primary.startTime, duration: primary.duration });
+        });
+      } else if (kind === 'body-track' && Number.isFinite(id)) {
+        setBodyTrackerSettings((previous) => {
+          const clips = getBodyTrackerClips(previous, duration || 6).filter((clip) => clip.id !== id);
+          if (clips.length === 0) {
+            return { ...previous, enabled: false, clips: [] };
+          }
+          const primary = clips[0]!;
+          return { ...previous, clips, startTime: primary.startTime, duration: primary.duration };
+        });
       }
       setSelectedStudioEffectId(null);
       renderDirtyRef.current = true;
@@ -5370,17 +5354,31 @@ export default function App() {
         return normalizeFireHands({ ...previous, bodyClips: nextClips, ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}) });
       });
     } else if (kind === 'auto-weapon') {
-      setAutoWeapon((previous) => normalizeAutoWeapon({
-        ...previous,
-        startTime: Math.max(0, Math.min(Math.max(0, duration - previous.duration), requestedStart)),
-      }));
+      setAutoWeapon((previous) => {
+        const clips = getAutoWeaponClips(previous);
+        const nextClips = clips.map((clip) => clip.id !== id ? clip : {
+          ...clip,
+          startTime: Math.max(0, Math.min(Math.max(0, duration - clip.duration), requestedStart)),
+        });
+        const primary = nextClips[0];
+        return normalizeAutoWeapon({
+          ...previous,
+          clips: nextClips,
+          ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}),
+        });
+      });
     } else if (kind === 'body-track') {
       setBodyTrackerSettings((previous) => {
-        const clipDur = previous.duration ?? Math.max(0.2, duration);
+        const clips = getBodyTrackerClips(previous, duration || 6);
+        const nextClips = clips.map((clip) => clip.id !== id ? clip : {
+          ...clip,
+          startTime: Math.max(0, Math.min(Math.max(0, duration - clip.duration), requestedStart)),
+        });
+        const primary = nextClips[0];
         return {
           ...previous,
-          startTime: Math.max(0, Math.min(Math.max(0, duration - clipDur), requestedStart)),
-          duration: clipDur,
+          clips: nextClips,
+          ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}),
         };
       });
     }
@@ -5433,15 +5431,33 @@ export default function App() {
       });
     } else if (kind === 'auto-weapon') {
       setAutoWeapon((previous) => {
-        const range = trimRange(previous.startTime, previous.startTime + previous.duration);
-        return normalizeAutoWeapon({ ...previous, startTime: range.start, duration: range.end - range.start });
+        const clips = getAutoWeaponClips(previous);
+        const nextClips = clips.map((clip) => {
+          if (clip.id !== id) return clip;
+          const range = trimRange(clip.startTime, clip.startTime + clip.duration);
+          return { ...clip, startTime: range.start, duration: range.end - range.start };
+        });
+        const primary = nextClips[0];
+        return normalizeAutoWeapon({
+          ...previous,
+          clips: nextClips,
+          ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}),
+        });
       });
     } else if (kind === 'body-track') {
       setBodyTrackerSettings((previous) => {
-        const start = previous.startTime ?? 0;
-        const clipDur = previous.duration ?? Math.max(0.2, duration);
-        const range = trimRange(start, start + clipDur);
-        return { ...previous, startTime: range.start, duration: range.end - range.start };
+        const clips = getBodyTrackerClips(previous, duration || 6);
+        const nextClips = clips.map((clip) => {
+          if (clip.id !== id) return clip;
+          const range = trimRange(clip.startTime, clip.startTime + clip.duration);
+          return { ...clip, startTime: range.start, duration: range.end - range.start };
+        });
+        const primary = nextClips[0];
+        return {
+          ...previous,
+          clips: nextClips,
+          ...(primary ? { startTime: primary.startTime, duration: primary.duration } : {}),
+        };
       });
     }
     renderDirtyRef.current = true;
@@ -9948,24 +9964,26 @@ export default function App() {
       silenced: 'Silenciada',
     };
     const wLabel = weaponLabelMap[autoWeapon.weaponSelection] ?? 'Arma IA';
-    studioTimelineItems.push({
-      id: 'auto-weapon:0',
-      label: wLabel,
-      start: autoWeapon.startTime,
-      end: autoWeapon.startTime + Math.max(0.2, autoWeapon.duration),
-      color: '#d97706',
-    });
+    for (const clip of getAutoWeaponClips(autoWeapon)) {
+      studioTimelineItems.push({
+        id: `auto-weapon:${clip.id}`,
+        label: wLabel,
+        start: clip.startTime,
+        end: clip.startTime + Math.max(0.2, clip.duration),
+        color: '#d97706',
+      });
+    }
   }
   if (bodyTrackerSettings.enabled) {
-    const btStart = bodyTrackerSettings.startTime ?? 0;
-    const btDur = bodyTrackerSettings.duration && bodyTrackerSettings.duration > 0 ? bodyTrackerSettings.duration : Math.max(0.2, duration || 6);
-    studioTimelineItems.push({
-      id: 'body-track:0',
-      label: language === 'es' ? `Auto-Track (${bodyTrackerSettings.zone})` : `Body Track (${bodyTrackerSettings.zone})`,
-      start: btStart,
-      end: btStart + btDur,
-      color: '#0891b2',
-    });
+    for (const clip of getBodyTrackerClips(bodyTrackerSettings, duration || 6)) {
+      studioTimelineItems.push({
+        id: `body-track:${clip.id}`,
+        label: language === 'es' ? `Auto-Track (${bodyTrackerSettings.zone})` : `Body Track (${bodyTrackerSettings.zone})`,
+        start: clip.startTime,
+        end: clip.startTime + Math.max(0.2, clip.duration),
+        color: '#0891b2',
+      });
+    }
   }
   const changeWorkspaceTab = (tab: WorkspaceTab) => {
     setWorkspaceTab(tab);
@@ -10426,7 +10444,7 @@ export default function App() {
               settings={autoWeapon}
               hasVideo={hasVideo && !!duration}
               poseAiStatus={poseAiStatus}
-              isSelectedOnCanvas={selectedStudioEffectId === 'auto-weapon:0'}
+              isSelectedOnCanvas={!!selectedStudioEffectId?.startsWith('auto-weapon:')}
               onSelectOnCanvas={() => {
                 setSelectedStudioEffectId('auto-weapon:0');
                 setSelectedVfxMarkId(null);
@@ -10705,7 +10723,7 @@ export default function App() {
             setActiveVfx(null);
             renderDirtyRef.current = true;
           }}
-          isAutoWeaponSelectedOnCanvas={selectedStudioEffectId === 'auto-weapon:0'}
+          isAutoWeaponSelectedOnCanvas={!!selectedStudioEffectId?.startsWith('auto-weapon:')}
           backgroundChanger={backgroundChanger}
           onBackgroundChangerChange={(patch) => {
             setBackgroundChanger((prev) => ({ ...prev, ...patch }));
@@ -11251,6 +11269,7 @@ export default function App() {
             onUndo={undoEdit}
             onRedo={redoEdit}
             hasSelectedItem={(selectedVfxMarkId !== null && vfxMarks.some((mark) => mark.id === selectedVfxMarkId)) || studioTimelineItems.some((effect) => effect.id === selectedStudioEffectId) || selectedAudioClipId !== null || selectedSegmentId !== null}
+            hasSelectedEffect={(selectedVfxMarkId !== null && vfxMarks.some((mark) => mark.id === selectedVfxMarkId)) || studioTimelineItems.some((effect) => effect.id === selectedStudioEffectId)}
             onDeleteSelected={deleteSelectedItem}
             showAutomaticEffectToggle={activeVfx !== null || selectedVfxMarkId !== null || titlePlacementArmed}
             automaticEffectIntegration={automaticEffectIntegration}
