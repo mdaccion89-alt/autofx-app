@@ -725,6 +725,7 @@ export function drawAutoWeaponOverlay(
   settings: AutoWeaponSettings,
   state: AutoWeaponRuntimeState,
   isPlaying: boolean,
+  isExporting = false,
 ): { recoilX: number; recoilY: number } {
   if (!isAutoWeaponActiveAtTime(settings, time)) {
     return { recoilX: 0, recoilY: 0 };
@@ -1055,8 +1056,8 @@ export function drawAutoWeaponOverlay(
     }
   }
 
-  // 4. Optional clean tracking lock reticle on detected muzzle tip & ejection port
-  if (settings.showLockReticle && track) {
+  // 4. Optional clean tracking lock reticle on detected muzzle tip & ejection port (PREVIEW ONLY — never exported!)
+  if (!isExporting && settings.showLockReticle && track) {
     ctx.save();
     const r = Math.max(10, Math.min(w, h) * 0.018);
     ctx.strokeStyle = track.confidence > 0.55 ? 'rgba(34, 211, 238, 0.9)' : 'rgba(251, 191, 36, 0.85)';

@@ -399,6 +399,7 @@ export class BodyTracker {
     anchor: BodyTrackerPoint | null,
     settings: BodyTrackerSettings,
     time: number,
+    isExporting = false,
   ): void {
     if (!settings.enabled || !anchor) return;
     try {
@@ -475,7 +476,7 @@ export class BodyTracker {
       }
       ctx.restore();
 
-      if (settings.showSkeletonGuide) {
+      if (!isExporting && settings.showSkeletonGuide) {
         ctx.save();
         ctx.strokeStyle = 'rgba(34, 211, 238, 0.88)';
         ctx.lineWidth = 1.6;
